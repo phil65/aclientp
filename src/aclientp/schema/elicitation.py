@@ -210,10 +210,12 @@ class MultiSelectPropertySchema(AnnotatedObject):
 # --- Property schema union ---
 
 
-def _property_schema_discriminator(v: Any) -> str:
+def _property_schema_discriminator(v: Any) -> str | None:
     if isinstance(v, dict):
-        return v.get("type", "string")  # type: ignore[no-any-return]
-    return v.type  # type: ignore[no-any-return]
+        kind = v.get("type", "string")
+        return kind if isinstance(kind, str) else None
+    kind = getattr(v, "type", None)
+    return kind if isinstance(kind, str) else None
 
 
 ElicitationPropertySchema = Annotated[

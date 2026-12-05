@@ -648,7 +648,11 @@ class UnknownStateUpdate(AnnotatedObject):
 
 def _state_discriminator(v: Any) -> str:
     state = v.get("state") if isinstance(v, dict) else getattr(v, "state", None)
-    return state if state in {"running", "idle", "requires_action"} else "unknown"
+    return (
+        state
+        if isinstance(state, str) and state in {"running", "idle", "requires_action"}
+        else "unknown"
+    )
 
 
 StateUpdate = Annotated[

@@ -138,3 +138,27 @@ def test_null_initial_config_options_mean_none(model: type, extra: dict[str, Any
 def test_null_additional_directories_on_session_options() -> None:
     request = SessionOptionsRequest.model_validate({"cwd": "/w", "additionalDirectories": None})
     assert list(request.additional_directories) == []
+
+
+# --- discriminator safety on malformed / unhashable wire tags --------------------
+
+
+def test_property_schema_discriminator_raises_validation_error_on_non_dict() -> None:
+    from aclientp.schema import ElicitationSchema
+
+    for bad in ('{"properties": {"x": null}}', '{"properties": {"x": 123}}'):
+        with pytest.raises(ValidationError):
+            ElicitationSchema.model_validate_json(bad)
+    with pytest.raises(ValidationError):
+        ElicitationSchema.model_validate_json('{"properties": {"x": {"type": []}}}')
+
+
+def test_anchor_and_state_discriminators_handle_unhashable_tags() -> None:
+    from aclientp.schema import CursorUpdate, SubagentUpdate
+
+    with pytest.raises(ValidationError):
+        CursorUpdate.model_validate_json('{"cursorId": "c1", "anchor": {"type": []}}')
+
+    # DefaultOnError catches the ValidationError instead of crashing with TypeError
+    sub = SubagentUpdate.model_validate_json('{"sessionId": "s1", "state": {"state": {}}}')
+    assert sub.state is None

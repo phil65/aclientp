@@ -112,7 +112,7 @@ _KNOWN_ANCHOR_TYPES = frozenset({
 
 def _anchor_discriminator(v: Any) -> str:
     kind = v.get("type") if isinstance(v, dict) else getattr(v, "type", None)
-    return kind if kind in _KNOWN_ANCHOR_TYPES else "unknown"
+    return kind if isinstance(kind, str) and kind in _KNOWN_ANCHOR_TYPES else "unknown"
 
 
 CursorAnchor = Annotated[
