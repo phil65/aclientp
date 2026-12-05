@@ -490,3 +490,51 @@ async def test_v2_http_initialize_lifecycle() -> None:
     finally:
         shutdown.set()
         await asyncio.wait_for(task, TIMEOUT)
+
+
+async def test_initialize_cancel_cleans_up_connection_and_agent_task() -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def slow_agent(reader: Any, writer: Any) -> None:
+        started.set()
+        try:
+            async for _ in reader:
+                pass
+        finally:
+            stopped.set()
+
+    server = AcpHttpServer(slow_agent)
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    task = asyncio.create_task(server._initialize(init, "anonymous"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert server.connections == {}
+    assert stopped.is_set()
+
+
+async def test_websocket_accept_failure_cleans_up_connection() -> None:
+    stopped = asyncio.Event()
+
+    async def agent(reader: Any, writer: Any) -> None:
+        try:
+            async for _ in reader:
+                pass
+        finally:
+            stopped.set()
+
+    from starlette.datastructures import Headers
+
+    class FailingWebSocket:
+        headers = Headers()
+
+        async def accept(self, **_kwargs: Any) -> None:
+            raise RuntimeError("client dropped during upgrade")
+
+    server = AcpHttpServer(agent)
+    with pytest.raises(RuntimeError, match="client dropped"):
+        await server._websocket(FailingWebSocket())  # type: ignore[arg-type]
+    assert server.connections == {}
+    assert stopped.is_set()

@@ -407,9 +407,9 @@ class AcpHttpServer:
         """End all connections."""
         for connection in list(self.connections.values()):
             await self._remove(connection)
-        for task in list(self._background):
-            task.cancel()
-        await asyncio.gather(*self._background, return_exceptions=True)
+        # Wait for any stall-triggered removals that already popped their connection.
+        if pending := list(self._background):
+            await asyncio.gather(*pending, return_exceptions=True)
 
     # --- connections ------------------------------------------------------------------
 
@@ -463,6 +463,8 @@ class AcpHttpServer:
                     await asyncio.shield(task)
             except TimeoutError:
                 task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
     async def _admit(self, conn: HTTPConnection) -> str | tuple[str, int]:
         """The caller's identity, or why it is refused (reason, HTTP status).
@@ -598,21 +600,26 @@ class AcpHttpServer:
         connection.initial_response = asyncio.get_running_loop().create_future()
         output = self._output(connection, connection.deliver)
         self._start(connection, _AgentInput(agent_input), output)
+        committed = False
         try:
-            await connection.send_to_agent(message)
-            async with asyncio.timeout(INITIALIZE_TIMEOUT_SECONDS):
-                response = await connection.initial_response
-        except (TimeoutError, ConnectionError) as exc:
-            await self._remove(connection)
-            error = {"code": -32603, "message": "Initialize failed", "data": str(exc)}
-            body = {"jsonrpc": "2.0", "id": message.get("id"), "error": error}
-            return JSONResponse(body, status_code=500)
-        connection.initial_response = None
-        if "error" in response:
-            await self._remove(connection)
-            return JSONResponse(response, status_code=200)
-        headers = {"Acp-Connection-Id": connection.connection_id}
-        return JSONResponse(response, status_code=200, headers=headers)
+            try:
+                await connection.send_to_agent(message)
+                async with asyncio.timeout(INITIALIZE_TIMEOUT_SECONDS):
+                    response = await connection.initial_response
+            except (TimeoutError, ConnectionError) as exc:
+                error = {"code": -32603, "message": "Initialize failed", "data": str(exc)}
+                body = {"jsonrpc": "2.0", "id": message.get("id"), "error": error}
+                return JSONResponse(body, status_code=500)
+            connection.initial_response = None
+            if "error" in response:
+                return JSONResponse(response, status_code=200)
+            committed = True
+            headers = {"Acp-Connection-Id": connection.connection_id}
+            return JSONResponse(response, status_code=200, headers=headers)
+        finally:
+            if not committed:
+                with anyio.CancelScope(shield=True):
+                    await self._remove(connection)
 
     def _get(self, request: Request, owner: str) -> Response:
         from starlette.responses import StreamingResponse
@@ -662,21 +669,24 @@ class AcpHttpServer:
         # Everything goes out on the socket in order; using the connection stream means
         # ending the connection (agent gone, client stalled) also closes the socket.
         outbox = connection.connection_stream
-
-        def deliver(message: JsonMessage) -> None:
-            outbox.push(anyenv.dump_json(message))
-
-        self._start(connection, _AgentInput(agent_input), self._output(connection, deliver))
-        await websocket.accept(headers=[(b"acp-connection-id", connection.connection_id.encode())])
-
-        async def pump_out() -> None:
-            while (text := await outbox.receive(KEEPALIVE_SECONDS)) is not None:
-                if text:  # "" is a keep-alive tick; the socket pings by itself
-                    await websocket.send_text(text)
-            await websocket.close()
-
-        sender = asyncio.create_task(pump_out())
+        sender: asyncio.Task[None] | None = None
         try:
+
+            def deliver(message: JsonMessage) -> None:
+                outbox.push(anyenv.dump_json(message))
+
+            self._start(connection, _AgentInput(agent_input), self._output(connection, deliver))
+            await websocket.accept(
+                headers=[(b"acp-connection-id", connection.connection_id.encode())]
+            )
+
+            async def pump_out() -> None:
+                while (text := await outbox.receive(KEEPALIVE_SECONDS)) is not None:
+                    if text:  # "" is a keep-alive tick; the socket pings by itself
+                        await websocket.send_text(text)
+                await websocket.close()
+
+            sender = asyncio.create_task(pump_out())
             while True:
                 frame = await websocket.receive()
                 if frame["type"] == "websocket.disconnect":
@@ -697,8 +707,10 @@ class AcpHttpServer:
         except WebSocketDisconnect:
             pass
         finally:
-            outbox.finish()
-            sender.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await sender
-            await self._remove(connection)
+            with anyio.CancelScope(shield=True):
+                outbox.finish()
+                if sender is not None:
+                    sender.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await sender
+                await self._remove(connection)
