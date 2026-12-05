@@ -125,8 +125,10 @@ class Connection:
         self._closed = False
         self._disconnected = asyncio.Event()
         self._observers: list[StreamObserver] = list(observers or [])
-        # Incoming requests currently being handled, for `$/cancel_request`
-        self._inflight: dict[RequestId, asyncio.Task[dict[str, Any]]] = {}
+        # Incoming requests queued or currently being handled, for `$/cancel_request`
+        self._inflight: dict[
+            RequestId, asyncio.Task[dict[str, Any]] | Literal["queued", "cancelled"]
+        ] = {}
         # Notifications received but not handled yet, with their (method, params)
         self._pending_notifications: dict[asyncio.Future[None], tuple[str, JsonValue | None]] = {}
         # Requests sent and not answered yet; per answered one, the notifications that
@@ -305,8 +307,11 @@ class Connection:
         if not isinstance(params, dict) or not is_request_id(request_id := params.get("requestId")):
             return
         # Unknown or already answered requests are ignored, as required by the spec.
-        if (task := self._inflight.get(request_id)) is not None:
-            task.cancel()
+        entry = self._inflight.get(request_id)
+        if entry == "queued":
+            self._inflight[request_id] = "cancelled"
+        elif isinstance(entry, asyncio.Task):
+            entry.cancel()
 
     async def _receive_loop(self) -> None:
         """Read newline-delimited JSON messages.
@@ -406,6 +411,8 @@ class Connection:
                     error = RequestError.invalid_request({"details": "ID must be string/int"})
                     await self._reply_error(None, error)
                     return
+                if is_request_id(request_id):
+                    self._inflight[request_id] = "queued"
                 await self._queue.publish(RpcTask("request", message))
             case {"id": _}:
                 self._handle_response(message)
@@ -439,22 +446,29 @@ class Connection:
         """
         message = task.message
         request_id = message["id"]
-        handler = self._tasks.create(self._execute_request(message), name="acp.Connection.handler")
-        if is_request_id(request_id):
-            self._inflight[request_id] = handler
-
-            def _forget(done: asyncio.Task[dict[str, Any]]) -> None:
-                if self._inflight.get(request_id) is done:
-                    del self._inflight[request_id]
-
-            handler.add_done_callback(_forget)
-        # Unlike `await handler`, this does not re-raise the handler's cancellation.
-        await asyncio.wait({handler})
-        if handler.cancelled():  # By `$/cancel_request` or from inside the handler
+        if is_request_id(request_id) and self._inflight.get(request_id) == "cancelled":
+            del self._inflight[request_id]
             err = RequestError.request_cancelled()
             payload = {"jsonrpc": "2.0", "id": request_id, "error": err.to_error_obj()}
         else:
-            payload = handler.result()
+            handler = self._tasks.create(
+                self._execute_request(message), name="acp.Connection.handler"
+            )
+            if is_request_id(request_id):
+                self._inflight[request_id] = handler
+
+                def _forget(done: asyncio.Task[dict[str, Any]]) -> None:
+                    if self._inflight.get(request_id) is done:
+                        del self._inflight[request_id]
+
+                handler.add_done_callback(_forget)
+            # Unlike `await handler`, this does not re-raise the handler's cancellation.
+            await asyncio.wait({handler})
+            if handler.cancelled():  # By `$/cancel_request` or from inside the handler
+                err = RequestError.request_cancelled()
+                payload = {"jsonrpc": "2.0", "id": request_id, "error": err.to_error_obj()}
+            else:
+                payload = handler.result()
         try:
             try:
                 await self._sender.send(payload)
@@ -539,6 +553,7 @@ class Connection:
         # Notifications that will never run must not block `wait_for_notifications`.
         # Queued ones still run after a peer EOF, but not after close().
         if self._closed:
+            self._inflight.clear()
             for done in list(self._pending_notifications):
                 self._complete_notification(done)
 

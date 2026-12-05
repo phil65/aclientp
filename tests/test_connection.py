@@ -336,6 +336,31 @@ async def test_cancel_request_answers_with_request_cancelled() -> None:
     await conn.close()
 
 
+async def test_cancel_request_in_same_chunk_cancels_queued_request() -> None:
+    called: list[str] = []
+
+    async def handler(method: str, params: Any, is_notification: bool) -> Any:
+        called.append(method)
+        return {"ok": True}
+
+    writer, reader, peer = make_streams()
+    conn = Connection(handler, writer, reader)
+    # A cancellation before a request exists is ignored; one arriving right after
+    # the request (in the same chunk, before dispatch starts) must cancel it.
+    await peer.send_raw(
+        b'{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"later"}}\n'
+        b'{"jsonrpc":"2.0","id":"queued","method":"work"}\n'
+        b'{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"queued"}}\n'
+        b'{"jsonrpc":"2.0","id":"later","method":"ok"}\n'
+    )
+    responses = [await peer.receive(), await peer.receive()]
+    by_id = {resp["id"]: resp for resp in responses}
+    assert by_id["queued"]["error"]["code"] == -32800
+    assert by_id["later"]["result"] == {"ok": True}
+    assert called == ["ok"]
+    await conn.close()
+
+
 # --- notification ordering ---------------------------------------------------
 
 
