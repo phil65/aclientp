@@ -81,11 +81,12 @@ class ACPWebSocketServer:
             # Check if we have a complete line in buffer
             if b"\n" in self._read_buffer:
                 line, self._read_buffer = self._read_buffer.split(b"\n", 1)
-                if line.strip():
-                    if (message := decode_object(line)) is not None:
-                        return message
-                    logger.warning("Dropping non-JSON-object agent output: %.200r", line)
+                if not line.strip():
                     continue
+                if (message := decode_object(line)) is not None:
+                    return message
+                logger.warning("Dropping non-JSON-object agent output: %.200r", line)
+                continue
 
             # Read more data
             try:
@@ -107,23 +108,32 @@ class ACPWebSocketServer:
     async def _agent_to_websocket(self) -> None:
         """Forward messages from agent stdout to WebSocket."""
         while not self._shutdown.is_set():
-            try:
-                message = await self._read_jsonrpc_message()
-                if message is None:
-                    logger.info("Agent stdout closed")
-                    break
-
-                if self._websocket is not None:
-                    await self._websocket.send(anyenv.dump_json(message))
-                    logger.debug("Agent → WebSocket: %s", message.get("method", message.get("id")))
-            except Exception:
-                logger.exception("Error forwarding agent → WebSocket")
+            message = await self._read_jsonrpc_message()
+            if message is None:
+                logger.info("Agent stdout closed")
+                if (ws := self._websocket) is not None:
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                self._shutdown.set()
                 break
+
+            if (ws := self._websocket) is not None:
+                try:
+                    await ws.send(anyenv.dump_json(message))
+                    logger.debug("Agent → WebSocket: %s", message.get("method", message.get("id")))
+                except websockets.exceptions.ConnectionClosed:
+                    logger.debug("WebSocket closed while forwarding agent message")
+                except Exception:
+                    logger.exception("Error forwarding agent → WebSocket")
 
     async def _handle_client(self, websocket: ServerConnection) -> None:
         """Handle a WebSocket client connection."""
         logger.info("WebSocket client connected")
+        previous = self._websocket
         self._websocket = websocket
+        if previous is not None and previous is not websocket:
+            with contextlib.suppress(Exception):
+                await previous.close()
 
         try:
             async for raw_message in websocket:
@@ -138,7 +148,8 @@ class ACPWebSocketServer:
         except websockets.exceptions.ConnectionClosed:
             logger.info("WebSocket client disconnected")
         finally:
-            self._websocket = None
+            if self._websocket is websocket:
+                self._websocket = None
 
     async def serve(self) -> None:
         """Start the WebSocket server and agent process."""
