@@ -149,3 +149,27 @@ async def test_client_receives_tool_call_from_a_newer_agent() -> None:
 def test_v1_string_protocol_version(wire: Any, expected: int) -> None:
     request = InitializeRequest.model_validate({"protocolVersion": wire})
     assert request.protocol_version == expected
+
+
+def test_default_on_error_falls_back_to_empty_on_required_sequence_fields() -> None:
+    from aclientp.schema import AgentPlanUpdate, SessionModeState
+    from aclientp.schema.v2.config_options import (
+        SessionConfigSelectGroup as V2SessionConfigSelectGroup,
+    )
+    from aclientp.schema.v2.sessions import ListSessionsResponse as V2ListSessionsResponse
+
+    plan = AgentPlanUpdate.model_validate({"entries": None})
+    assert list(plan.entries) == []
+
+    modes = SessionModeState.model_validate({"currentModeId": "m1", "availableModes": "bad"})
+    assert list(modes.available_modes) == []
+
+    sessions = V2ListSessionsResponse.model_validate({"sessions": "bad"})
+    assert list(sessions.sessions) == []
+
+    group = V2SessionConfigSelectGroup.model_validate({
+        "groupId": "g",
+        "name": "Group",
+        "options": [{"bad": 1}],
+    })
+    assert list(group.options) == []

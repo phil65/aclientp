@@ -64,13 +64,35 @@ def _is_local(value: Any) -> bool:
     return isinstance(value, list | tuple) and any(isinstance(v, BaseModel) for v in value)
 
 
-def _default_on_error(value: Any, handler: Any, info: ValidationInfo) -> Any:
-    try:
-        return handler(value)
-    except ValidationError:
-        if _is_local(value):
-            raise
-        raise PydanticUseDefault from None
+def _direct_empty_value(source: Any) -> list[Any] | dict[str, Any] | None:
+    """The empty container of a non-optional list or mapping type."""
+    if isinstance(source, TypeAliasType):
+        return _direct_empty_value(source.__value__)
+    origin = get_origin(source)
+    if origin is Annotated:
+        return _direct_empty_value(get_args(source)[0])
+    if inspect.isclass(origin or source):
+        if issubclass(origin or source, Mapping):
+            return {}
+        if issubclass(origin or source, Sequence) and not issubclass(origin or source, str):
+            return []
+    return None
+
+
+def _default_on_error(source: Any) -> Callable[[Any, Any, ValidationInfo], Any]:
+    empty = _direct_empty_value(source)
+
+    def validate(value: Any, handler: Any, info: ValidationInfo) -> Any:
+        try:
+            return handler(value)
+        except ValidationError:
+            if _is_local(value):
+                raise
+            if empty is not None:
+                return type(empty)()
+            raise PydanticUseDefault from None
+
+    return validate
 
 
 def _skip_invalid_items(value: Any, handler: Any, info: ValidationInfo) -> Any:
@@ -135,7 +157,7 @@ class LenientMarker:
     ) -> core_schema.CoreSchema:
         match self.kind:
             case "default-on-error":
-                function = _default_on_error
+                function = _default_on_error(source)
             case "skip-invalid-items":
                 function = _skip_invalid_items
             case "default-on-null":
