@@ -59,7 +59,9 @@ class ACPFile(AbstractBufferedFile):  # type: ignore[misc]
 
     def _upload_chunk(self, final: bool = False) -> bool:
         """Upload buffered data to file (sync wrapper)."""
-        if final and self.buffer:
+        if not final:
+            return False
+        if self.buffer:
             # Run the async operation in the event loop (`_pipe_file` decodes).
             self.fs.pipe_file(self.path, self.buffer.getvalue())
         return True

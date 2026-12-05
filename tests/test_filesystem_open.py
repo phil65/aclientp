@@ -27,6 +27,23 @@ def test_open_write_and_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         assert f.read() == b"hello"
 
 
+def test_open_write_exceeding_blocksize_keeps_all_chunks(tmp_path: Path) -> None:
+    from aclientp.filesystem import ACPFile
+
+    target = tmp_path / "large.txt"
+    client = HeadlessACPClient(
+        working_dir=tmp_path, allow_file_operations=True, auto_grant_permissions=True
+    )
+    fs = ACPFileSystem(client=client, session_id="s")
+    part1 = b"A" * 64
+    part2 = b"B" * 32
+    with ACPFile(fs, str(target), "wb", block_size=16) as f:
+        f.write(part1)
+        f.flush()
+        f.write(part2)
+    assert target.read_bytes() == part1 + part2
+
+
 async def test_truncated_binary_read_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
