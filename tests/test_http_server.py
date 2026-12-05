@@ -538,3 +538,27 @@ async def test_websocket_accept_failure_cleans_up_connection() -> None:
         await server._websocket(FailingWebSocket())  # type: ignore[arg-type]
     assert server.connections == {}
     assert stopped.is_set()
+
+
+async def test_http_endpoints_cannot_hijack_websocket_connection(
+    flood_server: tuple[str, AcpHttpServer],
+) -> None:
+    url, server = flood_server
+    ws_url = url.replace("http://", "ws://")
+    async with connect_remote_transport(ws_url):
+        (connection_id,) = server.connections
+        assert server.connections[connection_id].connection_stream.has_receiver is True
+        async with httpx2.AsyncClient(timeout=TIMEOUT) as http:
+            get_resp = await http.get(
+                url,
+                headers={"Accept": "text/event-stream", "Acp-Connection-Id": connection_id},
+            )
+            post_resp = await http.post(
+                url,
+                json={"jsonrpc": "2.0", "method": "_inject"},
+                headers={"Acp-Connection-Id": connection_id},
+            )
+            del_resp = await http.delete(url, headers={"Acp-Connection-Id": connection_id})
+        assert get_resp.status_code == 404
+        assert post_resp.status_code == 404
+        assert del_resp.status_code == 404

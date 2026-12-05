@@ -287,6 +287,7 @@ class _Connection:
     """Sessions the client can know: named by a response, a client message or a stream."""
     initial_response: asyncio.Future[JsonMessage] | None = None
     task: asyncio.Task[None] | None = None
+    websocket: bool = False
     closed: bool = False
 
     def __post_init__(self) -> None:
@@ -413,11 +414,17 @@ class AcpHttpServer:
 
     # --- connections ------------------------------------------------------------------
 
-    def _open(self, owner: str) -> tuple[_Connection, MemoryObjectReceiveStream[bytes]]:
+    def _open(
+        self, owner: str, *, websocket: bool = False
+    ) -> tuple[_Connection, MemoryObjectReceiveStream[bytes]]:
         send, receive = anyio.create_memory_object_stream[bytes](max_buffer_size=1024)
         backlog = _Backlog(self.max_buffered_bytes, self.max_output_stall)
         connection = _Connection(
-            connection_id=str(uuid.uuid4()), owner=owner, to_agent=send, backlog=backlog
+            connection_id=str(uuid.uuid4()),
+            owner=owner,
+            to_agent=send,
+            backlog=backlog,
+            websocket=websocket,
         )
         self.connections[connection.connection_id] = connection
         return connection, receive
@@ -483,11 +490,13 @@ class AcpHttpServer:
         return await self.authenticate(conn)
 
     def _owned(self, connection_id: str | None, owner: str) -> _Connection | None:
-        """The caller's connection (other callers' connections look unknown)."""
+        """The caller's HTTP connection (other callers' and WebSocket ones look unknown)."""
         if connection_id is None:
             return None
         connection = self.connections.get(connection_id)
-        return connection if connection is not None and connection.owner == owner else None
+        if connection is None or connection.owner != owner or connection.websocket:
+            return None
+        return connection
 
     # --- HTTP -------------------------------------------------------------------------
 
@@ -664,11 +673,12 @@ class AcpHttpServer:
         if isinstance(owner, tuple):
             await _deny(websocket, *owner)
             return
-        connection, agent_input = self._open(owner)
+        connection, agent_input = self._open(owner, websocket=True)
 
         # Everything goes out on the socket in order; using the connection stream means
         # ending the connection (agent gone, client stalled) also closes the socket.
         outbox = connection.connection_stream
+        outbox.has_receiver = True
         sender: asyncio.Task[None] | None = None
         try:
 
