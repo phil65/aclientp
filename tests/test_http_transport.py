@@ -372,3 +372,46 @@ async def test_sse_preserves_unicode_line_separators_in_json() -> None:
         assert res.stop_reason == "end_turn"
         assert received_text == [special_text]
         await conn.close()
+
+
+async def test_session_reattach_recovers_when_pre_post_get_fails() -> None:
+    """A 404/409 on GET before session/load POST must not poison subsequent prompts."""
+    from aclientp.schema import LoadSessionRequest
+
+    attached = False
+    server = FakeServer()
+    original_get = server._get
+    original_post = server._post
+
+    def gated_get(request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("acp-session-id") == SESSION and not attached:
+            return httpx2.Response(404, text="Session not attached yet")
+        return original_get(request)
+
+    async def load_post(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attached
+        message = anyenv.load_json(request.content, return_type=dict)
+        if message.get("method") == "session/load":
+            attached = True
+            await server.conn_queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            return httpx2.Response(202)
+        return await original_post(request)
+
+    server._get = gated_get  # type: ignore[method-assign]
+    server._post = load_post  # type: ignore[method-assign]
+
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.load_session(
+                LoadSessionRequest(cwd="/tmp", mcp_servers=[], session_id=SESSION)
+            )
+            res = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="hello")])
+            )
+        assert res.stop_reason == "end_turn"
+        await conn.close()

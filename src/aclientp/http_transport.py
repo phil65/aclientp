@@ -310,9 +310,15 @@ class _HttpConnection:
         session = self.sessions.get(session_id)
         if session is None:
             return True
-        if session.error is not None and not reattach:
-            await self._fail_or_close(message, session.error)
-            return False
+        if session.error is not None:
+            if not reattach:
+                await self._fail_or_close(message, session.error)
+                return False
+            # Pre-POST GET failed (e.g. session not yet attached on server or prior stream
+            # still closing): drop the dead entry so a fresh stream can open after POST.
+            if self.sessions.get(session_id) is session:
+                del self.sessions[session_id]
+            return True
         key = _id_key(message.get("id"))
         if _is_request(message) and key is not None:
             session.pending.add(key)
