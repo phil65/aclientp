@@ -94,3 +94,33 @@ async def test_stdin_stream_reads_and_keeps_data_of_a_cancelled_receive() -> Non
         writer.close()
         with pytest.raises(anyio.EndOfStream):
             await asyncio.wait_for(stream.receive(), TIMEOUT)
+        # Subsequent receives after EOF must also raise EndOfStream instead of hanging.
+        with pytest.raises(anyio.EndOfStream):
+            await asyncio.wait_for(stream.receive(), TIMEOUT)
+
+
+async def test_stdin_stream_cancelled_receive_preserves_order_and_eof() -> None:
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        stream = StdinStream(reader.fileno())
+        first = asyncio.create_task(stream.receive())
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # Start a new receive while the cancelled read is still blocked in os.read().
+        second = asyncio.create_task(stream.receive())
+        await asyncio.sleep(0.05)
+        writer.write(b"first\n")
+        assert await asyncio.wait_for(second, TIMEOUT) == b"first\n"
+
+        # A cancelled receive that consumes EOF must still surface EndOfStream later.
+        third = asyncio.create_task(stream.receive())
+        await asyncio.sleep(0.05)
+        third.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await third
+        writer.close()
+        await asyncio.sleep(0.05)
+        with pytest.raises(anyio.EndOfStream):
+            await asyncio.wait_for(stream.receive(), TIMEOUT)

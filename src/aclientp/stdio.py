@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import contextlib
 from contextlib import asynccontextmanager
 import os
@@ -41,8 +42,13 @@ class StdinStream(ByteReceiveStream):
     def __init__(self, fd: int | None = None) -> None:
         """Read from file descriptor ``fd`` (default: stdin's)."""
         self._fd = fd
-        self._requests: queue.SimpleQueue[tuple[asyncio.Future[bytes], int]] = queue.SimpleQueue()
+        self._requests: queue.SimpleQueue[tuple[asyncio.AbstractEventLoop, int]] = (
+            queue.SimpleQueue()
+        )
+        self._waiters: deque[tuple[asyncio.Future[bytes], int]] = deque()
         self._thread: threading.Thread | None = None
+        self._reading = False
+        self._eof = False
         self._unclaimed = b""  # Read for a receive() that was cancelled meanwhile
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
@@ -50,45 +56,77 @@ class StdinStream(ByteReceiveStream):
         if self._unclaimed:
             data, self._unclaimed = self._unclaimed[:max_bytes], self._unclaimed[max_bytes:]
             return data
+        if self._eof:
+            raise anyio.EndOfStream
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes] = loop.create_future()
+        self._waiters.append((future, max_bytes))
+        self._schedule_read(loop, max_bytes)
+        data = await future
+        if not data:
+            raise anyio.EndOfStream
+        return data
+
+    def _schedule_read(self, loop: asyncio.AbstractEventLoop, max_bytes: int) -> None:
+        if self._reading or self._eof:
+            return
         if self._thread is None:
             fd = sys.stdin.fileno() if self._fd is None else self._fd
             self._thread = threading.Thread(
                 target=self._read_loop, args=(fd,), name="acp-stdin", daemon=True
             )
             self._thread.start()
-        future: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-        self._requests.put((future, max_bytes))
-        data = await future
-        if not data:
-            raise anyio.EndOfStream
-        return data
+        self._reading = True
+        self._requests.put((loop, max_bytes))
 
     def _read_loop(self, fd: int) -> None:
         while True:
-            future, max_bytes = self._requests.get()
+            loop, max_bytes = self._requests.get()
             try:
                 # Returns as soon as any data is available (up to max_bytes)
                 data = os.read(fd, max_bytes)
             except Exception as exc:  # noqa: BLE001
-                self._deliver(future, None, exc)
+                self._deliver(loop, None, exc)
                 continue
-            self._deliver(future, data, None)
+            self._deliver(loop, data, None)
             if not data:
                 return
 
     def _deliver(
-        self, future: asyncio.Future[bytes], data: bytes | None, exc: Exception | None
+        self, loop: asyncio.AbstractEventLoop, data: bytes | None, exc: Exception | None
     ) -> None:
-        def settle() -> None:
-            if future.cancelled():
-                self._unclaimed += data or b""
-            elif exc is not None:
-                future.set_exception(exc)
-            else:
-                future.set_result(data or b"")
-
         with contextlib.suppress(RuntimeError):  # The event loop is closed
-            future.get_loop().call_soon_threadsafe(settle)
+            loop.call_soon_threadsafe(self._on_read, data, exc)
+
+    def _on_read(self, data: bytes | None, exc: Exception | None) -> None:
+        self._reading = False
+        if exc is not None:
+            while self._waiters:
+                waiter, _ = self._waiters.popleft()
+                if not waiter.cancelled():
+                    waiter.set_exception(exc)
+                    break
+        elif not data:
+            self._eof = True
+            while self._waiters:
+                waiter, _ = self._waiters.popleft()
+                if not waiter.cancelled():
+                    waiter.set_result(b"")
+            return
+        else:
+            self._unclaimed += data
+            while self._unclaimed and self._waiters:
+                waiter, max_bytes = self._waiters.popleft()
+                if waiter.cancelled():
+                    continue
+                chunk, self._unclaimed = self._unclaimed[:max_bytes], self._unclaimed[max_bytes:]
+                waiter.set_result(chunk)
+        # Drop any cancelled waiters left at the head and continue reading if needed.
+        while self._waiters and self._waiters[0][0].cancelled():
+            self._waiters.popleft()
+        if self._waiters:
+            waiter, max_bytes = self._waiters[0]
+            self._schedule_read(waiter.get_loop(), max_bytes)
 
     async def aclose(self) -> None:
         """Close is a no-op for stdin."""
