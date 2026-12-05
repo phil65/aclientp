@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -80,10 +79,13 @@ class DefaultMessageDispatcher(MessageDispatcher):
 
     async def stop(self) -> None:
         await self.queue.close()
-        if self._task is not None:
-            with suppress(asyncio.CancelledError):
-                await self._task
+        if (task := self._task) is not None:
             self._task = None
+            try:
+                await task
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
 
     def _dispatch_request(self, task: RpcTask) -> None:
         msg = task.message

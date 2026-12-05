@@ -46,6 +46,17 @@ async def test_v1_test_agent_negotiates_down_to_v1() -> None:
     await asyncio.wait_for(runner, TIMEOUT)
 
 
+async def test_run_agent_closes_cleanly_under_anyio_cancel_scope() -> None:
+    writer, reader, peer = make_streams()
+    before = set(asyncio.all_tasks())
+    with anyio.move_on_after(0.05):
+        await run_agent(EchoAgent(), writer, reader)
+    await asyncio.sleep(0)
+    leaked = [t for t in asyncio.all_tasks() - before if not t.done()]
+    assert leaked == []
+    await peer.hang_up()
+
+
 # --- stdin reader -----------------------------------------------------------------
 
 AGENT_EXITS_ON_ITS_OWN = """

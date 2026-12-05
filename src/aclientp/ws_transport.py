@@ -125,7 +125,8 @@ async def connect_websocket_transport(
     try:
         yield _FrameReader(websocket), _FrameWriter(websocket)
     finally:
-        await websocket.close()
+        with anyio.CancelScope(shield=True):
+            await websocket.close()
 
 
 @asynccontextmanager

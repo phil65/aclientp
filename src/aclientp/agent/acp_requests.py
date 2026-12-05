@@ -3,6 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import structlog
 
 from aclientp.schema import (
@@ -243,7 +244,8 @@ class ACPRequests:
             return output_response.output, exit_result.exit_code
 
         finally:  # Always release terminal
-            await self.release_terminal(terminal_id, metadata=metadata)
+            with anyio.CancelScope(shield=True):
+                await self.release_terminal(terminal_id, metadata=metadata)
 
     async def elicit(self, request: ElicitationRequest) -> ElicitationResponse:
         """Ask the user for structured input (``elicitation/create``), scoped to this session.

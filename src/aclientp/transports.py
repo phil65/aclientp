@@ -284,10 +284,11 @@ async def _run_until_closed(
     try:
         await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for waiter in waiters:
-            waiter.cancel()
-        await asyncio.gather(*waiters, return_exceptions=True)
-        await conn.close()
+        with anyio.CancelScope(shield=True):
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+            await conn.close()
 
 
 async def _serve_stdio(spec: _AgentSpec, shutdown_event: asyncio.Event | None) -> None:
@@ -430,8 +431,11 @@ async def _serve_http(
     try:
         await uvicorn_server.serve()
     finally:
-        stopper.cancel()
-        await server.close()
+        with anyio.CancelScope(shield=True):
+            stopper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stopper
+            await server.close()
 
 
 class _WebSocketReadStream(ByteReceiveStream):

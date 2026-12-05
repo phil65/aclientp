@@ -542,9 +542,11 @@ async def connect_http_transport(
             try:
                 yield _InboxReader(receive_inbox), _PostWriter(connection)
             finally:
-                await connection.close_inbox()
-                await connection.terminate()
-                tg.cancel_scope.cancel()
+                with anyio.CancelScope(shield=True):
+                    tg.cancel_scope.cancel()
+                    await connection.close_inbox()
+                    await connection.terminate()
     finally:
         if owned:
-            await client.aclose()
+            with anyio.CancelScope(shield=True):
+                await client.aclose()

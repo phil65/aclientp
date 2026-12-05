@@ -316,7 +316,8 @@ async def run_agent(
     try:
         await conn.wait_closed()
     finally:
-        await conn.close()
+        with anyio.CancelScope(shield=True):
+            await conn.close()
 
 
 def connect_to_agent(

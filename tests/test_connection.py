@@ -677,3 +677,29 @@ async def test_observers_see_the_message_itself_not_a_copy() -> None:
         assert incoming["params"] is handled[0]
     finally:
         await conn.close()
+
+
+async def test_close_completes_under_cancelled_anyio_scope() -> None:
+    import anyio
+
+    writer, reader, _peer = make_streams()
+    conn = Connection(_noop_handler, writer, reader)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await conn.close()
+    assert conn.closed
+    assert conn._disconnected.is_set()
+    assert not conn._tasks._tasks
+
+
+async def test_run_command_releases_terminal_under_anyio_cancellation() -> None:
+    import anyio
+
+    from aclientp.agent.acp_requests import ACPRequests
+    from aclientp.client.implementations.headless_client import HeadlessACPClient
+
+    client = HeadlessACPClient()
+    requests = ACPRequests(client, "sess-1")
+    with anyio.move_on_after(0.1):
+        await requests.run_command("sleep", args=["10"])
+    assert client.list_active_terminals() == []

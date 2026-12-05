@@ -167,10 +167,15 @@ class Connection:
         if self._closed:
             return
         self._closed = True
-        await self._dispatcher.stop()
-        await self._sender.close()
-        await self._tasks.shutdown()
-        self._disconnect(ConnectionError("Connection closed"))
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._dispatcher.stop()
+                await self._sender.close()
+            finally:
+                try:
+                    await self._tasks.shutdown()
+                finally:
+                    self._disconnect(ConnectionError("Connection closed"))
 
     async def wait_closed(self) -> None:
         """Wait until the peer disconnected (EOF) or the connection was closed."""
