@@ -319,3 +319,56 @@ async def test_batch_array_yields_invalid_request_and_keeps_transport_open() -> 
             init = await conn.initialize(InitializeRequest(protocol_version=1))
             assert init.protocol_version == 1
             await conn.close()
+
+
+async def test_sse_preserves_unicode_line_separators_in_json() -> None:
+    """U+2028, U+2029, and U+0085 inside JSON strings must not split SSE lines."""
+    special_text = "line1\u2028line2\u2029line3\x85end"
+    received_text: list[str] = []
+
+    class CaptureClient(NoOpClient):
+        async def session_update(self, params: SessionNotification) -> None:
+            content = getattr(params.update, "content", None)
+            if content is not None and hasattr(content, "text"):
+                received_text.append(content.text)
+
+    server = FakeServer()
+    original_post = server._post
+
+    async def post_with_unicode(request: httpx2.Request) -> httpx2.Response:
+        message = anyenv.load_json(request.content, return_type=dict)
+        if message.get("method") == "session/prompt":
+            queue = server._session_queue(request.headers["acp-session-id"])
+            update = {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": special_text},
+            }
+            await queue.put({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": SESSION, "update": update},
+            })
+            await queue.put({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"stopReason": "end_turn"},
+            })
+            return httpx2.Response(202)
+        return await original_post(request)
+
+    server._post = post_with_unicode  # type: ignore[method-assign]
+
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: CaptureClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            res = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="go")])
+            )
+        assert res.stop_reason == "end_turn"
+        assert received_text == [special_text]
+        await conn.close()

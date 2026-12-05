@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import importlib.util
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import anyenv
@@ -44,7 +45,7 @@ from aclientp._json import decode_object
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
     from anyio.abc import TaskGroup
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -174,7 +175,7 @@ class _HttpConnection:
     async def _read_sse(self, response: httpx2.Response) -> None:
         """Deliver every ``data:`` event of an SSE response (comments are keep-alives)."""
         data: list[str] = []
-        async for line in response.aiter_lines():
+        async for line in _iter_sse_lines(response):
             if not line:
                 if data:
                     payload = "\n".join(data)
@@ -433,6 +434,36 @@ class _HttpConnection:
                 await self.client.delete(self.url, headers=headers)
             except httpx2.HTTPError as exc:
                 logger.debug("ACP DELETE failed: %s", exc)
+
+
+_SSE_LINE_BREAK = re.compile(r"\r\n|\n|\r")
+
+
+async def _iter_sse_lines(response: httpx2.Response) -> AsyncIterator[str]:
+    """Yield lines split strictly on CRLF, LF, or CR per the WHATWG SSE spec.
+
+    Unlike ``response.aiter_lines()`` (which delegates to ``str.splitlines()``), this does
+    not split on Unicode line separators such as U+2028, U+2029, or U+0085 that are valid
+    unescaped characters inside JSON strings.
+    """
+    buffer = ""
+    first = True
+    async for chunk in response.aiter_text():
+        if not chunk:
+            continue
+        if first:
+            first = False
+            chunk = chunk.removeprefix("\ufeff")
+        buffer += chunk
+        # Keep a trailing '\r' in case the next chunk starts with '\n'.
+        end = len(buffer) - 1 if buffer.endswith("\r") else len(buffer)
+        pos = 0
+        for match in _SSE_LINE_BREAK.finditer(buffer, 0, end):
+            yield buffer[pos : match.start()]
+            pos = match.end()
+        buffer = buffer[pos:]
+    if buffer:
+        yield buffer[:-1] if buffer.endswith("\r") else buffer
 
 
 def _key_to_id(key: str) -> object:
