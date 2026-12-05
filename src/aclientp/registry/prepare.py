@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import httpx2
 
-from aclientp.registry.archive import extract_binary
+from aclientp.registry.archive import extract_binary, validate_binary_name
 
 
 if TYPE_CHECKING:
@@ -57,11 +57,12 @@ async def prepare_binary(
     bin_dir: Path,
 ) -> list[str]:
     """Download + extract a binary distribution if not already cached."""
+    binary_name = validate_binary_name(Path(dist.cmd).name)
     bin_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = bin_dir / Path(dist.cmd).name
+    bin_path = bin_dir / binary_name
     cmd = [str(bin_path), *dist.args, *extra_args]
 
-    if bin_path.exists():
+    if bin_path.is_file():
         logger.info("Binary already cached at %s", bin_path)
         return cmd
 
@@ -79,10 +80,9 @@ async def prepare_binary(
         await asyncio.to_thread(
             extract_binary,
             archive_path=Path(tmp.name),
-            binary_name=Path(dist.cmd).name,
+            binary_name=binary_name,
             dest_dir=bin_dir,
         )
 
-    bin_path.chmod(0o755)
     logger.info("Binary installed to %s", bin_path)
     return cmd
