@@ -1,0 +1,1993 @@
+"""Tests for client-side ACP v1 compatibility (``aclientp.v1_compat``)."""
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import anyenv
+import anyio
+import pytest
+
+from aclientp import Agent, AgentSideConnection, is_v1_initialize_result, wrap_v1_compat
+from aclientp.exceptions import RequestError
+from aclientp.schema import (
+    AgentCapabilities as V1AgentCapabilities,
+    AgentMessageChunk as V1AgentMessageChunk,
+    FileEditToolCallContent as V1DiffContent,
+    Implementation as V1Implementation,
+    InitializeRequest as V1InitializeRequest,
+    InitializeResponse as V1InitializeResponse,
+    LoadSessionRequest as V1LoadSessionRequest,
+    LoadSessionResponse as V1LoadSessionResponse,
+    McpCapabilities as V1McpCapabilities,
+    NewSessionRequest as V1NewSessionRequest,
+    NewSessionResponse as V1NewSessionResponse,
+    PermissionOption as V1PermissionOption,
+    PromptCapabilities as V1PromptCapabilities,
+    PromptRequest as V1PromptRequest,
+    PromptResponse as V1PromptResponse,
+    RequestPermissionRequest as V1RequestPermissionRequest,
+    SelectSessionConfigOption as V1SelectConfigOption,
+    SessionConfigSelectOption as V1SelectOption,
+    SessionNotification as V1SessionNotification,
+    SetSessionConfigOptionRequest as V1SetConfigOptionRequest,
+    SetSessionConfigOptionResponse as V1SetConfigOptionResponse,
+    ToolCallProgress as V1ToolCallProgress,
+    ToolCallStart as V1ToolCallStart,
+    ToolCallUpdate as V1ToolCallUpdate,
+    Usage as V1Usage,
+)
+from aclientp.schema.v2 import (
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    AvailableCommandsUpdate,
+    BooleanSessionConfigOption,
+    CloseSessionRequest,
+    Command,
+    ConfigOptionUpdate,
+    Diff,
+    ForkSessionRequest,
+    IdleStateSessionUpdate,
+    Implementation,
+    InitializeRequest,
+    InitializeResponse,
+    ListSessionsRequest,
+    McpServerAcp,
+    McpServerStdio,
+    MessageMcpRequest,
+    MessageMcpResponse,
+    MessageMcpResult,
+    ModifyDiffChange,
+    NewSessionRequest,
+    NewSessionResponse,
+    PlanItems,
+    PlanUpdate,
+    PromptRequest,
+    PromptResponse,
+    ReplayFromStart,
+    RequestPermissionRequest,
+    RequestPermissionResponse,
+    ResumeSessionRequest,
+    RunningStateSessionUpdate,
+    SelectedPermissionOutcome,
+    SelectSessionConfigOption,
+    SetConfigOptionBooleanRequest,
+    SetConfigOptionIdRequest,
+    SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse,
+    SystemPrompt,
+    TextCommandInput,
+    TextContent,
+    ToolCallPermissionSubject,
+    ToolCallSessionUpdate,
+    UnknownReplayFrom,
+    UpdateSessionNotification,
+    supports,
+)
+from aclientp.v1_compat import (
+    V1_MODE_CONFIG_ID,
+    V1_MODEL_CONFIG_ID,
+    format_rpc_error_detail,
+)
+from aclientp.v2.agent import Agent as V2Agent, AgentSideConnection as V2AgentSideConnection
+from aclientp.v2.client import Client as V2Client, ClientSideConnection as V2ClientSideConnection
+from tests.streams import TIMEOUT, MemoryReader, MemoryWriter, Peer, make_streams
+
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+
+INFO = Implementation(name="v2-test-client", version="1.0.0")
+
+
+def _pipe() -> tuple[MemoryWriter, MemoryReader]:
+    send, receive = anyio.create_memory_object_stream[bytes](100)
+    return MemoryWriter(send), MemoryReader(receive)
+
+
+# --- Helper unit tests ---------------------------------------------------------------
+
+
+def test_is_v1_initialize_result_detects_v1_and_v1_shaped_v2() -> None:
+    assert is_v1_initialize_result({"protocolVersion": 1, "agentInfo": {"name": "agy"}}) is True
+    assert (
+        is_v1_initialize_result({
+            "protocolVersion": 2,
+            "agentInfo": {"name": "antigravity-acp", "version": "1.5.2"},
+            "agentCapabilities": {},
+        })
+        is True
+    )
+    assert (
+        is_v1_initialize_result({
+            "protocolVersion": 2,
+            "info": {"name": "claude-agent-acp", "version": "0.24.0"},
+            "capabilities": {},
+        })
+        is False
+    )
+    assert is_v1_initialize_result({"protocolVersion": 3, "info": {"name": "future"}}) is False
+    # Python bool is a subclass of int: True must not match protocolVersion == 1.
+    assert is_v1_initialize_result({"protocolVersion": True}) is False
+    assert is_v1_initialize_result(None) is False
+    assert is_v1_initialize_result("v1") is False
+
+
+def test_format_rpc_error_detail() -> None:
+    assert (
+        format_rpc_error_detail("Internal error", {"details": "OAuth token expired"})
+        == "Internal error: OAuth token expired"
+    )
+    assert (
+        format_rpc_error_detail("Internal error", "Rate limit exceeded")
+        == "Internal error: Rate limit exceeded"
+    )
+    assert format_rpc_error_detail("Auth required", {"message": "Auth required"}) == "Auth required"
+    assert format_rpc_error_detail("Internal error", None) == "Internal error"
+    assert (
+        format_rpc_error_detail("  ", {"error": "Something broke"})
+        == "Agent error: Something broke"
+    )
+
+
+# --- Mock raw-wire v1 agent (mirrors .ref/v1-compat.test.ts) -------------------------
+
+
+type NotifyFn = Callable[[str, dict[str, Any]], Awaitable[None]]
+type RequestClientFn = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+type OnPromptFn = Callable[
+    [dict[str, Any], NotifyFn, RequestClientFn],
+    Awaitable[dict[str, Any]],
+]
+
+
+type OnLoadFn = Callable[
+    [dict[str, Any], NotifyFn],
+    Awaitable[dict[str, Any]],
+]
+
+
+@dataclass
+class V1MockLog:
+    methods: list[str] = field(default_factory=list)
+    news: list[dict[str, Any]] = field(default_factory=list)
+    loads: list[dict[str, Any]] = field(default_factory=list)
+    resumes: list[dict[str, Any]] = field(default_factory=list)
+    forks: list[dict[str, Any]] = field(default_factory=list)
+    lists: list[dict[str, Any]] = field(default_factory=list)
+    set_config_options: list[dict[str, Any]] = field(default_factory=list)
+    set_models: list[dict[str, Any]] = field(default_factory=list)
+    set_modes: list[dict[str, Any]] = field(default_factory=list)
+    closes: list[dict[str, Any]] = field(default_factory=list)
+    client_responses: list[dict[str, Any]] = field(default_factory=list)
+
+
+class MockV1Agent:
+    """Raw JSON-RPC v1 peer for protocol translation tests."""
+
+    def __init__(
+        self,
+        peer: Peer,
+        *,
+        protocol_version: int = 1,
+        load_session: bool = True,
+        supports_resume: bool = False,
+        supports_list: bool = False,
+        supports_close: bool = False,
+        antigravity_system_prompt: bool = False,
+        native_system_prompt: bool = False,
+        mcp_acp: bool = False,
+        native_config_options: bool = False,
+        on_prompt: OnPromptFn | None = None,
+        on_load: OnLoadFn | None = None,
+    ) -> None:
+        self.peer = peer
+        self.protocol_version = protocol_version
+        self.load_session = load_session
+        self.supports_resume = supports_resume
+        self.supports_list = supports_list
+        self.supports_close = supports_close
+        self.antigravity_system_prompt = antigravity_system_prompt
+        self.native_system_prompt = native_system_prompt
+        self.mcp_acp = mcp_acp
+        self.native_config_options = native_config_options
+        self.on_prompt = on_prompt
+        self.on_load = on_load
+        self.log = V1MockLog()
+
+        self.current_model = "gemini-4-neon"
+        self.current_mode = "default"
+        self.current_thought = "high"
+        self.current_verbose = False
+        self._next_id = 1000
+        self._pending_client_reqs: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._loop_task = asyncio.create_task(self._run())
+
+    def _make_native_config_options(self) -> list[dict[str, Any]]:
+        thought_options = (
+            [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra"},
+            ]
+            if self.current_model == "gemini-4-neon"
+            else [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+            ]
+        )
+        return [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": self.current_model,
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": self.current_thought,
+                "options": thought_options,
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": self.current_mode,
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "plan", "name": "Plan"},
+                ],
+            },
+            {
+                "id": "verbose",
+                "name": "Verbose",
+                "type": "boolean",
+                "currentValue": self.current_verbose,
+            },
+        ]
+
+    async def notify(self, method: str, params: dict[str, Any]) -> None:
+        await self.peer.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def request_client(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_client_reqs[req_id] = fut
+        await self.peer.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        return await fut
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                msg = await self.peer.receive()
+                task = asyncio.create_task(self._dispatch(msg))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+        except anyio.EndOfStream, anyio.ClosedResourceError, asyncio.CancelledError:
+            return
+
+    async def _dispatch(self, msg: dict[str, Any]) -> None:
+        msg_id = msg.get("id")
+        if (
+            isinstance(msg_id, int)
+            and not isinstance(msg_id, bool)
+            and "method" not in msg
+            and msg_id in self._pending_client_reqs
+        ):
+            fut = self._pending_client_reqs.pop(msg_id)
+            self.log.client_responses.append(msg)
+            if not fut.done():
+                fut.set_result(msg)
+            return
+
+        method = str(msg.get("method") or "")
+        params: dict[str, Any] = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        self.log.methods.append(method)
+
+        if method == "initialize":
+            session_caps: dict[str, Any] = {}
+            if self.supports_resume:
+                session_caps["resume"] = {}
+            if self.supports_list:
+                session_caps["list"] = {}
+            if self.supports_close:
+                session_caps["close"] = {}
+            if self.native_system_prompt:
+                session_caps["systemPrompt"] = {}
+            agent_caps: dict[str, Any] = {
+                "loadSession": self.load_session,
+                "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
+                "mcpCapabilities": {
+                    "http": True,
+                    **({"acp": True} if self.mcp_acp else {}),
+                },
+                "sessionCapabilities": session_caps,
+            }
+            if self.antigravity_system_prompt:
+                agent_caps["_meta"] = {"antigravity": {"systemPrompt": {"append": True}}}
+            await self.peer.send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": self.protocol_version,
+                    "agentInfo": {"name": "Fake v1 Agent", "version": "1.5.24"},
+                    "agentCapabilities": agent_caps,
+                    "authMethods": [
+                        {"id": "oauth-personal", "name": "Google", "description": "OAuth"}
+                    ],
+                },
+            })
+        elif method == "session/new":
+            self.log.news.append(params)
+            result: dict[str, Any] = (
+                {
+                    "sessionId": "v1-sess-1",
+                    "configOptions": self._make_native_config_options(),
+                    "availableCommands": [
+                        {
+                            "name": "review",
+                            "description": "Review code",
+                            "input": {"hint": "file"},
+                        }
+                    ],
+                }
+                if self.native_config_options
+                else {
+                    "sessionId": "v1-sess-1",
+                    "models": {
+                        "currentModelId": self.current_model,
+                        "availableModels": [
+                            {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                            {"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                        ],
+                    },
+                    "modes": {
+                        "currentModeId": self.current_mode,
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "plan", "name": "Plan"},
+                        ],
+                    },
+                }
+            )
+            await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+        elif method == "session/load":
+            self.log.loads.append(params)
+            if self.on_load is not None:
+                outcome = await self.on_load(params, self.notify)
+                if "__error" in outcome:
+                    await self.peer.send({
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": outcome["__error"],
+                    })
+                else:
+                    await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": outcome})
+            else:
+                res: dict[str, Any] = {}
+                if self.native_config_options:
+                    res["configOptions"] = self._make_native_config_options()
+                await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": res})
+        elif method == "session/resume":
+            self.log.resumes.append(params)
+            res = {}
+            if self.native_config_options:
+                res["configOptions"] = self._make_native_config_options()
+            await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": res})
+        elif method == "session/list":
+            self.log.lists.append(params)
+            await self.peer.send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "sessions": [{"sessionId": "v1-sess-1", "cwd": "/work", "title": "Saved"}]
+                },
+            })
+        elif method == "session/fork":
+            self.log.forks.append(params)
+            await self.peer.send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "sessionId": "v1-sess-fork-1",
+                    "configOptions": self._make_native_config_options()
+                    if self.native_config_options
+                    else [],
+                },
+            })
+        elif method == "session/set_config_option":
+            self.log.set_config_options.append(params)
+            cid = params.get("configId")
+            val = params.get("value")
+            if cid == "model":
+                self.current_model = str(val)
+            elif cid == "mode":
+                self.current_mode = str(val)
+            elif cid == "thought_level":
+                self.current_thought = str(val)
+            elif cid == "verbose" and isinstance(val, bool):
+                self.current_verbose = val
+            await self.peer.send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"configOptions": self._make_native_config_options()},
+            })
+        elif method == "session/set_model":
+            self.log.set_models.append(params)
+            self.current_model = str(params.get("modelId"))
+            await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        elif method == "session/set_mode":
+            self.log.set_modes.append(params)
+            self.current_mode = str(params.get("modeId"))
+            await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        elif method == "session/close":
+            self.log.closes.append(params)
+            await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        elif method == "session/prompt":
+            outcome = (
+                await self.on_prompt(params, self.notify, self.request_client)
+                if self.on_prompt is not None
+                else {"stopReason": "end_turn"}
+            )
+            if "__error" in outcome:
+                await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "error": outcome["__error"]})
+            else:
+                await self.peer.send({"jsonrpc": "2.0", "id": msg_id, "result": outcome})
+        elif "id" in msg:
+            await self.peer.send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            })
+
+    async def close(self) -> None:
+        self._loop_task.cancel()
+        for task in list(self._bg_tasks):
+            task.cancel()
+        await asyncio.gather(self._loop_task, *self._bg_tasks, return_exceptions=True)
+
+
+class RecordingV2Client(V2Client):
+    """v2 client that records updates, permissions, and MCP calls."""
+
+    def __init__(self) -> None:
+        self.updates: list[UpdateSessionNotification] = []
+        self.permission_requests: list[RequestPermissionRequest] = []
+        self.mcp_requests: list[MessageMcpRequest] = []
+        self.idle_event = asyncio.Event()
+
+    async def session_update(self, params: UpdateSessionNotification) -> None:
+        self.updates.append(params)
+        if isinstance(params.update, IdleStateSessionUpdate):
+            self.idle_event.set()
+
+    async def request_permission(
+        self, params: RequestPermissionRequest
+    ) -> RequestPermissionResponse:
+        self.permission_requests.append(params)
+        return RequestPermissionResponse(
+            outcome=SelectedPermissionOutcome(option_id=params.options[0].option_id)
+        )
+
+    async def mcp_message(self, params: MessageMcpRequest) -> MessageMcpResponse:
+        self.mcp_requests.append(params)
+        return MessageMcpResult(result={"tools": [{"name": "box"}]})
+
+
+# --- Ported cases from .ref/v1-compat.test.ts ----------------------------------------
+
+
+async def test_native_v1_config_options_and_close() -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        supports_close=True,
+        native_config_options=True,
+    )
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert init.protocol_version == 2
+        assert init.info.name == "Fake v1 Agent"
+        assert init.info.version == "1.5.24"
+        assert supports(init.capabilities, "session.prompt.image")
+        assert not supports(init.capabilities, "session.prompt.audio")
+        assert supports(init.capabilities, "session.prompt.embeddedContext")
+        assert supports(init.capabilities, "session.mcp.http")
+        assert not supports(init.capabilities, "session.mcp.acp")
+        assert init.auth_methods is not None
+        assert init.auth_methods[0].method_id == "oauth-personal"
+
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        assert session.session_id == "v1-sess-1"
+        assert [o.config_id for o in session.config_options] == [
+            "model",
+            "thought_level",
+            "mode",
+            "verbose",
+        ]
+        assert session.available_commands == [
+            Command(
+                name="review",
+                description="Review code",
+                input=TextCommandInput(hint="file"),
+            )
+        ]
+
+        # Switch select model -> `type: "id"` stripped; dynamic thought_level options update.
+        updated = await asyncio.wait_for(
+            conn.set_session_config_option(
+                SetConfigOptionIdRequest(
+                    session_id=session.session_id,
+                    config_id="model",
+                    value="claude-opus-5-5",
+                )
+            ),
+            TIMEOUT,
+        )
+        assert "type" not in mock.log.set_config_options[0]
+        assert mock.log.set_config_options[0] == {
+            "sessionId": "v1-sess-1",
+            "configId": "model",
+            "value": "claude-opus-5-5",
+        }
+        opus_thought = next(o for o in updated.config_options if o.config_id == "thought_level")
+        assert isinstance(opus_thought, SelectSessionConfigOption)
+        assert [o.value for o in opus_thought.options] == ["low", "high"]  # type: ignore[union-attr]
+
+        # Toggle boolean option -> `type: "boolean"` preserved for v1.35 compatibility.
+        updated_bool = await asyncio.wait_for(
+            conn.set_session_config_option(
+                SetConfigOptionBooleanRequest(
+                    session_id=session.session_id,
+                    config_id="verbose",
+                    value=True,
+                )
+            ),
+            TIMEOUT,
+        )
+        assert mock.log.set_config_options[1]["type"] == "boolean"
+        verbose_opt = next(o for o in updated_bool.config_options if o.config_id == "verbose")
+        assert isinstance(verbose_opt, BooleanSessionConfigOption)
+        assert verbose_opt.current_value is True
+
+        await asyncio.wait_for(
+            conn.close_session(CloseSessionRequest(session_id=session.session_id)), TIMEOUT
+        )
+        assert len(mock.log.closes) == 1
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_synthesized_model_mode_options_v1_claiming_v2_and_short_circuited_close() -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(
+        peer,
+        protocol_version=2,  # v1-shaped server echoing 2
+        supports_close=False,
+        native_config_options=False,
+    )
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert init.info.name == "Fake v1 Agent"
+
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        model_opt = next(o for o in session.config_options if o.category == "model")
+        mode_opt = next(o for o in session.config_options if o.category == "mode")
+        assert model_opt.config_id == V1_MODEL_CONFIG_ID
+        assert mode_opt.config_id == V1_MODE_CONFIG_ID
+
+        after_model = await asyncio.wait_for(
+            conn.set_session_config_option(
+                SetConfigOptionIdRequest(
+                    session_id=session.session_id,
+                    config_id=V1_MODEL_CONFIG_ID,
+                    value="claude-opus-5-5",
+                )
+            ),
+            TIMEOUT,
+        )
+        assert mock.log.set_models == [{"sessionId": "v1-sess-1", "modelId": "claude-opus-5-5"}]
+        assert (
+            next(
+                o for o in after_model.config_options if o.config_id == V1_MODEL_CONFIG_ID
+            ).current_value
+            == "claude-opus-5-5"
+        )
+
+        after_mode = await asyncio.wait_for(
+            conn.set_session_config_option(
+                SetConfigOptionIdRequest(
+                    session_id=session.session_id,
+                    config_id=V1_MODE_CONFIG_ID,
+                    value="plan",
+                )
+            ),
+            TIMEOUT,
+        )
+        assert mock.log.set_modes == [{"sessionId": "v1-sess-1", "modeId": "plan"}]
+        assert (
+            next(
+                o for o in after_mode.config_options if o.config_id == V1_MODE_CONFIG_ID
+            ).current_value
+            == "plan"
+        )
+
+        # session/close short-circuited because agent didn't advertise close.
+        await asyncio.wait_for(
+            conn.close_session(CloseSessionRequest(session_id=session.session_id)), TIMEOUT
+        )
+        assert mock.log.closes == []
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_prompt_mcp() -> None:
+    writer, reader, peer = make_streams()
+    log_ref: list[V1MockLog] = []
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        session_id = str(params["sessionId"])
+        assert "idempotencyKey" not in params
+        sent_servers = log_ref[0].news[0]["mcpServers"]
+        acp_server = next(s for s in sent_servers if s.get("type") == "acp")
+        assert acp_server["name"] == "cad"
+
+        mcp_resp = await request_client(
+            "mcp/message",
+            {
+                "serverId": acp_server["serverId"],
+                "requestId": "req-1",
+                "method": "tools/list",
+            },
+        )
+        assert mcp_resp["result"] == {"result": {"tools": [{"name": "box"}]}}
+
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Thinking..."},
+                },
+            },
+        )
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "Read file", "priority": "high", "status": "in_progress"}
+                    ],
+                },
+            },
+        )
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "name": "edit_file",
+                    "title": "Edit notes",
+                    "status": "in_progress",
+                    "rawInput": {"path": "/notes.md"},
+                },
+            },
+        )
+        perm_resp = await request_client(
+            "session/request_permission",
+            {
+                "sessionId": session_id,
+                "toolCall": {"toolCallId": "tc-1", "title": "Edit notes"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+        )
+        assert perm_resp["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-1",
+                    "status": "completed",
+                    "content": [
+                        {"type": "diff", "path": "/notes.md", "oldText": "a", "newText": "b"}
+                    ],
+                },
+            },
+        )
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"},
+            },
+        )
+        await notify(
+            "session/update",
+            {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Hello from v1!"},
+                },
+            },
+        )
+        return {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 120, "outputTokens": 30},
+        }
+
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        native_config_options=True,
+        antigravity_system_prompt=True,
+        mcp_acp=True,
+        on_prompt=on_prompt,
+    )
+    log_ref.append(mock.log)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert supports(init.capabilities, "session.systemPrompt")
+        assert supports(init.capabilities, "session.mcp.acp")
+
+        session = await asyncio.wait_for(
+            conn.new_session(
+                NewSessionRequest(
+                    cwd="/work",
+                    system_prompt=SystemPrompt(
+                        mode="append", content=[TextContent(text="Be concise.")]
+                    ),
+                    mcp_servers=[
+                        McpServerStdio(
+                            name="helper",
+                            command="/usr/bin/helper",
+                            args=["--run"],
+                        ),
+                        McpServerAcp(name="cad", server_id="srv-cad"),
+                    ],
+                )
+            ),
+            TIMEOUT,
+        )
+
+        # Antigravity systemPrompt.append rewritten into _meta and stripped from top-level.
+        assert "systemPrompt" not in mock.log.news[0]
+        assert mock.log.news[0]["_meta"]["antigravity"]["systemPrompt"]["append"] == "Be concise."
+        # v2 stdio server stripped `type: "stdio"` for v1; acp server kept `type: "acp"`.
+        sent_servers = mock.log.news[0]["mcpServers"]
+        assert next(s for s in sent_servers if s["name"] == "helper") == {
+            "name": "helper",
+            "command": "/usr/bin/helper",
+            "args": ["--run"],
+            "env": [],
+        }
+        assert next(s for s in sent_servers if s["name"] == "cad") == {
+            "type": "acp",
+            "name": "cad",
+            "serverId": "srv-cad",
+        }
+
+        prompt_resp = await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[TextContent(text="Do the thing")],
+                    idempotency_key="idem-1",
+                )
+            ),
+            TIMEOUT,
+        )
+        assert prompt_resp.message_id == "v1-prompt-1"
+
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        updates = [n.update for n in client.updates]
+
+        assert isinstance(updates[0], RunningStateSessionUpdate)
+
+        thought = next(u for u in updates if isinstance(u, AgentThoughtChunk))
+        assert thought.message_id == "v1-agent_thought_chunk-1"
+        assert isinstance(thought.content, TextContent)
+        assert thought.content.text == "Thinking..."
+
+        plan_update = next(u for u in updates if isinstance(u, PlanUpdate))
+        assert isinstance(plan_update.plan, PlanItems)
+        assert plan_update.plan.plan_id == "default"
+        assert len(plan_update.plan.entries) == 1
+        assert plan_update.plan.entries[0].content == "Read file"
+
+        tool_updates = [u for u in updates if isinstance(u, ToolCallSessionUpdate)]
+        assert len(tool_updates) == 2
+        assert tool_updates[0].tool_call_id == "tc-1"
+        assert tool_updates[0].status == "in_progress"
+        assert tool_updates[1].status == "completed"
+        assert tool_updates[1].content is not None
+        assert len(tool_updates[1].content) == 1
+        diff_content = tool_updates[1].content[0]
+        assert isinstance(diff_content, Diff)
+        assert len(diff_content.changes) == 1
+        assert isinstance(diff_content.changes[0], ModifyDiffChange)
+        assert diff_content.changes[0].path == "/notes.md"
+
+        cfg_update = next(u for u in updates if isinstance(u, ConfigOptionUpdate))
+        mode_cfg = next(o for o in cfg_update.config_options if o.config_id == "mode")
+        assert mode_cfg.current_value == "plan"
+
+        msg_chunk = next(u for u in updates if isinstance(u, AgentMessageChunk))
+        assert msg_chunk.message_id == "v1-agent_message_chunk-1"
+        assert isinstance(msg_chunk.content, TextContent)
+        assert msg_chunk.content.text == "Hello from v1!"
+
+        idle = next(u for u in updates if isinstance(u, IdleStateSessionUpdate))
+        assert idle.stop_reason == "end_turn"
+        assert idle.usage is not None
+        assert idle.usage.input_tokens == 120
+        assert idle.usage.output_tokens == 30
+        assert idle.usage.total_tokens == 150
+
+        assert len(client.permission_requests) == 1
+        perm = client.permission_requests[0]
+        assert perm.title == "Edit notes"
+        assert isinstance(perm.subject, ToolCallPermissionSubject)
+        assert perm.subject.tool_call.tool_call_id == "tc-1"
+        assert perm.subject.tool_call.title == "Edit notes"
+        assert len(client.mcp_requests) == 1
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_prompt_error_surfaces_rpc_error_details_on_idle_state_update() -> None:
+    writer, reader, peer = make_streams()
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        return {
+            "__error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"details": "Invalid OAuth credentials"},
+            }
+        }
+
+    mock = MockV1Agent(peer, protocol_version=1, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(session_id=session.session_id, prompt=[TextContent(text="Hi")])
+            ),
+            TIMEOUT,
+        )
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+
+        idle = next(
+            n.update for n in client.updates if isinstance(n.update, IdleStateSessionUpdate)
+        )
+        assert idle.stop_reason == "error"
+        assert idle.error is not None
+        assert idle.error.code == -32603
+        assert idle.error.message == "Internal error: Invalid OAuth credentials"
+        assert idle.error.data == {"details": "Invalid OAuth credentials"}
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_rejects_concurrent_steering_prompt_with_method_not_found() -> None:
+    writer, reader, peer = make_streams()
+    prompt_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        prompt_started.set()
+        await release_first.wait()
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(peer, protocol_version=1, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+
+        first = await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(session_id=session.session_id, prompt=[TextContent(text="First")])
+            ),
+            TIMEOUT,
+        )
+        assert first.message_id == "v1-prompt-1"
+        await asyncio.wait_for(prompt_started.wait(), TIMEOUT)
+
+        with pytest.raises(RequestError) as exc_info:
+            await asyncio.wait_for(
+                conn.prompt(
+                    PromptRequest(session_id=session.session_id, prompt=[TextContent(text="Steer")])
+                ),
+                TIMEOUT,
+            )
+        assert exc_info.value.code == -32601
+
+        release_first.set()
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        idle = next(
+            n.update for n in client.updates if isinstance(n.update, IdleStateSessionUpdate)
+        )
+        assert idle.stop_reason == "end_turn"
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_resume_fork_commands_and_config_option_updates_preserve_synthetic() -> None:
+    writer, reader, peer = make_streams()
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        sid = str(params["sessionId"])
+        await notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "lint", "description": "Run linter", "input": {"hint": "path"}}
+                    ],
+                },
+            },
+        )
+        # Native config_option_update without model/mode should preserve synthetic ones.
+        await notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {
+                            "id": "speed",
+                            "name": "Speed",
+                            "type": "select",
+                            "currentValue": "fast",
+                            "options": [
+                                {
+                                    "group": "perf",
+                                    "name": "Performance",
+                                    "options": [{"value": "fast", "name": "Fast"}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            },
+        )
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        native_config_options=False,
+        on_prompt=on_prompt,
+    )
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(session_id=session.session_id, prompt=[TextContent(text="Go")])
+            ),
+            TIMEOUT,
+        )
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+
+        cmd_update = next(
+            n.update for n in client.updates if isinstance(n.update, AvailableCommandsUpdate)
+        )
+        assert cmd_update.available_commands == [
+            Command(name="lint", description="Run linter", input=TextCommandInput(hint="path"))
+        ]
+
+        cfg_update = next(
+            n.update for n in client.updates if isinstance(n.update, ConfigOptionUpdate)
+        )
+        ids = [o.config_id for o in cfg_update.config_options]
+        assert ids == ["speed", V1_MODEL_CONFIG_ID, V1_MODE_CONFIG_ID]
+
+        # Resume and fork responses are normalized too.
+        resumed = await asyncio.wait_for(
+            conn.resume_session(ResumeSessionRequest(session_id=session.session_id, cwd="/work")),
+            TIMEOUT,
+        )
+        assert resumed.config_options == []
+
+        forked = await asyncio.wait_for(
+            conn.fork_session(ForkSessionRequest(session_id=session.session_id, cwd="/work")),
+            TIMEOUT,
+        )
+        assert forked.session_id == "v1-sess-fork-1"
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_real_v2_agent_passes_through_untouched() -> None:
+    writer, reader, peer = make_streams()
+    seen_requests: list[dict[str, Any]] = []
+
+    async def run_v2_peer() -> None:
+        try:
+            while True:
+                msg = await peer.receive()
+                seen_requests.append(msg)
+                method = msg.get("method")
+                if method == "initialize":
+                    await peer.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": 2,
+                            "info": {"name": "real-v2", "version": "2.0.0"},
+                            "capabilities": {"session": {"systemPrompt": {}, "mcp": {"acp": {}}}},
+                        },
+                    })
+                elif method == "session/set_config_option":
+                    await peer.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"configOptions": []},
+                    })
+        except anyio.EndOfStream, anyio.ClosedResourceError, asyncio.CancelledError:
+            return
+
+    peer_task = asyncio.create_task(run_v2_peer())
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert init.info.name == "real-v2"
+
+        # v2 `type: "id"` is NOT stripped when speaking to a real v2 agent.
+        await asyncio.wait_for(
+            conn.set_session_config_option(
+                SetConfigOptionIdRequest(session_id="s1", config_id="model", value="m2")
+            ),
+            TIMEOUT,
+        )
+        set_req = next(m for m in seen_requests if m.get("method") == "session/set_config_option")
+        assert set_req["params"] == {
+            "sessionId": "s1",
+            "configId": "model",
+            "type": "id",
+            "value": "m2",
+        }
+    finally:
+        await conn.close()
+        peer_task.cancel()
+        await asyncio.gather(peer_task, return_exceptions=True)
+
+
+async def test_v2_passthrough_preserves_second_frame_in_initialize_chunk() -> None:
+    writer, reader, peer = make_streams()
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        init_task = asyncio.create_task(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO))
+        )
+        req = await peer.receive()
+        frames = [
+            {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"protocolVersion": 2, "info": {"name": "v2", "version": "2.0"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "m1",
+                        "content": {"type": "text", "text": "hello"},
+                    },
+                },
+            },
+        ]
+        await peer.send_raw("".join(anyenv.dump_json(f) + "\n" for f in frames).encode())
+        init = await asyncio.wait_for(init_task, TIMEOUT)
+        assert init.protocol_version == 2
+        await asyncio.wait_for(conn.connection.wait_for_notifications(), TIMEOUT)
+        assert len(client.updates) == 1
+        assert isinstance(client.updates[0].update, AgentMessageChunk)
+        assert client.updates[0].update.message_id == "m1"
+    finally:
+        await conn.close()
+
+
+# --- End-to-end tests with real aclientp v1 and v2 AgentSideConnection ---------------
+
+
+class RealV1TestAgent(Agent):
+    """Real aclientp v1 Agent exercising text chunks, tool calls, permissions, and load."""
+
+    def __init__(self, conn: AgentSideConnection) -> None:
+        self.conn = conn
+        self.received_prompts: list[V1PromptRequest] = []
+        self.loaded_sessions: list[V1LoadSessionRequest] = []
+
+    async def initialize(self, params: V1InitializeRequest) -> V1InitializeResponse:
+        return V1InitializeResponse(
+            protocol_version=1,
+            agent_info=V1Implementation(name="real-v1-agent", version="1.2.3"),
+            agent_capabilities=V1AgentCapabilities(
+                load_session=True,
+                prompt_capabilities=V1PromptCapabilities(image=True, embedded_context=True),
+                mcp_capabilities=V1McpCapabilities(http=True),
+            ),
+        )
+
+    async def new_session(self, params: V1NewSessionRequest) -> V1NewSessionResponse:
+        return V1NewSessionResponse(
+            session_id="real-v1-session",
+            config_options=[
+                V1SelectConfigOption(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    current_value="fast",
+                    options=[
+                        V1SelectOption(value="fast", name="Fast"),
+                        V1SelectOption(value="smart", name="Smart"),
+                    ],
+                )
+            ],
+        )
+
+    async def load_session(self, params: V1LoadSessionRequest) -> V1LoadSessionResponse:
+        self.loaded_sessions.append(params)
+        await self.conn.session_update(
+            V1SessionNotification(
+                session_id=params.session_id,
+                update=V1AgentMessageChunk.text("Replayed history"),
+            )
+        )
+        return V1LoadSessionResponse(
+            config_options=[
+                V1SelectConfigOption(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    current_value="smart",
+                    options=[
+                        V1SelectOption(value="fast", name="Fast"),
+                        V1SelectOption(value="smart", name="Smart"),
+                    ],
+                )
+            ]
+        )
+
+    async def set_session_config_option(
+        self, params: V1SetConfigOptionRequest
+    ) -> V1SetConfigOptionResponse:
+        assert params.type is None
+        return V1SetConfigOptionResponse(
+            config_options=[
+                V1SelectConfigOption(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    current_value=str(params.value),
+                    options=[
+                        V1SelectOption(value="fast", name="Fast"),
+                        V1SelectOption(value="smart", name="Smart"),
+                    ],
+                )
+            ]
+        )
+
+    async def prompt(self, params: V1PromptRequest) -> V1PromptResponse:
+        self.received_prompts.append(params)
+        await self.conn.session_update(
+            V1SessionNotification(
+                session_id=params.session_id,
+                update=V1ToolCallStart(
+                    tool_call_id="tc-real-1",
+                    title="Write file",
+                    status="in_progress",
+                ),
+            )
+        )
+        perm = await self.conn.request_permission(
+            V1RequestPermissionRequest(
+                session_id=params.session_id,
+                tool_call=V1ToolCallUpdate(tool_call_id="tc-real-1", title="Write file"),
+                options=[
+                    V1PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+                    V1PermissionOption(option_id="deny", name="Deny", kind="reject_once"),
+                ],
+            )
+        )
+        assert perm.outcome.outcome == "selected"
+        await self.conn.session_update(
+            V1SessionNotification(
+                session_id=params.session_id,
+                update=V1ToolCallProgress(
+                    tool_call_id="tc-real-1",
+                    status="completed",
+                    content=[V1DiffContent(path="/work/out.txt", old_text=None, new_text="ok")],
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V1SessionNotification(
+                session_id=params.session_id,
+                update=V1AgentMessageChunk.text("Done!"),
+            )
+        )
+        return V1PromptResponse(
+            stop_reason="end_turn",
+            usage=V1Usage(input_tokens=50, output_tokens=10, total_tokens=60),
+        )
+
+
+async def test_e2e_v2_client_drives_real_v1_agent() -> None:
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+
+    agents: list[RealV1TestAgent] = []
+
+    def make_agent(conn: AgentSideConnection) -> RealV1TestAgent:
+        agent = RealV1TestAgent(conn)
+        agents.append(agent)
+        return agent
+
+    agent_conn = AgentSideConnection(make_agent, to_client_writer, to_agent_reader)
+    client = RecordingV2Client()
+    client_conn = V2ClientSideConnection(client, *wrap_v1_compat(to_agent_writer, to_client_reader))
+    try:
+        init = await asyncio.wait_for(
+            client_conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert init.protocol_version == 2
+        assert init.info.name == "real-v1-agent"
+        assert init.info.version == "1.2.3"
+        assert supports(init.capabilities, "session.prompt.image")
+        assert supports(init.capabilities, "session.mcp.http")
+
+        # Agent does not advertise sessionCapabilities.list -> local empty fallback.
+        listed = await asyncio.wait_for(client_conn.list_sessions(ListSessionsRequest()), TIMEOUT)
+        assert listed.sessions == []
+
+        session = await asyncio.wait_for(
+            client_conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        assert session.session_id == "real-v1-session"
+        assert session.config_options[0].config_id == "model"
+
+        cfg_resp = await asyncio.wait_for(
+            client_conn.set_session_config_option(
+                SetConfigOptionIdRequest(
+                    session_id=session.session_id, config_id="model", value="smart"
+                )
+            ),
+            TIMEOUT,
+        )
+        assert cfg_resp.config_options[0].current_value == "smart"
+
+        prompt_resp = await asyncio.wait_for(
+            client_conn.prompt(
+                PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[TextContent(text="Write out.txt")],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert prompt_resp.message_id == "v1-prompt-1"
+
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        updates = [n.update for n in client.updates]
+
+        assert isinstance(updates[0], RunningStateSessionUpdate)
+
+        tool_updates = [u for u in updates if isinstance(u, ToolCallSessionUpdate)]
+        assert len(tool_updates) == 2
+        assert tool_updates[0].tool_call_id == "tc-real-1"
+        assert tool_updates[0].title == "Write file"
+        assert tool_updates[1].status == "completed"
+        assert tool_updates[1].content is not None
+        diff = tool_updates[1].content[0]
+        assert isinstance(diff, Diff)
+        assert diff.changes[0].operation == "add"
+        assert diff.changes[0].path == "/work/out.txt"  # type: ignore[union-attr]
+
+        assert len(client.permission_requests) == 1
+        assert client.permission_requests[0].title == "Write file"
+        assert isinstance(client.permission_requests[0].subject, ToolCallPermissionSubject)
+
+        text_chunks = [u for u in updates if isinstance(u, AgentMessageChunk)]
+        assert len(text_chunks) == 1
+        assert isinstance(text_chunks[0].content, TextContent)
+        assert text_chunks[0].content.text == "Done!"
+
+        idle = updates[-1]
+        assert isinstance(idle, IdleStateSessionUpdate)
+        assert idle.stop_reason == "end_turn"
+        assert idle.usage is not None
+        assert idle.usage.total_tokens == 60
+
+        # Real v1 agent implements load_session only (no session/resume):
+        # 1) Resume without replayFrom calls load_session and drops replayed updates.
+        client.updates.clear()
+        silent_resumed = await asyncio.wait_for(
+            client_conn.resume_session(
+                ResumeSessionRequest(session_id=session.session_id, cwd="/work")
+            ),
+            TIMEOUT,
+        )
+        assert silent_resumed.config_options[0].current_value == "smart"
+        assert len(agents[0].loaded_sessions) == 1
+        # Replayed updates dropped; only the current state (v2 resume without replay).
+        assert [n.update.session_update for n in client.updates] == ["state_update"]
+        client.updates.clear()
+
+        # 2) Resume with replayFrom calls load_session and forwards replayed updates translated.
+        replayed_resumed = await asyncio.wait_for(
+            client_conn.resume_session(
+                ResumeSessionRequest(
+                    session_id=session.session_id,
+                    cwd="/work",
+                    replay_from=ReplayFromStart(),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert replayed_resumed.config_options[0].current_value == "smart"
+        assert len(agents[0].loaded_sessions) == 2
+        assert [n.update.session_update for n in client.updates] == [
+            "agent_message_chunk",
+            "replay_complete",
+            "state_update",
+        ]
+        replayed = client.updates[0].update
+        assert isinstance(replayed, AgentMessageChunk)
+        assert isinstance(replayed.content, TextContent)
+        assert replayed.content.text == "Replayed history"
+    finally:
+        await client_conn.close()
+        await agent_conn.close()
+
+
+class RealV2TestAgent(V2Agent):
+    """Real aclientp v2 Agent verifying pass-through through ``wrap_v1_compat``."""
+
+    def __init__(self, conn: V2AgentSideConnection) -> None:
+        self.conn = conn
+        self.set_config_requests: list[SetSessionConfigOptionRequest] = []
+
+    async def initialize(self, params: InitializeRequest) -> InitializeResponse:
+        return InitializeResponse(
+            protocol_version=2,
+            info=Implementation(name="real-v2-agent", version="2.0.0"),
+        )
+
+    async def new_session(self, params: NewSessionRequest) -> NewSessionResponse:
+        return NewSessionResponse(session_id="real-v2-session")
+
+    async def set_session_config_option(
+        self, params: SetSessionConfigOptionRequest
+    ) -> SetSessionConfigOptionResponse:
+        self.set_config_requests.append(params)
+        return SetSessionConfigOptionResponse(config_options=[])
+
+    async def prompt(self, params: PromptRequest) -> PromptResponse:
+        await self.conn.session_update(
+            UpdateSessionNotification(
+                session_id=params.session_id,
+                update=AgentMessageChunk(message_id="a1", content=TextContent(text="Native v2")),
+            )
+        )
+        await self.conn.session_update(
+            UpdateSessionNotification(
+                session_id=params.session_id,
+                update=IdleStateSessionUpdate(stop_reason="end_turn"),
+            )
+        )
+        return PromptResponse(message_id="u-native-1")
+
+
+async def test_e2e_v2_client_passes_through_real_v2_agent() -> None:
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+
+    agents: list[RealV2TestAgent] = []
+
+    def make_agent(conn: V2AgentSideConnection) -> RealV2TestAgent:
+        agent = RealV2TestAgent(conn)
+        agents.append(agent)
+        return agent
+
+    agent_conn = V2AgentSideConnection(make_agent, to_client_writer, to_agent_reader)
+    client = RecordingV2Client()
+    client_conn = V2ClientSideConnection(client, *wrap_v1_compat(to_agent_writer, to_client_reader))
+    try:
+        init = await asyncio.wait_for(
+            client_conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert init.protocol_version == 2
+        assert init.info.name == "real-v2-agent"
+
+        session = await asyncio.wait_for(
+            client_conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        await asyncio.wait_for(
+            client_conn.set_session_config_option(
+                SetConfigOptionIdRequest(
+                    session_id=session.session_id, config_id="model", value="m2"
+                )
+            ),
+            TIMEOUT,
+        )
+        assert len(agents[0].set_config_requests) == 1
+        assert isinstance(agents[0].set_config_requests[0], SetConfigOptionIdRequest)
+
+        prompt_resp = await asyncio.wait_for(
+            client_conn.prompt(
+                PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[TextContent(text="hello")],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert prompt_resp.message_id == "u-native-1"
+
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        updates = [n.update for n in client.updates]
+        assert [type(u) for u in updates] == [AgentMessageChunk, IdleStateSessionUpdate]
+        assert isinstance(updates[0], AgentMessageChunk)
+        assert updates[0].message_id == "a1"
+    finally:
+        await client_conn.close()
+        await agent_conn.close()
+
+
+async def test_native_system_prompt_preserved_and_split_chunk_framing() -> None:
+    writer, reader, peer = make_streams()
+    wrapped_writer, wrapped_reader = wrap_v1_compat(writer, reader)
+
+    # Split an outgoing initialize request across two writes.
+    init_bytes = (
+        anyenv.dump_json({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 2, "info": {"name": "c", "version": "1"}},
+        })
+        + "\n"
+    ).encode()
+    await wrapped_writer.send(init_bytes[:15])
+    await wrapped_writer.send(init_bytes[15:])
+    got_init = await peer.receive()
+    assert got_init["method"] == "initialize"
+
+    # Split the v1 initialize response across two chunks.
+    resp_bytes = (
+        anyenv.dump_json({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "split-v1", "version": "1.0"},
+                "agentCapabilities": {"sessionCapabilities": {"systemPrompt": {}}},
+            },
+        })
+        + "\n"
+    ).encode()
+    await peer.send_raw(resp_bytes[:20])
+    await peer.send_raw(resp_bytes[20:])
+
+    # Read with small max_bytes to exercise partial-read buffering.
+    received = bytearray()
+    while b"\n" not in received:
+        received += await asyncio.wait_for(wrapped_reader.receive(16), TIMEOUT)
+    parsed_init = anyenv.load_json(received.decode(), return_type=dict)
+    assert parsed_init["result"]["protocolVersion"] == 2
+    assert parsed_init["result"]["capabilities"]["session"]["systemPrompt"] == {}
+
+    # With nativeSystemPrompt=True, systemPrompt stays at top-level.
+    await wrapped_writer.send(
+        (
+            anyenv.dump_json({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/work",
+                    "systemPrompt": {
+                        "mode": "append",
+                        "content": [{"type": "text", "text": "Stay focused"}],
+                    },
+                },
+            })
+            + "\n"
+        ).encode()
+    )
+    got_new = await peer.receive()
+    assert got_new["params"]["systemPrompt"] == {
+        "mode": "append",
+        "content": [{"type": "text", "text": "Stay focused"}],
+    }
+
+    # Permission request without title falls back to "Permission required" and normalizes diff.
+    await peer.send({
+        "jsonrpc": "2.0",
+        "id": "p1",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "tc-9",
+                "content": [{"type": "diff", "path": "/a.py", "oldText": "x", "newText": "y"}],
+            },
+            "options": [{"optionId": "ok", "name": "OK", "kind": "allow_once"}],
+        },
+    })
+    perm_line = await asyncio.wait_for(wrapped_reader.receive(), TIMEOUT)
+    perm_msg = anyenv.load_json(perm_line.decode(), return_type=dict)
+    assert perm_msg["params"]["title"] == "Permission required"
+    assert perm_msg["params"]["subject"]["toolCall"]["content"] == [
+        {"type": "diff", "changes": [{"operation": "modify", "path": "/a.py"}]}
+    ]
+
+    await wrapped_writer.aclose()
+    await wrapped_reader.aclose()
+
+
+# --- session/resume -> session/load and session/list fallbacks -----------------------
+
+
+async def test_resume_with_replay_from_uses_load_and_forwards_translated_updates() -> None:
+    writer, reader, peer = make_streams()
+
+    async def on_load(params: dict[str, Any], notify: NotifyFn) -> dict[str, Any]:
+        sid = str(params["sessionId"])
+        await notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Past message"},
+                },
+            },
+        )
+        await notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-old",
+                    "title": "Read file",
+                    "status": "completed",
+                },
+            },
+        )
+        return {
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}],
+                }
+            ]
+        }
+
+    # Even when both loadSession and sessionCapabilities.resume are advertised,
+    # replayFrom uses session/load so history is replayed.
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        load_session=True,
+        supports_resume=True,
+        on_load=on_load,
+    )
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        resumed = await asyncio.wait_for(
+            conn.resume_session(
+                ResumeSessionRequest(
+                    session_id="s-replay",
+                    cwd="/work",
+                    replay_from=ReplayFromStart(),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert len(mock.log.loads) == 1
+        assert mock.log.resumes == []
+        assert "replayFrom" not in mock.log.loads[0]
+        assert mock.log.loads[0]["mcpServers"] == []
+        assert [o.config_id for o in resumed.config_options] == ["model"]
+
+        # The replay, then `replay_complete` and the current state (v2 resume contract).
+        assert [n.update.session_update for n in client.updates] == [
+            "agent_message_chunk",
+            "tool_call_update",
+            "replay_complete",
+            "state_update",
+        ]
+        assert isinstance(client.updates[3].update, IdleStateSessionUpdate)
+        msg_update = client.updates[0].update
+        assert isinstance(msg_update, AgentMessageChunk)
+        assert msg_update.message_id == "v1-agent_message_chunk-0"
+        assert isinstance(msg_update.content, TextContent)
+        assert msg_update.content.text == "Past message"
+        tool_update = client.updates[1].update
+        assert isinstance(tool_update, ToolCallSessionUpdate)
+        assert tool_update.tool_call_id == "tc-old"
+
+        # Any custom replayFrom cursor is treated as start and routed to session/load.
+        client.updates.clear()
+        await asyncio.wait_for(
+            conn.resume_session(
+                ResumeSessionRequest(
+                    session_id="s-replay",
+                    cwd="/work",
+                    replay_from=UnknownReplayFrom(type="cursor"),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert len(mock.log.loads) == 2
+        assert "replayFrom" not in mock.log.loads[1]
+        assert [n.update.session_update for n in client.updates][-2:] == [
+            "replay_complete",
+            "state_update",
+        ]
+        assert len(client.updates) == 4
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_resume_without_replay_via_load_drops_only_target_session_updates() -> None:
+    writer, reader, peer = make_streams()
+    fail_next = False
+
+    async def on_load(params: dict[str, Any], notify: NotifyFn) -> dict[str, Any]:
+        sid = str(params["sessionId"])
+        # Replayed update for the session being loaded -> MUST be dropped.
+        await notify(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Dropped replay"},
+                },
+            },
+        )
+        # Update for a DIFFERENT session during the same window -> MUST pass through.
+        await notify(
+            "session/update",
+            {
+                "sessionId": "other-session",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Other session live update"},
+                },
+            },
+        )
+        if fail_next:
+            return {"__error": {"code": -32002, "message": "Session not found"}}
+        return {
+            "modes": {
+                "currentModeId": "plan",
+                "availableModes": [{"id": "plan", "name": "Plan"}],
+            }
+        }
+
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        load_session=True,
+        supports_resume=False,
+        on_load=on_load,
+    )
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        resumed = await asyncio.wait_for(
+            conn.resume_session(ResumeSessionRequest(session_id="s-silent", cwd="/work")),
+            TIMEOUT,
+        )
+        assert len(mock.log.loads) == 1
+        assert mock.log.resumes == []
+        assert [o.config_id for o in resumed.config_options] == [V1_MODE_CONFIG_ID]
+
+        # Only the other session's update arrived; target session's replay was dropped,
+        # its current state follows before the response.
+        assert len(client.updates) == 2
+        assert client.updates[1].session_id == "s-silent"
+        assert isinstance(client.updates[1].update, IdleStateSessionUpdate)
+        assert client.updates[0].session_id == "other-session"
+        assert isinstance(client.updates[0].update, AgentMessageChunk)
+        assert isinstance(client.updates[0].update.content, TextContent)
+        assert client.updates[0].update.content.text == "Other session live update"
+
+        # After the load response, later updates for s-silent pass through normally.
+        client.updates.clear()
+        await mock.notify(
+            "session/update",
+            {
+                "sessionId": "s-silent",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "After load"},
+                },
+            },
+        )
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(conn.connection.wait_for_notifications(), TIMEOUT)
+        assert len(client.updates) == 1
+        assert client.updates[0].session_id == "s-silent"
+
+        # A failing silent load must also release update suppression.
+        client.updates.clear()
+        fail_next = True
+        with pytest.raises(RequestError) as exc_info:
+            await asyncio.wait_for(
+                conn.resume_session(ResumeSessionRequest(session_id="s-silent", cwd="/work")),
+                TIMEOUT,
+            )
+        assert exc_info.value.code == -32002
+        # Only other-session's update passed during the failed load.
+        assert [u.session_id for u in client.updates] == ["other-session"]
+
+        client.updates.clear()
+        await mock.notify(
+            "session/update",
+            {
+                "sessionId": "s-silent",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "After failed load"},
+                },
+            },
+        )
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(conn.connection.wait_for_notifications(), TIMEOUT)
+        assert len(client.updates) == 1
+        assert client.updates[0].session_id == "s-silent"
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_resume_prefers_v1_resume_when_available_and_falls_back_with_replay() -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        load_session=True,
+        supports_resume=True,
+        native_config_options=True,
+    )
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        # Without replayFrom: v1 session/resume is preferred over session/load.
+        resumed = await asyncio.wait_for(
+            conn.resume_session(ResumeSessionRequest(session_id="s-1", cwd="/work")),
+            TIMEOUT,
+        )
+        assert len(mock.log.resumes) == 1
+        assert mock.log.loads == []
+        assert [o.config_id for o in resumed.config_options] == [
+            "model",
+            "thought_level",
+            "mode",
+            "verbose",
+        ]
+    finally:
+        await conn.close()
+        await mock.close()
+
+    # With replayFrom when loadSession is False but sessionCapabilities.resume is True:
+    # falls back to v1 session/resume with replayFrom stripped.
+    writer2, reader2, peer2 = make_streams()
+    mock2 = MockV1Agent(
+        peer2,
+        protocol_version=1,
+        load_session=False,
+        supports_resume=True,
+        native_config_options=True,
+    )
+    conn2 = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer2, reader2))
+    try:
+        await asyncio.wait_for(
+            conn2.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        resumed2 = await asyncio.wait_for(
+            conn2.resume_session(
+                ResumeSessionRequest(
+                    session_id="s-2",
+                    cwd="/work",
+                    replay_from=ReplayFromStart(),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert len(mock2.log.resumes) == 1
+        assert "replayFrom" not in mock2.log.resumes[0]
+        assert mock2.log.loads == []
+        assert len(resumed2.config_options) == 4
+    finally:
+        await conn2.close()
+        await mock2.close()
+
+
+async def test_resume_returns_method_not_found_when_neither_load_nor_resume_supported() -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(
+        peer,
+        protocol_version=1,
+        load_session=False,
+        supports_resume=False,
+    )
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        for replay_from in (None, ReplayFromStart()):
+            with pytest.raises(RequestError) as exc_info:
+                await asyncio.wait_for(
+                    conn.resume_session(
+                        ResumeSessionRequest(
+                            session_id="s-none",
+                            cwd="/work",
+                            replay_from=replay_from,
+                        )
+                    ),
+                    TIMEOUT,
+                )
+            assert exc_info.value.code == -32601
+            assert str(exc_info.value) == "session/resume is not supported by this ACP v1 agent"
+        assert mock.log.loads == []
+        assert mock.log.resumes == []
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_session_list_fallback_and_forwarding() -> None:
+    # Without sessionCapabilities.list -> answered locally with {"sessions": []}.
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(peer, protocol_version=1, supports_list=False)
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        listed = await asyncio.wait_for(conn.list_sessions(ListSessionsRequest()), TIMEOUT)
+        assert listed.sessions == []
+        assert mock.log.lists == []
+    finally:
+        await conn.close()
+        await mock.close()
+
+    # With sessionCapabilities.list -> forwarded to the v1 agent.
+    writer2, reader2, peer2 = make_streams()
+    mock2 = MockV1Agent(peer2, protocol_version=1, supports_list=True)
+    conn2 = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer2, reader2))
+    try:
+        await asyncio.wait_for(
+            conn2.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        listed2 = await asyncio.wait_for(conn2.list_sessions(ListSessionsRequest()), TIMEOUT)
+        assert len(mock2.log.lists) == 1
+        assert len(listed2.sessions) == 1
+        assert listed2.sessions[0].session_id == "v1-sess-1"
+    finally:
+        await conn2.close()
+        await mock2.close()

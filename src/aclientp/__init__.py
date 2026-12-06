@@ -19,6 +19,7 @@ __lazy_modules__ = [
     "aclientp.terminal_handle",
     "aclientp.tool_call_state",
     "aclientp.transports",
+    "aclientp.v1_compat",
     "aclientp.ws_transport",
 ]
 
@@ -162,6 +163,7 @@ from aclientp.transports import (
 )
 from aclientp.exceptions import ProtocolVersionError, RequestError
 from aclientp.agent import acp_requests, notifications
+from aclientp.v1_compat import is_v1_initialize_result, wrap_v1_compat
 
 __version__ = version("aclientp")
 
@@ -323,4 +325,7 @@ __all__ = [  # noqa: RUF022
     "connect_websocket_transport",
     "StreamTransport",
     "Transport",
+    # v1<->v2 compatibility
+    "is_v1_initialize_result",
+    "wrap_v1_compat",
 ]

@@ -132,6 +132,38 @@ retries by `idempotencyKey`: see [Prompt retries](#prompt-retries-v2-idempotency
 can never block on a full pipe: pass `on_stderr=` for the lines (or `log_stderr=True`),
 otherwise they are discarded. To read stderr yourself, pass another `stderr=`.
 
+### Talking to v1 agents from a v2 client
+
+`wrap_v1_compat` wraps any `(writer, reader)` byte streams (stdio, WebSocket, Streamable
+HTTP, or in-memory) so a v2 `ClientSideConnection` can drive ACP v1 agents transparently:
+
+```python
+from aclientp import wrap_v1_compat
+from aclientp.schema.v2 import Implementation, InitializeRequest
+from aclientp.transports import spawn_stdio_transport
+from aclientp.v2.client import ClientSideConnection
+
+
+async with spawn_stdio_transport("my-agent") as (reader, writer, _proc):
+    conn = ClientSideConnection(MyV2Client(), *wrap_v1_compat(writer, reader))
+    init = await conn.initialize(
+        InitializeRequest(protocol_version=2, info=Implementation(name="my-client", version="1.0"))
+    )
+```
+
+The wrapper inspects the agent's `initialize` response (`is_v1_initialize_result`):
+
+- **Real v2 agents** (`protocolVersion == 2` with v2's `info` object) switch both streams
+  to zero-overhead pass-through.
+- **v1 agents** (`protocolVersion == 1`, or v1-shaped servers echoing `2` with
+  `agentInfo`/`agentCapabilities` and no `info`) are translated in both directions on raw
+  JSON dicts: capabilities, config options (plus synthetic options from v1 `models`/`modes`),
+  `availableCommands`, `systemPrompt` and stdio `mcpServers`, `session/resume` (mapped to
+  v1 `session/load` or `session/resume` according to `replayFrom` and advertised
+  capabilities), `session/list` and `session/close` fallbacks, streaming chunks, plans, tool
+  calls and diffs, `session/request_permission`, and `session/prompt` completion synthesized
+  as v2 `state_update` (`running` -> `idle` with `stopReason`/`usage` or `error`).
+
 ### Remote agents over Streamable HTTP (experimental)
 
 `connect_remote_transport` is the client side of ACP's remote transports (the

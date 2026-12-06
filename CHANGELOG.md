@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New `aclientp.v1_compat` (re-exported as `wrap_v1_compat` and `is_v1_initialize_result`
+  from `aclientp`): bidirectional ACP v1 <-> v2 byte-stream adapter so a v2
+  `ClientSideConnection` can transparently drive v1 agents over any transport (stdio,
+  WebSocket, Streamable HTTP, or in-memory), switching to pass-through for real v2 agents.
+  See "Talking to v1 agents from a v2 client" in the README.
+
 ## 0.6.0
 
 - **Security (behaviour change):** the ACP servers check the handshake before any ACP
