@@ -409,6 +409,30 @@ class _ActiveOperation:
     task: asyncio.Task[McpOutcome]
     """Runs the binding's checks, ``admit`` and the handler, apart from the task
     answering the request, so disposal cancels only the operation."""
+    cancelled: bool = False
+
+    def cancel(self) -> None:
+        """Cancel the operation once: a second cancellation would abort its cleanup."""
+        if not self.cancelled:
+            self.cancelled = True
+            self.task.cancel()
+
+    async def settle(self) -> None:
+        """Wait until the operation finished, even if the waiting task is cancelled.
+
+        Raises:
+            asyncio.CancelledError: The waiting task was cancelled meanwhile.
+        """
+        cancelled = False
+        while not self.task.done():
+            try:
+                await asyncio.wait({self.task})
+            except asyncio.CancelledError:
+                cancelled = True
+        if not self.task.cancelled():
+            self.task.exception()  # Retrieved: reported through the response, or dropped
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 @dataclass(slots=True)
@@ -534,15 +558,14 @@ class McpOverAcpProvider:
         state.servers[server_id] = entry
 
         async def release() -> None:
-            if state.servers.get(server_id) is not entry:
-                return
-            del state.servers[server_id]
+            if state.servers.get(server_id) is entry:
+                del state.servers[server_id]
+            # Also on a second call, until the cancelled work has settled
             operations = list(entry.active.values())
             for operation in operations:
-                operation.task.cancel()
+                operation.cancel()
             if tasks := {operation.task for operation in operations}:
-                # Each request reports its own cancellation
-                await asyncio.wait(tasks)
+                await asyncio.wait(tasks)  # Each request reports its own cancellation
 
         return McpServerRegistration(name, server_id, release)
 
@@ -582,19 +605,20 @@ class McpOverAcpProvider:
                 data,
             )
         task = asyncio.create_task(self._run(server, envelope, conn))
-        server.active[envelope.request_id] = _ActiveOperation(task)
+        active = server.active[envelope.request_id] = _ActiveOperation(task)
         # The peer's EOF cancels the work too (the connection only cancels on close())
-        disconnected = asyncio.ensure_future(conn.wait_closed())
+        disconnected = asyncio.create_task(conn.wait_closed())
         try:
             try:
                 await asyncio.wait({task, disconnected}, return_when=asyncio.FIRST_COMPLETED)
                 if not task.done():
-                    task.cancel()
-                    await asyncio.wait({task})
+                    active.cancel()
             except asyncio.CancelledError:  # `$/cancel_request` or close()
-                task.cancel()
-                await asyncio.wait({task})  # Cleanup finishes before the -32800 answer
+                active.cancel()
                 raise
+            finally:
+                # Cleanup finishes before the answer (and before the ID is free again)
+                await active.settle()
         finally:
             disconnected.cancel()
             server.active.pop(envelope.request_id, None)
@@ -680,8 +704,8 @@ def _invalid_mcp_params(message: str) -> McpOutcome:
 
 def _outer_error(exc: Exception, envelope: _Envelope) -> RequestError:
     """The outer ACP error answering a failed ``mcp/message`` request."""
-    if isinstance(exc, RequestError) and exc.code == McpBindingErrorCode.REQUEST_CANCELLED:
-        return RequestError.request_cancelled()
+    # Unlike the TypeScript SDK, a handler's RequestError(-32800) (a nested request the
+    # peer cancelled) is a failure like any other: cancellation is asyncio's here.
     if isinstance(exc, McpSessionError):
         data = {"serverId": envelope.server_id}
         if envelope.session_id is not None:

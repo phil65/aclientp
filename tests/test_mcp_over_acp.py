@@ -538,3 +538,47 @@ async def test_the_peer_going_away_cancels_the_handler(pair: Pair) -> None:
     await asyncio.wait_for(cancelled.wait(), TIMEOUT)
     with pytest.raises((asyncio.CancelledError, ConnectionError, RequestError)):
         await task
+
+
+async def test_cleanup_survives_a_second_cancellation_and_a_second_dispose(pair: Pair) -> None:
+    started = asyncio.Event()
+    in_cleanup = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    cleaned: list[str] = []
+
+    async def handler(operation: McpOperation) -> McpOutcome:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            in_cleanup.set()
+            await finish_cleanup.wait()  # Cancelled again here, it would not finish
+            cleaned.append("done")
+        return McpOutcome(result={})
+
+    tools = pair.provider.register_server(pair.client, name="t", handler=handler)
+    task = asyncio.create_task(pair.caller.request(pair.agent, tools.server_id, "slow"))
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    first = asyncio.create_task(tools.dispose())
+    await asyncio.wait_for(in_cleanup.wait(), TIMEOUT)
+    second = asyncio.create_task(tools.dispose())
+    task.cancel()  # The caller gives up too: `$/cancel_request` during the cleanup
+    await asyncio.sleep(0.05)
+    assert not first.done()
+    assert not second.done()  # A second dispose() also waits for the cleanup
+    finish_cleanup.set()
+    await asyncio.wait_for(asyncio.gather(first, second), TIMEOUT)
+    assert cleaned == ["done"]
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_nested_cancelled_request_is_a_handler_failure(pair: Pair) -> None:
+    async def handler(operation: McpOperation) -> McpOutcome:
+        raise RequestError.request_cancelled()  # e.g. a nested request the peer cancelled
+
+    tools = pair.provider.register_server(pair.client, name="t", handler=handler)
+    with pytest.raises(RequestError) as info:
+        await pair.caller.request(pair.agent, tools.server_id, "x")
+    assert info.value.code == McpBindingErrorCode.BACKEND_FAILED
+    assert info.value.data == {"details": "Request cancelled", "code": -32800}

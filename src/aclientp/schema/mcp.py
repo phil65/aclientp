@@ -214,8 +214,12 @@ class McpError(Schema):
     @model_serializer(mode="wrap")
     def _keep_null_data(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
+        # Also with `exclude_none`: an omitted and a null value differ
         if self.data is None and "data" in self.model_fields_set:
-            data["data"] = None  # Also with `exclude_none`: omitted and null differ
+            data["data"] = None
+        for key, value in (self.model_extra or {}).items():
+            if value is None:
+                data.setdefault(key, None)
         return data
 
 
