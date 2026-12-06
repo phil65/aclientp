@@ -56,6 +56,7 @@ class DefaultMessageDispatcher(MessageDispatcher):
 
     def __post_init__(self) -> None:
         self._task: asyncio.Task[None] | None = None
+        self._stopping = False
 
     def start(self) -> None:
         if self._task is not None:
@@ -66,7 +67,7 @@ class DefaultMessageDispatcher(MessageDispatcher):
         try:
             async for task in self.queue:
                 try:
-                    if self.supervisor.closed:
+                    if self._stopping or self.supervisor.closed:
                         continue  # Connection is shutting down, drain without handling
                     if task.kind == "request":
                         self._dispatch_request(task)
@@ -78,6 +79,9 @@ class DefaultMessageDispatcher(MessageDispatcher):
             return
 
     async def stop(self) -> None:
+        # Messages still queued are dropped: their handlers would only start to be
+        # cancelled right away by the connection's shutdown.
+        self._stopping = True
         await self.queue.close()
         if (task := self._task) is not None:
             self._task = None

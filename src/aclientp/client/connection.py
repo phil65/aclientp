@@ -1,7 +1,7 @@
 """Client ACP Connection."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, TypeIs
 
 from aclientp._tracing import instrument
 from aclientp.agent.protocol import Agent
@@ -106,7 +106,7 @@ class ClientSideConnection(Agent):
         observers: list[StreamObserver] | None = None,
     ) -> None:
         # Build client first so handler can delegate
-        client = to_client if isinstance(to_client, Client) else to_client(self)
+        client = to_client if _is_client(to_client) else to_client(self)
         handler = partial(_handle_client_method, client)
         self._conn = Connection(handler, input_stream, output_stream, observers=observers)
 
@@ -282,3 +282,12 @@ async def _handle_client_method(  # noqa: PLR0911
             return await client.ext_method(method[1:], params or {})
         case _:
             raise RequestError.method_not_found(method)
+
+
+def _is_client(value: object) -> TypeIs[Client]:
+    """Whether ``value`` is the client itself rather than a factory making it.
+
+    A class is a factory, although ``isinstance(cls, Client)`` holds for it (the
+    protocol's runtime check only looks for the methods, which the class has too).
+    """
+    return not isinstance(value, type) and isinstance(value, Client)

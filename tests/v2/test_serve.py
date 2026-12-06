@@ -121,3 +121,24 @@ async def test_serve_under_timeout_raises_timeout_error() -> None:
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.2):
             await serve(V1TestAgent(), StreamTransport(reader=reader, writer=writer))
+
+
+class _V1AgentTakingItsConnection(V1TestAgent):
+    def __init__(self, connection: object) -> None:
+        super().__init__()
+        self.connection = connection
+
+
+async def test_a_v1_agent_class_is_used_as_factory() -> None:
+    """``serve(MyV1Agent, v2_agent=MyV2Agent)``: classes on both sides are factories."""
+    writer, reader, peer = make_streams()
+    shutdown = asyncio.Event()
+    run = serve(
+        _V1AgentTakingItsConnection,
+        StreamTransport(reader=reader, writer=writer),
+        v2_agent=EchoAgent,
+        shutdown_event=shutdown,
+    )
+    async for _ in _serving(run, shutdown):
+        reply = await _initialize(peer, 1)
+        assert reply["result"]["protocolVersion"] == 1

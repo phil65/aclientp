@@ -487,9 +487,13 @@ class _WebSocketWriteStream(ByteSendStream):
 def _ensure_factory(
     agent: Agent | Callable[[AgentSideConnection], Agent],
 ) -> Callable[[AgentSideConnection], Agent]:
-    """Ensure agent is wrapped in a factory function."""
-    if callable(agent) and not hasattr(agent, "initialize"):
-        return agent  # Already a factory
+    """Ensure agent is wrapped in a factory function.
+
+    A class is a factory too: ``serve(MyAgent)`` calls ``MyAgent(connection)``, although
+    the class itself has an ``initialize`` attribute.
+    """
+    if isinstance(agent, type) or (callable(agent) and not hasattr(agent, "initialize")):
+        return agent  # type: ignore[return-value]  # Already a factory
 
     # Wrap instance in factory
     def factory(connection: AgentSideConnection) -> Agent:
@@ -685,10 +689,13 @@ async def _shutdown_process(process: Process, shutdown_timeout: float) -> None:
         with anyio.fail_after(shutdown_timeout):
             await process.wait()
     except TimeoutError:
-        process.terminate()
+        # The child may exit between the timeout and the signal.
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
         try:
             with anyio.fail_after(shutdown_timeout):
                 await process.wait()
         except TimeoutError:
-            process.kill()
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
             await process.wait()

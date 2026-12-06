@@ -167,6 +167,9 @@ class ClientSideConnection:
         self._requests = _request_handlers(self._client)
         self._notifications = _notification_handlers(self._client)
         self.initialize_response: InitializeResponse | None = None
+        # The agent answered `initialize`: its later messages are post-initialization,
+        # even while `initialize()` still waits for earlier notifications to be handled.
+        self._initialize_answered = False
         self._conn = Connection(
             self.handle,
             input_stream,
@@ -183,14 +186,16 @@ class ClientSideConnection:
 
     async def handle(self, method: str, params: Any, is_notification: bool) -> Any:
         """Handle one incoming message (the connection's handler)."""
-        initialized = self.initialize_response is not None
+        initialized = self.initialize_response is not None or self._initialize_answered
         if is_notification:
             if not initialized:
                 return None
             if method.startswith("_"):
                 await self._client.ext_notification(method, params)
             elif handler := self._notifications.get(method):
-                await handler(CLIENT_NOTIFICATIONS[method].validate_python(params or {}))
+                await handler(
+                    CLIENT_NOTIFICATIONS[method].validate_python({} if params is None else params)
+                )
             return None
         if not initialized:
             details = f"ACP v2 connection must be initialized before {method!r}"
@@ -199,7 +204,7 @@ class ClientSideConnection:
             return await self._client.ext_method(method, params)
         if (request_handler := self._requests.get(method)) is None:
             raise RequestError.method_not_found(method)
-        parsed = CLIENT_REQUESTS[method].params.validate_python(params or {})
+        parsed = CLIENT_REQUESTS[method].params.validate_python({} if params is None else params)
         return to_wire(await request_handler(parsed))
 
     async def _request(self, method: str, params: BaseModel) -> Any:
@@ -219,16 +224,19 @@ class ClientSideConnection:
                 e.g. ``1`` from an agent that only speaks v1. Checked before the rest
                 of the response is validated, since its shape depends on the version.
         """
-        result = await self._conn.send_request("initialize", to_wire(params))
-        received = result.get("protocolVersion") if isinstance(result, dict) else None
-        if received != PROTOCOL_VERSION:
-            raise ProtocolVersionError(PROTOCOL_VERSION, received, result)
+
+        def answered(response: dict[str, Any]) -> None:
+            self._initialize_answered = "error" not in response
+
         try:
-            response: InitializeResponse = AGENT_REQUESTS["initialize"].result.validate_python(
-                result
+            result = await self._conn.send_request(
+                "initialize", to_wire(params), on_answered=answered
             )
-        except ValidationError as exc:
-            raise InvalidResponseError.from_validation_error("initialize", exc) from exc
+            response = _parse_initialize_result(result)
+        except BaseException:
+            # An error response or an unusable result initializes nothing
+            self._initialize_answered = self.initialize_response is not None
+            raise
         self.initialize_response = response
         return response
 
@@ -369,3 +377,15 @@ class ClientSideConnection:
     async def wait_closed(self) -> None:
         """Wait until the agent disconnected or the connection was closed."""
         await self._conn.wait_closed()
+
+
+def _parse_initialize_result(result: Any) -> InitializeResponse:
+    """Validate an ``initialize`` result, checking the protocol version first."""
+    received = result.get("protocolVersion") if isinstance(result, dict) else None
+    if received != PROTOCOL_VERSION:
+        raise ProtocolVersionError(PROTOCOL_VERSION, received, result)
+    try:
+        response: InitializeResponse = AGENT_REQUESTS["initialize"].result.validate_python(result)
+    except ValidationError as exc:
+        raise InvalidResponseError.from_validation_error("initialize", exc) from exc
+    return response

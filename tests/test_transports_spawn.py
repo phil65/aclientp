@@ -4,7 +4,7 @@ import sys
 
 import anyio
 
-from aclientp.transports import spawn_stdio_transport
+from aclientp.transports import _shutdown_process, spawn_stdio_transport
 
 
 SCRIPT = """
@@ -97,3 +97,30 @@ async def test_stderr_partial_line_is_bounded() -> None:
         await anyio.sleep(0.5)
     assert sum(len(line) for line in lines) == size
     assert all(len(line) <= MAX_STDERR_LINE_BYTES * 2 for line in lines)
+
+
+class _ExitingProcess:
+    """A child that exits on its own right after the graceful wait timed out."""
+
+    stdin = None
+
+    def __init__(self) -> None:
+        self.waits = 0
+
+    async def wait(self) -> int:
+        self.waits += 1
+        if self.waits == 1:
+            await anyio.sleep(10)  # Times out
+        return 0
+
+    def terminate(self) -> None:
+        raise ProcessLookupError
+
+    def kill(self) -> None:
+        raise ProcessLookupError
+
+
+async def test_shutdown_tolerates_a_child_that_already_exited() -> None:
+    process = _ExitingProcess()
+    await _shutdown_process(process, 0.01)  # ty: ignore[invalid-argument-type]
+    assert process.waits == 2

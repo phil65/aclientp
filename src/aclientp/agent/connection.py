@@ -1,7 +1,7 @@
 """Agent ACP Connection."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, TypeIs
 
 import structlog
 
@@ -115,7 +115,7 @@ class AgentSideConnection(Client):
             observers: list of StreamObserver instances to observe the connection
             debug_file: path to a file to write debug information to
         """
-        agent = to_agent if isinstance(to_agent, Agent) else to_agent(self)
+        agent = to_agent if _is_agent(to_agent) else to_agent(self)
         handler = partial(_agent_handler, agent)
         store = DebuggingMessageStateStore(debug_file=debug_file) if debug_file else None
         self._conn = Connection(
@@ -138,7 +138,7 @@ class AgentSideConnection(Client):
         until ``initialize`` and then delegates incoming messages to the handler.
         """
         self = cls.__new__(cls)
-        agent = to_agent if isinstance(to_agent, Agent) else to_agent(self)
+        agent = to_agent if _is_agent(to_agent) else to_agent(self)
         self._conn = connection
         return self, partial(_agent_handler, agent)
 
@@ -297,9 +297,13 @@ async def _agent_handler(  # noqa: PLR0911
         case "session/set_title":
             return await agent.set_session_title(SetSessionTitleRequest.model_validate(params))
         case "auth/status":
-            return await agent.auth_status(AuthStatusRequest.model_validate(params or {}))
+            return await agent.auth_status(
+                AuthStatusRequest.model_validate({} if params is None else params)
+            )
         case "providers/list":
-            return await agent.list_providers(ListProvidersRequest.model_validate(params or {}))
+            return await agent.list_providers(
+                ListProvidersRequest.model_validate({} if params is None else params)
+            )
         case "providers/set":
             return await agent.set_provider(SetProviderRequest.model_validate(params))
         case "providers/disable":
@@ -314,7 +318,7 @@ async def _agent_handler(  # noqa: PLR0911
             load_request = LoadSessionRequest.model_validate(params)
             return await agent.load_session(load_request)
         case "session/list":
-            list_request = ListSessionsRequest.model_validate(params)
+            list_request = ListSessionsRequest.model_validate({} if params is None else params)
             return await agent.list_sessions(list_request)
         case "session/set_mode":
             set_mode_request = SetSessionModeRequest.model_validate(params)
@@ -337,7 +341,7 @@ async def _agent_handler(  # noqa: PLR0911
             auth_request = AuthenticateRequest.model_validate(params)
             return await agent.authenticate(auth_request)
         case "logout":
-            logout_request = LogoutRequest.model_validate(params)
+            logout_request = LogoutRequest.model_validate({} if params is None else params)
             return await agent.logout(logout_request)
         case str() if method.startswith("_") and is_notification:
             await agent.ext_notification(method[1:], params or {})
@@ -346,3 +350,12 @@ async def _agent_handler(  # noqa: PLR0911
             return await agent.ext_method(method[1:], params or {})
         case _ as unknown_method:
             raise RequestError.method_not_found(unknown_method)
+
+
+def _is_agent(value: object) -> TypeIs[Agent]:
+    """Whether ``value`` is the agent itself rather than a factory making it.
+
+    A class is a factory, although ``isinstance(cls, Agent)`` holds for it (the
+    protocol's runtime check only looks for the methods, which the class has too).
+    """
+    return not isinstance(value, type) and isinstance(value, Agent)

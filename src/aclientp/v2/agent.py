@@ -354,7 +354,7 @@ class AgentSideConnection:
             return await self._agent.ext_method(method, params)
         if (handler := self._requests.get(method)) is None:
             raise RequestError.method_not_found(method)
-        parsed = AGENT_REQUESTS[method].params.validate_python(params or {})
+        parsed = AGENT_REQUESTS[method].params.validate_python({} if params is None else params)
         return to_wire(await handler(parsed))
 
     async def _initialize(self, params: Any) -> dict[str, Any]:
@@ -386,7 +386,7 @@ class AgentSideConnection:
             return
         if (handler := self._notifications.get(method)) is None:
             return
-        await handler(AGENT_NOTIFICATIONS[method].validate_python(params or {}))
+        await handler(AGENT_NOTIFICATIONS[method].validate_python({} if params is None else params))
 
     # --- Calls to the client --------------------------------------------------------
 

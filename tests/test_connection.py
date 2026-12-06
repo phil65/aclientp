@@ -17,7 +17,7 @@ from aclientp.client.connection import ClientSideConnection
 from aclientp.client.implementations.noop_client import NoOpClient
 from aclientp.connection import Connection, StreamEvent
 from aclientp.schema import PromptRequest, TextContentBlock
-from aclientp.task import TaskSupervisor
+from aclientp.task import RpcTask, TaskSupervisor
 from tests.streams import TIMEOUT, Peer, make_streams
 
 
@@ -703,3 +703,87 @@ async def test_run_command_releases_terminal_under_anyio_cancellation() -> None:
     with anyio.move_on_after(0.1):
         await requests.run_command("sleep", args=["10"])
     assert client.list_active_terminals() == []
+
+
+# --- malformed messages and close ------------------------------------------------
+
+
+async def test_object_with_id_but_no_result_or_error_does_not_resolve_requests(
+    pair: tuple[Connection, Peer],
+) -> None:
+    conn, peer = pair
+    task, request_id = await _request(conn, peer)
+    await peer.send({"jsonrpc": "2.0", "id": request_id})  # Neither result nor error
+
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    await peer.send({"jsonrpc": "2.0", "id": request_id, "result": {"ok": True}})
+    assert await asyncio.wait_for(task, TIMEOUT) == {"ok": True}
+
+
+async def test_request_with_non_string_method_is_rejected(pair: tuple[Connection, Peer]) -> None:
+    conn, peer = pair
+    task, request_id = await _request(conn, peer)
+    await peer.send({"jsonrpc": "2.0", "id": request_id, "method": 5})
+
+    reply = await peer.receive()
+
+    assert reply["id"] == request_id
+    assert reply["error"]["code"] == -32600
+    assert not task.done()  # Not taken for the answer to our request
+    task.cancel()
+
+
+async def test_close_does_not_start_handlers_for_queued_messages() -> None:
+    started: list[str] = []
+
+    async def handler(method: str, params: Any, is_notification: bool) -> Any:
+        started.append(method)
+
+    writer, reader, peer = make_streams()
+    conn = Connection(handler, writer, reader)
+    # Queue messages without letting the dispatcher run, then close.
+    await conn._queue.publish(RpcTask("request", {"jsonrpc": "2.0", "id": 1, "method": "a"}))
+    await conn._queue.publish(RpcTask("notification", {"jsonrpc": "2.0", "method": "b"}))
+    await conn.close()
+
+    assert started == []
+    del peer
+
+
+async def test_on_answered_runs_before_later_messages_are_handled() -> None:
+    order: list[str] = []
+
+    async def handler(method: str, params: Any, is_notification: bool) -> Any:
+        await asyncio.sleep(0.05 if method == "early" else 0)
+        order.append(method)
+
+    writer, reader, peer = make_streams()
+    conn = Connection(handler, writer, reader)
+    task = asyncio.create_task(
+        conn.send_request("ping", {}, on_answered=lambda msg: order.append("answered"))
+    )
+    request = await peer.receive()
+    await peer.send({"jsonrpc": "2.0", "method": "early"})
+    await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": {}})
+    await peer.send({"jsonrpc": "2.0", "method": "late"})
+    await asyncio.wait_for(task, TIMEOUT)
+    await asyncio.wait_for(conn.wait_for_notifications(), TIMEOUT)
+
+    assert order.index("answered") < order.index("late")
+    await conn.close()
+
+
+async def test_client_class_is_used_as_factory() -> None:
+    made: list[object] = []
+
+    class MyClient(NoOpClient):
+        def __init__(self, connection: object) -> None:
+            super().__init__()
+            made.append(connection)
+
+    writer, reader, _peer = make_streams()
+    conn = ClientSideConnection(MyClient, writer, reader)
+
+    assert made == [conn]
+    await conn.close()

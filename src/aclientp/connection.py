@@ -46,6 +46,8 @@ _LOG_LINE_LIMIT = 500
 _current_notification: ContextVar[asyncio.Future[None] | None] = ContextVar(
     "acp_current_notification", default=None
 )
+current_request_id: ContextVar[Any] = ContextVar("acp_current_request_id", default=None)
+"""The ID of the request being handled (as received), for handlers that check it."""
 
 
 StreamDirection = Literal["incoming", "outgoing"]
@@ -135,6 +137,7 @@ class Connection:
         # were pending when its response came
         self._awaiting: set[int] = set()
         self._handled_before: dict[int, set[asyncio.Future[None]]] = {}
+        self._on_answered: dict[int, Callable[[dict[str, Any]], None]] = {}
         sender_type = sender_type or MessageSender
         self._sender = sender_type(self._writer, self._tasks)
         dispatcher_type = dispatcher_type or DefaultMessageDispatcher
@@ -187,12 +190,22 @@ class Connection:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    async def send_request(self, method: str, params: JsonValue | None = None) -> Any:
+    async def send_request(
+        self,
+        method: str,
+        params: JsonValue | None = None,
+        *,
+        on_answered: Callable[[dict[str, Any]], None] | None = None,
+    ) -> Any:
         """Send a request and wait for the peer's response.
 
         Returns (or raises the peer's error) once the notifications received before the
         response have been handled (see the class docs). Cancelling the caller sends
         ``$/cancel_request`` for a request still in flight.
+
+        ``on_answered`` is called with the response message as soon as it is read,
+        before any later message is handled (the caller resumes only once the earlier
+        notifications were handled, and later messages may be handled meanwhile).
 
         Raises:
             RequestError: The peer answered with an error.
@@ -206,6 +219,8 @@ class Connection:
         if params is not None:  # JSON-RPC allows omitting params, not ``null``
             payload["params"] = params
         self._awaiting.add(request_id)
+        if on_answered is not None:
+            self._on_answered[request_id] = on_answered
         try:
             await self._sender.send(payload)
             self._notify_observers("outgoing", payload)
@@ -227,6 +242,7 @@ class Connection:
         finally:
             self._awaiting.discard(request_id)
             self._handled_before.pop(request_id, None)
+            self._on_answered.pop(request_id, None)
 
     async def request_object(self, method: str, params: JsonValue | None = None) -> dict[str, Any]:
         """Send a request whose result is a JSON object, as for all ACP methods.
@@ -419,7 +435,10 @@ class Connection:
                 if is_request_id(request_id):
                     self._inflight[request_id] = "queued"
                 await self._queue.publish(RpcTask("request", message))
-            case {"id": _}:
+            case {"method": _, "id": request_id}:  # A request whose method is no string
+                error = RequestError.invalid_request({"details": "method must be a string"})
+                await self._reply_error(request_id if is_request_id(request_id) else None, error)
+            case {"id": _} if "result" in message or "error" in message:
                 self._handle_response(message)
             case _:
                 logger.warning("Ignoring invalid JSON-RPC message", message=message)
@@ -498,6 +517,7 @@ class Connection:
         """Run the handler and turn its outcome into a response payload."""
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
         method = message["method"]
+        current_request_id.set(message["id"])  # This handler task's own context
         try:
             result = await self._handler(method, message.get("params"), False)
         except RequestError as exc:
@@ -542,6 +562,11 @@ class Connection:
         if request_id in self._awaiting:
             # What the peer sent before this response is handled before it is delivered
             self._handled_before[request_id] = set(self._pending_notifications)
+        if (on_answered := self._on_answered.pop(request_id, None)) is not None:
+            try:
+                on_answered(message)
+            except Exception:
+                logger.exception("on_answered callback failed", request_id=request_id)
         if "error" in message:
             error = RequestError.from_error_obj(message["error"])
             self._state.reject_outgoing(request_id, error)

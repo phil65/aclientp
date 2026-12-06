@@ -14,11 +14,12 @@ Mirrors ``AgentProtocolRouter`` of the pinned TypeScript SDK
 from typing import TYPE_CHECKING, Any
 
 from aclientp.agent.connection import AgentSideConnection as V1AgentSideConnection
-from aclientp.connection import Connection
+from aclientp.connection import Connection, current_request_id, is_request_id
 from aclientp.exceptions import RequestError
+from aclientp.schema import InitializeRequest as V1InitializeRequest
 from aclientp.schema.lenient import coerce_protocol_version, is_protocol_version
 from aclientp.task import DebuggingMessageStateStore
-from aclientp.v2.agent import AgentSideConnection as V2AgentSideConnection
+from aclientp.v2.agent import AgentSideConnection as V2AgentSideConnection, parse_initialize
 
 
 if TYPE_CHECKING:
@@ -87,11 +88,24 @@ class RoutedAgentConnection:
         if method != "initialize":
             details = f"the connection must be initialized before {method!r}"
             raise RequestError.invalid_request({"details": details})
-        self._target = self._select(_requested_version(params))
+        requested = _requested_version(params)
+        if self._uses_v2(requested):
+            # Checked before routing, as in the TypeScript SDK: a rejected `initialize`
+            # leaves the connection unrouted, so the client may send it again.
+            if not is_request_id(current_request_id.get()):
+                details = "ACP v2 request IDs must be strings or integers"
+                raise RequestError.invalid_request({"details": details})
+            parse_initialize(params)
+        else:
+            V1InitializeRequest.model_validate(params)
+        self._target = self._select(requested)
         return await self._target(method, params, is_notification)
 
+    def _uses_v2(self, requested: int) -> bool:
+        return self._v2 is not None and requested >= V2AgentSideConnection.PROTOCOL_VERSION
+
     def _select(self, requested: int) -> MethodHandler:
-        if self._v2 is not None and requested >= V2AgentSideConnection.PROTOCOL_VERSION:
+        if self._v2 is not None and self._uses_v2(requested):
             side = V2AgentSideConnection.on_connection(self._conn, self._v2)
             self.v2_side, self.protocol_version = side, side.PROTOCOL_VERSION
             return side.handle

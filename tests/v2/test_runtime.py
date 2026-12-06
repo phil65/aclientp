@@ -3,6 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+import anyenv
 import anyio
 from pydantic import ValidationError
 import pytest
@@ -445,3 +446,72 @@ async def test_both_sides_handle_notifications_before_the_response_after_them() 
     assert response.message_id == "u1"
     await conn.close()
     await agent_conn.close()
+
+
+async def test_client_accepts_agent_requests_right_after_the_initialize_response() -> None:
+    """Messages after the response count as post-initialization.
+
+    Even while `initialize()` still waits for the notifications sent before the answer.
+    """
+    writer, reader, peer = make_streams()
+    conn = ClientSideConnection(RecordingClient(), writer, reader)
+    init = asyncio.create_task(conn.initialize(InitializeRequest(protocol_version=2, info=INFO)))
+    request = await peer.receive()
+    result = {"protocolVersion": 2, "info": {"name": "a", "version": "1"}}
+    update = {"sessionId": "s", "update": {"sessionUpdate": "state", "state": "idle"}}
+    permission = {
+        "sessionId": "s",
+        "title": "ok?",
+        "options": [{"optionId": "o", "name": "OK", "kind": "allow_once"}],
+    }
+    frames = [
+        {"jsonrpc": "2.0", "method": "session/update", "params": update},
+        {"jsonrpc": "2.0", "id": request["id"], "result": result},
+        {
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "session/request_permission",
+            "params": permission,
+        },
+    ]
+    # One chunk: the request is read before `initialize()` resumes.
+    await peer.send_raw("".join(anyenv.dump_json(f) + "\n" for f in frames).encode())
+
+    reply = await peer.receive()
+    await asyncio.wait_for(init, TIMEOUT)
+
+    assert reply["id"] == "p1"
+    assert "result" in reply, reply
+    await conn.close()
+
+
+async def test_router_rejects_a_v2_initialize_with_an_invalid_id_without_routing(
+    routed: tuple[RoutedAgentConnection, Peer],
+) -> None:
+    conn, peer = routed
+    await peer.send(_init(1.5))
+
+    reply = await peer.receive()
+
+    assert reply["error"]["code"] == -32600
+    assert conn.protocol_version is None
+    await peer.send(_init(1))
+    assert (await peer.receive())["result"]["protocolVersion"] == 2
+
+
+async def test_router_does_not_lock_the_version_on_invalid_initialize_params(
+    routed: tuple[RoutedAgentConnection, Peer],
+) -> None:
+    conn, peer = routed
+    params = {"protocolVersion": "2", "info": {"name": "c", "version": "1"}}
+    await peer.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params})
+
+    reply = await peer.receive()
+
+    assert reply["error"]["code"] == -32602
+    assert conn.protocol_version is None
+    assert conn.v2_side is None
+    params = {"protocolVersion": 1, "clientCapabilities": {}}
+    await peer.send({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": params})
+    assert (await peer.receive())["result"]["protocolVersion"] == 1
+    assert conn.protocol_version == 1
