@@ -159,8 +159,13 @@ class _HttpConnection:
         await self._deliver_raw(anyenv.dump_json(message))
 
     async def _deliver_raw(self, text: str) -> None:
-        if not self.closed:
+        if self.closed:
+            return
+        try:
             await self.inbox.send(text.encode() + b"\n")
+        except anyio.BrokenResourceError, anyio.ClosedResourceError:
+            # The reader went away early: nothing is listening anymore.
+            self.closed = True
 
     async def _fail_request(
         self, message: JsonMessage, text: str, *, data: object = None, code: int = INTERNAL_ERROR
@@ -379,12 +384,13 @@ class _HttpConnection:
             return
         try:
             payload = response.json()
+            problem = None if isinstance(payload, dict) else "not a JSON-RPC object"
         except ValueError as exc:
-            await self._fail_connection(
-                message, f"ACP initialize response was not valid JSON: {exc}"
-            )
+            payload, problem = None, f"not valid JSON: {exc}"
+        if problem is not None or not isinstance(payload, dict):
+            await self._fail_connection(message, f"ACP initialize response was {problem}")
             return
-        if isinstance(payload, dict) and "error" in payload:
+        if "error" in payload:
             # Server rejected initialize with a JSON-RPC error and created no connection;
             # deliver the error verbatim and keep the transport open so initialize can be retried.
             await self._deliver(payload)
@@ -452,7 +458,10 @@ async def _iter_sse_lines(response: httpx2.Response) -> AsyncIterator[str]:
     not split on Unicode line separators such as U+2028, U+2029, or U+0085 that are valid
     unescaped characters inside JSON strings.
     """
-    buffer = ""
+    # The unfinished line, in pieces: rescanning one growing string for line breaks
+    # would make a long line (an embedded image) quadratic in its length.
+    pieces: list[str] = []
+    after_cr = False  # The last chunk ended in '\r', so a leading '\n' belongs to it
     first = True
     async for chunk in response.aiter_text():
         if not chunk:
@@ -460,16 +469,20 @@ async def _iter_sse_lines(response: httpx2.Response) -> AsyncIterator[str]:
         if first:
             first = False
             chunk = chunk.removeprefix("\ufeff")
-        buffer += chunk
-        # Keep a trailing '\r' in case the next chunk starts with '\n'.
-        end = len(buffer) - 1 if buffer.endswith("\r") else len(buffer)
+        if after_cr:
+            after_cr = False
+            chunk = chunk.removeprefix("\n")
         pos = 0
-        for match in _SSE_LINE_BREAK.finditer(buffer, 0, end):
-            yield buffer[pos : match.start()]
+        for match in _SSE_LINE_BREAK.finditer(chunk):
+            pieces.append(chunk[pos : match.start()])
+            yield "".join(pieces)
+            pieces.clear()
             pos = match.end()
-        buffer = buffer[pos:]
-    if buffer:
-        yield buffer[:-1] if buffer.endswith("\r") else buffer
+        after_cr = chunk.endswith("\r")
+        if pos < len(chunk):
+            pieces.append(chunk[pos:])
+    if pieces:
+        yield "".join(pieces)
 
 
 def _key_to_id(key: str) -> object:

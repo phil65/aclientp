@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 import anyenv
@@ -12,7 +13,7 @@ from aclientp.client.connection import ClientSideConnection
 from aclientp.client.implementations import NoOpClient
 from aclientp.exceptions import RequestError
 from aclientp.http_relay import parse_header
-from aclientp.http_transport import connect_http_transport
+from aclientp.http_transport import _iter_sse_lines, connect_http_transport
 from aclientp.schema import (
     InitializeRequest,
     NewSessionRequest,
@@ -415,3 +416,59 @@ async def test_session_reattach_recovers_when_pre_post_get_fails() -> None:
             )
         assert res.stop_reason == "end_turn"
         await conn.close()
+
+
+@pytest.mark.parametrize("body", ["[1, 2]", '"hello"', "null"])
+async def test_initialize_response_that_is_no_object_is_a_json_rpc_error(body: str) -> None:
+    async def answer(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text=body, headers={"Acp-Connection-Id": CONNECTION})
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            with pytest.raises(RequestError, match="not a JSON-RPC object"):
+                await conn.initialize(InitializeRequest(protocol_version=1))
+        await conn.close()
+
+
+class _ChunkedResponse:
+    def __init__(self, chunks: list[str]) -> None:
+        self.chunks = chunks
+
+    async def aiter_text(self) -> Any:
+        for chunk in self.chunks:
+            yield chunk
+
+
+async def _sse_lines(chunks: list[str]) -> list[str]:
+    response: Any = _ChunkedResponse(chunks)
+    return [line async for line in _iter_sse_lines(response)]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "lines"),
+    [
+        (["a\r\nb\nc\rd\n"], ["a", "b", "c", "d"]),
+        (["a\r", "\nb\n"], ["a", "b"]),  # CRLF split across chunks is one break
+        (["a\r", "b\n"], ["a", "b"]),  # A lone CR at a chunk's end is a break
+        (["a\r", "\n", "\nb"], ["a", "", "b"]),
+        (["\ufeffdata: x\n"], ["data: x"]),
+        (["da", "ta: ", "x\n\n"], ["data: x", ""]),
+        (["data: \u2028x\n"], ["data: \u2028x"]),
+        (["tail"], ["tail"]),
+    ],
+)
+async def test_sse_line_splitting(chunks: list[str], lines: list[str]) -> None:
+    assert await _sse_lines(chunks) == lines
+
+
+async def test_sse_long_line_in_many_chunks_is_split_quickly() -> None:
+    chunks = ["x" * 1024] * 20_000  # One 20 MiB line
+    started = time.perf_counter()
+    lines = await _sse_lines([*chunks, "\n"])
+    assert len(lines) == 1
+    assert len(lines[0]) == 20_000 * 1024
+    assert time.perf_counter() - started < 2

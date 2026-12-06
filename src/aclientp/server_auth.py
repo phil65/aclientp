@@ -69,7 +69,8 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-def _normalize_origin(origin: str) -> str:
+def normalize_origin(origin: str) -> str:
+    """An origin as browsers send it: lowercase, without a trailing slash."""
     return origin.strip().rstrip("/").lower()
 
 
@@ -82,8 +83,8 @@ def origin_allowed(origin: str | None, allow_origins: Sequence[str]) -> bool:
     """
     if origin is None:
         return True
-    allowed = {_normalize_origin(o) for o in allow_origins}
-    return "*" in allowed or _normalize_origin(origin) in allowed
+    allowed = {normalize_origin(o) for o in allow_origins}
+    return "*" in allowed or normalize_origin(origin) in allowed
 
 
 def check_exposure(

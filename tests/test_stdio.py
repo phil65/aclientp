@@ -8,7 +8,7 @@ import anyio
 import pytest
 
 from aclientp.agent.implementations.testing import TestAgent as EchoAgent
-from aclientp.stdio import StdinStream, run_agent
+from aclientp.stdio import StdinStream, StdoutStream, run_agent
 from tests.streams import TIMEOUT, make_streams
 
 
@@ -135,3 +135,13 @@ async def test_stdin_stream_cancelled_receive_preserves_order_and_eof() -> None:
         await asyncio.sleep(0.05)
         with pytest.raises(anyio.EndOfStream):
             await asyncio.wait_for(stream.receive(), TIMEOUT)
+
+
+async def test_stdout_broken_pipe_is_a_broken_resource(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_data: bytes) -> None:
+        raise BrokenPipeError
+
+    stream = StdoutStream()
+    monkeypatch.setattr(stream, "_write", broken)
+    with pytest.raises(anyio.BrokenResourceError):
+        await stream.send(b"{}\n")

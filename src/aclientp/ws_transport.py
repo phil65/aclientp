@@ -74,7 +74,12 @@ class _FrameWriter(ByteSendStream):
             if not line.strip():
                 continue
             try:
-                await self._websocket.send(line.decode())
+                text = line.decode()
+            except UnicodeDecodeError:
+                logger.warning("Dropping a frame that is not UTF-8: %.200r", line)
+                continue
+            try:
+                await self._websocket.send(text)
             except ConnectionClosed as exc:
                 raise anyio.BrokenResourceError from exc
 

@@ -110,3 +110,18 @@ async def test_reconnecting_client_not_cleared_by_previous_disconnect() -> None:
     await ws2.close()
     await asyncio.wait_for(t2, TIMEOUT)
     assert server._websocket is None
+
+
+async def test_ws_transport_drops_a_frame_that_is_not_utf8() -> None:
+    from aclientp.ws_transport import _FrameWriter
+
+    sent: list[str] = []
+
+    class FakeSocket:
+        async def send(self, text: str) -> None:
+            sent.append(text)
+
+    writer = _FrameWriter(FakeSocket())  # ty: ignore[invalid-argument-type]
+    await writer.send(b'\xff\xfe{"bad": 1}\n{"ok": 1}\n')
+
+    assert sent == ['{"ok": 1}']

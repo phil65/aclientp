@@ -136,9 +136,16 @@ class StdoutStream(ByteSendStream):
     """Wrapper for stdout that implements ByteSendStream interface."""
 
     async def send(self, item: bytes) -> None:
-        """Write bytes to stdout."""
+        """Write bytes to stdout.
+
+        Raises:
+            anyio.BrokenResourceError: The reader of stdout went away (broken pipe).
+        """
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._write, item)
+        try:
+            await loop.run_in_executor(None, self._write, item)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise anyio.BrokenResourceError from exc
 
     def _write(self, data: bytes) -> None:
         sys.stdout.buffer.write(data)

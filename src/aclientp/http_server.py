@@ -51,7 +51,7 @@ import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 
 from aclientp._json import decode_object
-from aclientp.server_auth import bearer_token_auth, origin_allowed
+from aclientp.server_auth import bearer_token_auth, normalize_origin, origin_allowed
 
 
 if TYPE_CHECKING:
@@ -325,7 +325,15 @@ class _Connection:
         stream.push(anyenv.dump_json(message))
 
     async def send_to_agent(self, message: JsonMessage) -> None:
-        await self.to_agent.send(anyenv.dump_json(message).encode() + b"\n")
+        """Queue a client message for the agent.
+
+        Raises:
+            ConnectionError: The agent connection ended (or is ending).
+        """
+        try:
+            await self.to_agent.send(anyenv.dump_json(message).encode() + b"\n")
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+            raise ConnectionError("Agent connection closed") from exc
 
     def finish(self) -> None:
         self.closed = True
@@ -388,7 +396,9 @@ class AcpHttpServer:
             middleware.append(
                 Middleware(
                     CORSMiddleware,
-                    allow_origins=self.allow_origins,
+                    # Starlette compares origins verbatim; browsers send them lowercase
+                    # and without a trailing slash, as `origin_allowed` normalizes them.
+                    allow_origins=[normalize_origin(o) for o in self.allow_origins],
                     allow_methods=["GET", "POST", "DELETE"],
                     allow_headers=["*"],
                     expose_headers=["Acp-Connection-Id"],
@@ -457,6 +467,10 @@ class AcpHttpServer:
             finally:
                 connection.finish()
                 self.connections.pop(connection.connection_id, None)
+                # Nobody reads the agent's input anymore: closing it fails senders
+                # (also ones waiting on a full buffer) instead of blocking them forever.
+                with anyio.CancelScope(shield=True):
+                    await agent_input.aclose()
 
         connection.task = asyncio.create_task(run(), name=f"acp-http-{connection.connection_id}")
 
@@ -562,7 +576,10 @@ class AcpHttpServer:
             error = self._route_client_message(connection, message, header_session)
         if error is not None:
             return _text(error, 400)
-        await connection.send_to_agent(message)
+        try:
+            await connection.send_to_agent(message)
+        except ConnectionError:
+            return _text("Unknown Acp-Connection-Id", 404)
         return _text("", 202)
 
     @staticmethod
@@ -714,8 +731,8 @@ class AcpHttpServer:
                     continue
                 if isinstance(message, dict):
                     await connection.send_to_agent(message)
-        except WebSocketDisconnect:
-            pass
+        except WebSocketDisconnect, ConnectionError:
+            pass  # The client or the agent left
         finally:
             with anyio.CancelScope(shield=True):
                 outbox.finish()

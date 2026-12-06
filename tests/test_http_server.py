@@ -562,3 +562,36 @@ async def test_http_endpoints_cannot_hijack_websocket_connection(
         assert get_resp.status_code == 404
         assert post_resp.status_code == 404
         assert del_resp.status_code == 404
+
+
+async def test_messages_for_an_ended_agent_fail_instead_of_blocking() -> None:
+    from aclientp.http_server import _AgentInput
+
+    async def short_lived_agent(reader: Any, writer: Any) -> None:
+        return
+
+    server = AcpHttpServer(short_lived_agent)
+    connection, agent_input = server._open("anonymous")
+    server._start(connection, _AgentInput(agent_input), server._output(connection, lambda _: None))
+    assert connection.task is not None
+    await asyncio.wait_for(connection.task, TIMEOUT)
+
+    message = {"jsonrpc": "2.0", "method": "_note"}
+
+    async def flood() -> None:
+        for _ in range(2000):  # More than the agent input's buffer holds
+            await connection.send_to_agent(message)
+
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(flood(), TIMEOUT)
+
+
+def test_cors_gets_origins_in_the_form_browsers_send() -> None:
+    from starlette.middleware.cors import CORSMiddleware
+
+    async def agent(reader: Any, writer: Any) -> None:
+        return
+
+    server = AcpHttpServer(agent, allow_origins=["https://App.Example.com/"])
+    (cors,) = [m for m in server.app().user_middleware if m.cls is CORSMiddleware]
+    assert cors.kwargs["allow_origins"] == ["https://app.example.com"]
