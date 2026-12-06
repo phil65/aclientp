@@ -41,6 +41,7 @@ Issues = "https://github.com/phil65/aclientp/issues"
 Source = "https://github.com/phil65/aclientp"
 "Spec: ACP schema releases" = "https://github.com/agentclientprotocol/agent-client-protocol/releases"
 "Spec: Agent Client Protocol" = "https://agentclientprotocol.com"
+"Spec: MCP-over-ACP RFD" = "https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/mcp-over-acp.mdx"
 
 [project.scripts]
 aclientp-bridge = "aclientp.bridge.__main__:main"

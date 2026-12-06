@@ -231,6 +231,68 @@ async def prompt(self, params: PromptRequest) -> PromptResponse:
 Attempts with the same key wait for each other, so a retry that arrives while the first
 attempt is still inserting gets its `messageId` instead of inserting again.
 
+## MCP over ACP (unstable)
+
+`aclientp.mcp_over_acp` implements the [MCP-over-ACP RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/mcp-over-acp.mdx)
+(MCP 2026-07-28 only), modeled on the TypeScript SDK's `McpOverAcpProvider` /
+`McpOverAcpCaller`. One side (usually the client) hosts MCP servers on the ACP connection
+and declares them with `"type": "acp"`; the other side (usually the agent) sends MCP
+requests to them as `mcp/message`. Both classes take a side connection (v1 or v2) or a
+`Connection`, and keep their state per connection.
+
+```python
+from aclientp.mcp_over_acp import McpAdmission, McpOperation, McpOutcome, McpOverAcpProvider
+
+provider = McpOverAcpProvider()
+
+
+async def word_count(op: McpOperation) -> McpOutcome:  # op.session_id, op.notify(...)
+    text = op.params["arguments"]["text"]
+    return McpOutcome(result={"content": [{"type": "text", "text": str(len(text.split()))}]})
+
+
+def admit(request: McpAdmission) -> None:  # runs before the handler
+    if request.tool_name == "word_count" and request.require_session() not in open_sessions:
+        request.reject_session()  # the agent gets -32602
+
+
+class MyClient(Client):
+    async def mcp_message(self, params: MessageMcpRequest) -> MessageMcpResponse:
+        return (await provider.handle_request(self.conn, params)).to_v1()  # v2: .to_v2()
+
+
+tools = provider.register_server(conn, name="tools", handler=word_count, admit=admit)
+await conn.new_session(NewSessionRequest(cwd=cwd, mcp_servers=[tools.declaration]))
+```
+
+The agent side calls a declared server, naming the session and tool call when it knows
+them, and passes `mcp/message` notifications on, so progress reaches the request:
+
+```python
+from aclientp.mcp_over_acp import McpOverAcpCaller
+
+caller = McpOverAcpCaller(client_info={"name": "my-agent", "version": "1"})
+
+
+class MyAgent(Agent):
+    async def mcp_notification(self, params: MessageMcpNotification) -> None:
+        await caller.handle_notification(self.conn, params)
+
+
+outcome = await caller.request(
+    conn, server.server_id, "tools/call", {"name": "word_count", "arguments": {"text": "a b"}},
+    session_id=session_id, tool_call_id=tool_call_id, on_notification=print,
+)
+outcome.result if not outcome.is_error else outcome.error  # inner MCP outcome
+```
+
+Inner MCP errors (`McpProtocolError` in a handler) come back as `outcome.error`; binding
+failures raise `RequestError` with the RFD's outer codes (`McpBindingErrorCode`).
+Cancelling the caller sends `$/cancel_request`, which cancels the handler; disposing the
+registration (`await tools.dispose()`), closing the connection or the peer's EOF cancel
+it too. Not ported from the TypeScript SDK: the HTTP bridge for URL-only MCP clients and
+the adapter for MCP SDK servers.
+
 ## Message ordering
 
 Incoming requests and notifications are handled concurrently, each in its own task,
