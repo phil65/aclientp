@@ -32,5 +32,7 @@ paths = [
   "src/acp/_deserialize.py",
   "src/acp/http",
   "src/acp/ws",
+  "src/acp/contrib",
+  "src/acp/experimental",
 ]
 description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-06"
