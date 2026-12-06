@@ -160,8 +160,20 @@ async def stdio_streams() -> tuple[StdinStream, StdoutStream]:
 
     Returns (stdin, stdout) as byte stream wrappers compatible with
     ByteReceiveStream and ByteSendStream interfaces.
+
+    stdout then carries the protocol: an unconfigured structlog (which prints to stdout)
+    is pointed at stderr, so log lines do not end up between the messages.
     """
+    keep_logs_off_stdout()
     return StdinStream(), StdoutStream()
+
+
+def keep_logs_off_stdout() -> None:
+    """Send structlog's output to stderr unless the application configured structlog."""
+    import structlog
+
+    if not structlog.is_configured():
+        structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 
 @asynccontextmanager

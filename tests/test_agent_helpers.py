@@ -119,3 +119,22 @@ async def test_headless_terminal_reports_exit_status_and_signals(tmp_path: Path)
     assert response.exit_code is None  # Not -15: ACP's exit code is a uint32
     assert response.signal == "SIGTERM"
     await client.cleanup()
+
+
+async def test_debug_mock_agent_answers_like_an_acp_agent() -> None:
+    from aclientp.agent.implementations.debug_server.mock_agent import MockAgent
+    from aclientp.agent.implementations.debug_server.models import DebugState
+    from aclientp.exceptions import RequestError
+    from aclientp.schema import (
+        LoadSessionRequest,
+        SetSessionConfigOptionRequest,
+        SetSessionConfigOptionResponse,
+    )
+
+    agent = MockAgent(DebugState())
+    with pytest.raises(RequestError) as exc_info:
+        await agent.load_session(LoadSessionRequest(session_id="nope", cwd="/"))
+    assert exc_info.value.code == -32002
+    request = SetSessionConfigOptionRequest(session_id="s", config_id="c", value="v")
+    response = await agent.set_session_config_option(request)
+    assert isinstance(response, SetSessionConfigOptionResponse)

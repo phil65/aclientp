@@ -145,3 +145,35 @@ async def test_stdout_broken_pipe_is_a_broken_resource(monkeypatch: pytest.Monke
     monkeypatch.setattr(stream, "_write", broken)
     with pytest.raises(anyio.BrokenResourceError):
         await stream.send(b"{}\n")
+
+
+async def test_unconfigured_structlog_logs_to_stderr_once_stdout_carries_acp(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import structlog
+
+    from aclientp.stdio import stdio_streams
+
+    structlog.reset_defaults()
+    try:
+        await stdio_streams()
+        structlog.get_logger("aclientp.test").warning("kept off stdout")
+        captured = capsys.readouterr()
+        assert "kept off stdout" not in captured.out
+        assert "kept off stdout" in captured.err
+    finally:
+        structlog.reset_defaults()
+
+
+async def test_configured_structlog_is_left_alone() -> None:
+    import structlog
+
+    from aclientp.stdio import keep_logs_off_stdout
+
+    factory = structlog.ReturnLoggerFactory()
+    structlog.configure(logger_factory=factory)
+    try:
+        keep_logs_off_stdout()
+        assert structlog.get_config()["logger_factory"] is factory
+    finally:
+        structlog.reset_defaults()

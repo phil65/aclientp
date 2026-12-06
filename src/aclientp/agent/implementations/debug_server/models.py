@@ -32,6 +32,8 @@ class DebugState:
     active_session_id: str | None = None
     notifications_sent: list[NotificationRecord] = field(default_factory=list)
     client_connection: Any = None
+    loop: Any = None
+    """The event loop running ``client_connection`` (the web interface runs in another)."""
 
 
 # FastAPI models for web interface

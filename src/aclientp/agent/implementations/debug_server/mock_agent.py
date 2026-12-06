@@ -4,11 +4,11 @@ import time
 from typing import TYPE_CHECKING, Any
 import uuid
 
-from fastapi import HTTPException
 import structlog
 
 from aclientp.agent.implementations.debug_server.models import DebugSession
 from aclientp.agent.protocol import Agent
+from aclientp.exceptions import RequestError
 from aclientp.schema import (
     AuthenticateResponse,
     CloseSessionResponse,
@@ -23,6 +23,7 @@ from aclientp.schema import (
     ReadTextFileResponse,
     ResumeSessionResponse,
     SessionInfo,
+    SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     WriteTextFileResponse,
 )
@@ -93,7 +94,7 @@ class MockAgent(Agent):
         if params.session_id in self.debug_state.sessions:
             self.debug_state.active_session_id = params.session_id
             return LoadSessionResponse()
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise RequestError.resource_not_found(params.session_id)
 
     async def prompt(self, params: PromptRequest) -> PromptResponse:
         """Handle prompt with mock response."""
@@ -132,9 +133,12 @@ class MockAgent(Agent):
         logger.info("Mock session mode change")
         return SetSessionModeResponse()
 
-    async def set_session_config_option(self, params: SetSessionConfigOptionRequest) -> None:
+    async def set_session_config_option(
+        self, params: SetSessionConfigOptionRequest
+    ) -> SetSessionConfigOptionResponse:
         """Mock session config option change."""
         logger.info("Mock session config option change")
+        return SetSessionConfigOptionResponse()
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         """Mock extensibility notification."""

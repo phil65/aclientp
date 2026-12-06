@@ -9,7 +9,9 @@ mock responses and the ability to manually send any notification type from
 the ACP schema through a web interface.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
+import copy
 import logging
 from pathlib import Path
 import sys
@@ -50,7 +52,7 @@ from aclientp.stdio import stdio_streams
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from aclientp.agent.protocol import Agent
     from aclientp.schema import SessionUpdate
@@ -109,7 +111,11 @@ async def send_notification(request: NotificationRequest) -> dict[str, Any]:
     try:
         update = await _create_notification_update(request.notification_type, request.data)
         notification = SessionNotification(session_id=request.session_id, update=update)
-        await state.client_connection.session_update(notification)
+        # The connection belongs to the ACP server's loop, not this (web server) thread's.
+        sent = asyncio.run_coroutine_threadsafe(
+            state.client_connection.session_update(notification), state.loop
+        )
+        await asyncio.wrap_future(sent)
         record = NotificationRecord(
             notification_type=request.notification_type,
             session_id=request.session_id,
@@ -225,13 +231,24 @@ class ACPDebugServer:
             logger.exception("Error running debug server")
             raise
         finally:
-            await self.shutdown()
+            if self._running:  # Not shut down from outside already
+                await self.shutdown()
 
     def _start_fastapi(self) -> None:
         """Start FastAPI server in a separate thread."""
 
         def run_fastapi() -> None:
-            uvicorn.run(app, host=self.fastapi_host, port=self.fastapi_port, log_level="info")
+            # stdout carries the ACP messages: uvicorn's access log must not go there.
+            log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+            for handler in log_config["handlers"].values():
+                handler["stream"] = "ext://sys.stderr"
+            uvicorn.run(
+                app,
+                host=self.fastapi_host,
+                port=self.fastapi_port,
+                log_level="info",
+                log_config=log_config,
+            )
 
         self._fastapi_thread = threading.Thread(target=run_fastapi, daemon=True)
         self._fastapi_thread.start()
@@ -252,11 +269,20 @@ class ACPDebugServer:
             conn = AgentSideConnection(agent_factory, writer, reader, debug_file=filename)
             # Store connection for FastAPI endpoints
             self.debug_state.client_connection = conn
+            self.debug_state.loop = asyncio.get_running_loop()
             logger.info("ACP Debug Server ready - connect your client!")
             url = f"http://{self.fastapi_host}:{self.fastapi_port}"
             logger.info("Web interface", url=url)
             assert self._shutdown_event is not None
-            await self._shutdown_event.wait()
+            # Until shut down, or until the client goes away (EOF on stdin).
+            async with anyio.create_task_group() as tg:
+
+                async def stop_when(wait: Callable[[], Awaitable[Any]]) -> None:
+                    await wait()
+                    tg.cancel_scope.cancel()
+
+                tg.start_soon(stop_when, self._shutdown_event.wait)
+                tg.start_soon(stop_when, conn.wait_closed)
         except Exception:
             logger.exception("ACP server error")
             raise
