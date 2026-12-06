@@ -177,4 +177,5 @@ async def test_spawn_missing_command_raises_file_not_found_with_errno() -> None:
     with pytest.raises(FileNotFoundError) as exc_info:
         async with spawn_stdio_transport("definitely-nonexistent-aclientp-binary-xyz"):
             pass
-    assert exc_info.value.errno == errno.ENOENT
+    if sys.platform != "win32":
+        assert exc_info.value.errno == errno.ENOENT

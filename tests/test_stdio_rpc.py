@@ -77,6 +77,8 @@ async def _pipe_pair(
     strict_request_ids: bool = False,
     max_frame_bytes: int = 16 * 1024 * 1024,
 ) -> AsyncIterator[tuple[StdioRpcConnection, _PipePeer]]:
+    if sys.platform == "win32":
+        pytest.skip("Unix pipe-pair helper")
     p2c_r, p2c_w = os.pipe()
     c2p_r, c2p_w = os.pipe()
     conn = StdioRpcConnection.from_fds(
