@@ -57,6 +57,7 @@ acp = "aclientp.filesystem:ACPPath"
 [project.optional-dependencies]
 bridge = ["starlette", "uvicorn", "websockets"]  # stdio <-> HTTP / WebSocket bridge
 debug = ["fastapi", "uvicorn"]  # Debug server with a mock agent
+fastmcp = ["fastmcp>=4.2.6,<5", "mcp>=2.3"]  # Serve a FastMCP server over MCP-over-ACP
 http2 = ["httpx2[http2]"]  # HTTP/2 for the Streamable HTTP client (required by the RFD)
 tracing = ["logfire"]  # Spans for handled requests
 websocket = ["websockets"]  # WebSocket transport

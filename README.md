@@ -295,8 +295,46 @@ Inner MCP errors (`McpProtocolError` in a handler) come back as `outcome.error`;
 failures raise `RequestError` with the RFD's outer codes (`McpBindingErrorCode`).
 Cancelling the caller sends `$/cancel_request`, which cancels the handler; disposing the
 registration (`await tools.dispose()`), closing the connection or the peer's EOF cancel
-it too. Not ported from the TypeScript SDK: the HTTP bridge for URL-only MCP clients and
-the adapter for MCP SDK servers.
+it too. Not ported from the TypeScript SDK: the HTTP bridge for URL-only MCP clients.
+
+### Serving a FastMCP server
+
+`aclientp.mcp_fastmcp` (extra `aclientp[fastmcp]`, FastMCP 4.2.6+) serves an existing
+`fastmcp.FastMCP` server (or the MCP SDK's `MCPServer`) without hand-written handlers,
+like the TypeScript SDK's `fromMcpServer`. Each `mcp/message` request goes through the
+server's own MCP 2026-07-28 pipeline over FastMCP's in-memory transport, so discovery,
+tools, resources, prompts, progress, `subscriptions/listen` (list-changed events) and
+cancellation work as over FastMCP's other transports:
+
+```python
+from fastmcp import Context, FastMCP
+
+from aclientp.mcp_fastmcp import current_mcp_operation, fastmcp_handler
+
+server = FastMCP("notes")
+
+
+@server.tool
+async def list_notes(ctx: Context) -> str:
+    await ctx.report_progress(1, 2)  # reaches the caller as an mcp/message notification
+    return "\n".join(notes_of(current_mcp_operation().session_id))
+
+
+def admit(request: McpAdmission) -> None:  # still runs before the server sees the request
+    if request.tool_name == "list_notes":
+        request.require_session()
+
+
+async with fastmcp_handler(server) as handler:  # runs the server and its lifespan
+    notes = provider.register_server(conn, name="notes", handler=handler, admit=admit)
+    await conn.new_session(NewSessionRequest(cwd=cwd, mcp_servers=[notes.declaration]))
+    ...
+```
+
+`current_mcp_operation()` gives a tool the ACP `session_id` / `tool_call_id` of its
+request. A tool cannot reject a request for its session (FastMCP turns what it raises
+into a tool error result): do that in `admit`. Without `async with`, the handler starts
+the server on its first request; `await handler.aclose()` stops it.
 
 ## Message ordering
 
