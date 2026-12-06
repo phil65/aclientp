@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aclientp.client import Client
+from aclientp.client.implementations._lines import select_lines
 from aclientp.schema import ReadTextFileResponse, RequestPermissionResponse, WriteTextFileResponse
 
 
@@ -128,14 +129,7 @@ class DefaultACPClient(Client):
                     raise FileNotFoundError(f"File not found: {params.path}")  # noqa: TRY301
 
                 content = path.read_text(encoding="utf-8")
-
-                # Apply line filtering if requested
-                if params.line is not None or params.limit is not None:
-                    lines = content.splitlines()
-                    start_line = (params.line - 1) if params.line else 0
-                    end_line = start_line + params.limit if params.limit else len(lines)
-                    content = "\n".join(lines[start_line:end_line])
-
+                content = select_lines(content, params.line, params.limit)
                 logger.info("Read file", path=params.path)
                 return ReadTextFileResponse(content=content)
 
@@ -145,7 +139,7 @@ class DefaultACPClient(Client):
         else:
             # In-memory storage for testing
             content = self.files.get(str(params.path), "default content")
-            return ReadTextFileResponse(content=content)
+            return ReadTextFileResponse(content=select_lines(content, params.line, params.limit))
 
     async def create_terminal(self, params: CreateTerminalRequest) -> CreateTerminalResponse:
         """Create terminal (not implemented)."""

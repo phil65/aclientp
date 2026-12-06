@@ -41,8 +41,9 @@ class ACPFile(AbstractBufferedFile):  # type: ignore[misc]
 
     def __init__(self, fs: ACPFileSystem, path: str, mode: str = "rb", **kwargs: Any) -> None:
         """Initialize ACP file handle."""
-        super().__init__(fs, path, mode, **kwargs)
+        # Before `super().__init__()`: an eager cache (`cache_type="all"`) reads there.
         self._content: bytes | None = None
+        super().__init__(fs, path, mode, **kwargs)
         self.forced = False
         self.fs = fs  # assign again here just for typing
 
@@ -51,7 +52,7 @@ class ACPFile(AbstractBufferedFile):  # type: ignore[misc]
         if self._content is None:
             # Run the async operation in the event loop
             self._content = self.fs.cat_file(self.path)
-            assert self._content
+            assert isinstance(self._content, bytes)  # Empty files are b""
 
         if start is None and end is None:
             return self._content
@@ -107,6 +108,11 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         self.command_provider = get_os_command_provider()
         self.use_cli_find = use_cli_find
 
+    def _local_path(self, path: str) -> str:
+        """``path`` without the ``acp://`` prefix (the root stays ``/``)."""
+        stripped = self._strip_protocol(path)
+        return (stripped if isinstance(stripped, str) else stripped[0]) or "/"
+
     async def _cat_file(
         self, path: str, start: int | None = None, end: int | None = None, **kwargs: Any
     ) -> bytes:
@@ -125,6 +131,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             NotImplementedError: If byte range is requested (ACP doesn't support
                 partial reads)
         """
+        path = self._local_path(path)
         if start is not None or end is not None:
             raise NotImplementedError("ACP filesystem does not support byte range reads")
 
@@ -169,6 +176,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             mode: Write mode
             **kwargs: Additional options
         """
+        rpath = self._local_path(rpath)
         content = Path(lpath).read_bytes()
         try:
             await self.requests.write_text_file(rpath, content.decode("utf-8"))
@@ -195,6 +203,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             mode: Write mode, either 'overwrite' or 'append'
             **kwargs: Additional options
         """
+        path = self._local_path(path)
         val = value.decode() if isinstance(value, bytes) else value
         try:
             await self.requests.write_text_file(path, val)
@@ -222,6 +231,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         Returns:
             List of file information dictionaries or file names
         """
+        path = self._local_path(path)
         # Use OS-specific command to list directory contents
         list_cmd = self.command_provider.get_command("list_directory")
         ls_cmd = list_cmd.create_command(path)
@@ -267,6 +277,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         Returns:
             File information dictionary
         """
+        path = self._local_path(path)
         info_cmd = self.command_provider.get_command("file_info")
         stat_cmd = info_cmd.create_command(path)
 
@@ -318,6 +329,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         Returns:
             True if file exists, False otherwise
         """
+        path = self._local_path(path)
         exists_cmd = self.command_provider.get_command("exists")
         test_cmd = exists_cmd.create_command(path)
 
@@ -340,6 +352,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         Returns:
             True if path is a directory, False otherwise
         """
+        path = self._local_path(path)
         isdir_cmd = self.command_provider.get_command("is_directory")
         test_cmd = isdir_cmd.create_command(path)
 
@@ -362,6 +375,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         Returns:
             True if path is a file, False otherwise
         """
+        path = self._local_path(path)
         isfile_cmd = self.command_provider.get_command("is_file")
         test_cmd = isfile_cmd.create_command(path)
 
@@ -382,8 +396,13 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             exist_ok: Don't raise error if directory already exists
             **kwargs: Additional options
         """
+        path = self._local_path(path)
+        # fsspec's makedirs always creates the parents; `exist_ok` only decides
+        # whether an existing directory is an error.
+        if not exist_ok and await self._exists(path):
+            raise FileExistsError(path)
         create_cmd = self.command_provider.get_command("create_directory")
-        mkdir_cmd = create_cmd.create_command(path, parents=exist_ok)
+        mkdir_cmd = create_cmd.create_command(path, parents=True)
 
         try:
             output, exit_code = await self.requests.run_command(mkdir_cmd, timeout_seconds=5)
@@ -406,6 +425,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             path2: Destination file path
             **kwargs: Additional options
         """
+        path1 = self._local_path(path1)
+        path2 = self._local_path(path2)
         copy_cmd = self.command_provider.get_command("copy_path")
         cmd_str = copy_cmd.create_command(path1, path2, recursive=False)
 
@@ -436,6 +457,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             maxdepth: Maximum recursion depth (not supported by the remote rm command)
             **kwargs: Additional options
         """
+        path = self._local_path(path)
         if recursive and maxdepth is not None:
             raise NotImplementedError("Depth-limited recursive removal is not supported")
         remove_cmd = self.command_provider.get_command("remove_path")

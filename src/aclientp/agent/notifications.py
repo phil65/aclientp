@@ -184,9 +184,10 @@ class ACPNotifications:
             raw_output=raw_output,
             kind=kind,
             locations=locations,
-            content=[
-                ContentToolCallContent.text(i) if isinstance(i, str) else i for i in content or []
-            ],
+            # Omitted, not `[]`: an empty list would clear the content shown so far.
+            content=None
+            if content is None
+            else [ContentToolCallContent.text(i) if isinstance(i, str) else i for i in content],
         )
         await self.send_update(progress)
 
@@ -224,11 +225,10 @@ class ACPNotifications:
             raw_output=raw_output,
             kind=kind,
             locations=locations,
-            content=[
-                ContentToolCallContent.text(i) if isinstance(i, str) else i for i in content or []
-            ]
-            if content
-            else None,
+            # An explicit `[]` clears the content, so it is sent.
+            content=None
+            if content is None
+            else [ContentToolCallContent.text(i) if isinstance(i, str) else i for i in content],
         )
         await self.send_update(update)
 

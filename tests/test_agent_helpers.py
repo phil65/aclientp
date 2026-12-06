@@ -1,0 +1,121 @@
+"""Agent-side helpers and the bundled clients' file and terminal handling."""
+
+import asyncio
+import datetime as dt
+import signal
+import sys
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from aclientp.agent.connection import AgentSideConnection
+from aclientp.agent.notifications import ACPNotifications
+from aclientp.client.implementations import DefaultACPClient, HeadlessACPClient
+from aclientp.client.implementations._lines import select_lines
+from aclientp.client.implementations.headless_client import _exit_status
+from aclientp.schema import ReadTextFileRequest, SessionNotification, ToolCallProgress
+from tests.streams import make_streams
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.updates: list[SessionNotification] = []
+
+    async def session_update(self, params: SessionNotification) -> None:
+        self.updates.append(params)
+
+
+async def _sent_update(**kwargs: Any) -> dict[str, Any]:
+    recorder = _Recorder()
+    notifications = ACPNotifications(recorder, "s")  # ty: ignore[invalid-argument-type]
+    method = kwargs.pop("method")
+    await getattr(notifications, method)("t1", **kwargs)
+    (notification,) = recorder.updates
+    assert isinstance(notification.update, ToolCallProgress)
+    return notification.update.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+async def test_tool_call_progress_without_content_keeps_the_shown_content() -> None:
+    update = await _sent_update(method="tool_call_progress", status="in_progress")
+    assert "content" not in update
+
+
+async def test_tool_call_update_with_empty_content_clears_it() -> None:
+    update = await _sent_update(method="tool_call_update", content=[])
+    assert update["content"] == []
+
+
+async def test_agent_side_sends_json_values_in_any_typed_fields() -> None:
+    """`raw_output` is `Any`: a datetime in it must be sent as JSON, not fail to encode."""
+    writer, reader, peer = make_streams()
+    conn = AgentSideConnection(lambda _conn: object(), writer, reader)  # ty: ignore[invalid-argument-type]
+    when = dt.datetime(2026, 1, 2, tzinfo=dt.UTC)
+    update = ToolCallProgress(tool_call_id="t1", raw_output={"when": when})
+    await conn.session_update(SessionNotification(session_id="s", update=update))
+
+    message = await peer.receive()
+
+    assert message["params"]["update"]["rawOutput"] == {"when": "2026-01-02T00:00:00Z"}
+    await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("line", "limit", "expected"),
+    [
+        (None, None, "a\nb\nc\n"),
+        (2, None, "b\nc\n"),
+        (None, 0, ""),
+        (2, 1, "b\n"),
+        (0, 1, "a\n"),
+    ],
+)
+def test_select_lines(line: int | None, limit: int | None, expected: str) -> None:
+    assert select_lines("a\nb\nc\n", line, limit) == expected
+
+
+async def test_in_memory_default_client_applies_line_and_limit() -> None:
+    client = DefaultACPClient(allow_file_operations=True, use_real_files=False)
+    client.files["/f"] = "a\nb\nc\n"
+    request = ReadTextFileRequest(session_id="s", path="/f", line=2, limit=1)
+    assert (await client.read_text_file(request)).content == "b\n"
+
+
+def test_exit_status_maps_negative_codes_to_signals() -> None:
+    assert _exit_status(0, None) == (0, None)
+    assert _exit_status(3, None) == (3, None)
+    assert _exit_status(-signal.SIGTERM, None) == (None, "SIGTERM")
+    assert _exit_status(None, None) == (None, None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+async def test_headless_terminal_reports_exit_status_and_signals(tmp_path: Path) -> None:
+    from aclientp.schema import (
+        CreateTerminalRequest,
+        TerminalOutputRequest,
+        WaitForTerminalExitRequest,
+    )
+
+    client = HeadlessACPClient(working_dir=tmp_path, allow_file_operations=True)
+    done = await client.create_terminal(
+        CreateTerminalRequest(session_id="s", command="sh", args=["-c", "exit 3"])
+    )
+    wait = WaitForTerminalExitRequest(session_id="s", terminal_id=done.terminal_id)
+    assert (await client.wait_for_terminal_exit(wait)).exit_code == 3
+    output = await client.terminal_output(
+        TerminalOutputRequest(session_id="s", terminal_id=done.terminal_id)
+    )
+    assert output.exit_status is not None
+    assert output.exit_status.exit_code == 3
+
+    killed = await client.create_terminal(
+        CreateTerminalRequest(session_id="s", command="sh", args=["-c", "kill -TERM $$"])
+    )
+    wait = WaitForTerminalExitRequest(session_id="s", terminal_id=killed.terminal_id)
+    response = await asyncio.wait_for(client.wait_for_terminal_exit(wait), 10)
+    assert response.exit_code is None  # Not -15: ACP's exit code is a uint32
+    assert response.signal == "SIGTERM"
+    await client.cleanup()

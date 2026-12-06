@@ -7,12 +7,14 @@ making it ideal for testing and standalone usage.
 
 import asyncio
 from pathlib import Path
+import signal as signal_module
 from typing import TYPE_CHECKING, Any
 import uuid
 
 from anyenv import ProcessManager
 import structlog
 
+from aclientp.client.implementations._lines import select_lines
 from aclientp.client.protocol import Client
 from aclientp.schema import (
     CreateTerminalResponse,
@@ -20,6 +22,7 @@ from aclientp.schema import (
     ReadTextFileResponse,
     ReleaseTerminalResponse,
     RequestPermissionResponse,
+    TerminalExitStatus,
     TerminalOutputResponse,
     WaitForTerminalExitResponse,
     WriteTextFileResponse,
@@ -112,12 +115,7 @@ class HeadlessACPClient(Client):
         try:
             # In a thread: the loop also runs the connection (and concurrent requests).
             content = await asyncio.to_thread(path.read_text, encoding="utf-8")
-            # Apply line filtering if requested
-            if params.line is not None or params.limit is not None:
-                lines = content.splitlines(keepends=True)
-                start_line = (params.line - 1) if params.line else 0
-                end_line = start_line + params.limit if params.limit else len(lines)
-                content = "".join(lines[start_line:end_line])
+            content = select_lines(content, params.line, params.limit)
             logger.debug("Read file", path=params.path, num_chars=len(content))
             return ReadTextFileResponse(content=content)
 
@@ -168,7 +166,13 @@ class HeadlessACPClient(Client):
         try:
             process_id = self.terminals[terminal_id]
             output = await self.process_manager.get_output(process_id)
-            return TerminalOutputResponse(output=output.combined, truncated=output.truncated)
+            exit_status = None
+            if output.exit_code is not None or output.signal is not None:
+                exit_code, signal = _exit_status(output.exit_code, output.signal)
+                exit_status = TerminalExitStatus(exit_code=exit_code, signal=signal)
+            return TerminalOutputResponse(
+                output=output.combined, truncated=output.truncated, exit_status=exit_status
+            )
         except Exception:
             logger.exception("Failed to get output", terminal_id=terminal_id)
             raise
@@ -182,9 +186,10 @@ class HeadlessACPClient(Client):
             raise ValueError(f"Terminal {terminal_id} not found")
         try:
             process_id = self.terminals[terminal_id]
-            exit_code = await self.process_manager.wait_for_exit(process_id)
-            logger.debug("Terminal exited", terminal_id=terminal_id, exit_code=exit_code)
-            return WaitForTerminalExitResponse(exit_code=exit_code)
+            code = await self.process_manager.wait_for_exit(process_id)
+            logger.debug("Terminal exited", terminal_id=terminal_id, exit_code=code)
+            exit_code, signal = _exit_status(code, None)
+            return WaitForTerminalExitResponse(exit_code=exit_code, signal=signal)
         except Exception:
             logger.exception("Failed to wait", terminal_id=terminal_id)
             raise
@@ -223,7 +228,8 @@ class HeadlessACPClient(Client):
     async def cleanup(self) -> None:
         """Clean up all resources."""
         logger.info("Cleaning up headless client resources")
-        for terminal_id, process_id in self.terminals.items():
+        # A copy: the dict may change while a release is awaited.
+        for terminal_id, process_id in list(self.terminals.items()):
             try:
                 await self.process_manager.release_process(process_id)
             except Exception:
@@ -272,3 +278,17 @@ class HeadlessACPClient(Client):
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         """Handle extension notifications."""
         logger.debug("Extension notification", method=method)
+
+
+def _exit_status(code: int | None, signal: str | None) -> tuple[int | None, str | None]:
+    """ACP's exit code (a uint32) and signal name for a process's return code.
+
+    asyncio reports a process killed by a signal with the negative signal number.
+    """
+    if code is None or code >= 0:
+        return code, signal
+    try:
+        name = signal_module.Signals(-code).name
+    except ValueError:
+        name = f"SIG{-code}"
+    return None, signal or name

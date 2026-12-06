@@ -108,3 +108,44 @@ async def test_headless_client_file_io_runs_in_a_thread(
     assert response.content == "hi"
     assert threads
     assert threading.get_ident() not in threads
+
+
+def _fs(tmp_path: Path) -> ACPFileSystem:
+    client = HeadlessACPClient(
+        working_dir=tmp_path, allow_file_operations=True, auto_grant_permissions=True
+    )
+    return ACPFileSystem(client=client, session_id="s")
+
+
+def test_reading_an_empty_file(tmp_path: Path) -> None:
+    target = tmp_path / "empty.txt"
+    target.write_text("")
+    with _fs(tmp_path).open(str(target), "rb") as f:
+        assert f.read() == b""
+
+
+def test_eager_cache_reads_in_the_constructor(tmp_path: Path) -> None:
+    from aclientp.filesystem import ACPFile
+
+    target = tmp_path / "data.txt"
+    target.write_text("cached")
+    with ACPFile(_fs(tmp_path), str(target), "rb", cache_type="all") as f:
+        assert f.read() == b"cached"
+
+
+async def test_paths_with_the_acp_prefix(tmp_path: Path) -> None:
+    target = tmp_path / "data.txt"
+    target.write_text("prefixed")
+    fs = _fs(tmp_path)
+    assert await fs._cat_file(f"acp://{target}") == b"prefixed"
+    assert await fs._exists(f"acp://{target}")
+
+
+async def test_makedirs_creates_parents_and_honors_exist_ok(tmp_path: Path) -> None:
+    fs = _fs(tmp_path)
+    nested = tmp_path / "a" / "b" / "c"
+    await fs._makedirs(str(nested))
+    assert nested.is_dir()
+    with pytest.raises(FileExistsError):
+        await fs._makedirs(str(nested))
+    await fs._makedirs(str(nested), exist_ok=True)
