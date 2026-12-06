@@ -1,7 +1,7 @@
 """Session state schema definitions."""
 
 from collections.abc import Sequence
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import Discriminator, Field, model_validator
 
@@ -157,6 +157,28 @@ class SessionConfigOptionValueId(AnnotatedObject):
     value: SessionConfigValueId
     """The value ID."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _not_boolean(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("type") == "boolean":
+            msg = 'a value with type "boolean" is no value ID'
+            raise ValueError(msg)
+        return data
+
+
+def check_config_value(type_: str | None, value: object) -> None:
+    """A config value is a bool exactly when its ``type`` is ``"boolean"``.
+
+    Raises:
+        ValueError: The value does not match the type.
+    """
+    if type_ == "boolean" and not isinstance(value, bool):
+        msg = 'type "boolean" requires a boolean value'
+        raise ValueError(msg)
+    if type_ != "boolean" and not isinstance(value, str):
+        msg = 'a value that is no value ID string requires type "boolean"'
+        raise ValueError(msg)
+
 
 SessionConfigOptionValue = SessionConfigOptionValueBoolean | SessionConfigOptionValueId
 """The value to set for a session configuration option.
@@ -176,15 +198,16 @@ class InitialSessionConfigOption(AnnotatedObject):
     config_id: SessionConfigId
     """The ID of the configuration option to set."""
 
-    type: Literal["boolean"] | None = None
-    """The value type discriminator. ``"boolean"`` for bool values, absent for value IDs."""
+    type: str | None = None
+    """The value type discriminator: ``"boolean"`` for bool values, absent for value IDs.
+
+    Other (future) types with a string value are read as value IDs, as the schema says.
+    """
 
     value: SessionConfigValueId | bool
     """The value to set."""
 
     @model_validator(mode="after")
     def _boolean_needs_bool(self) -> Self:
-        if self.type == "boolean" and not isinstance(self.value, bool):
-            msg = 'type "boolean" requires a boolean value'
-            raise ValueError(msg)
+        check_config_value(self.type, self.value)
         return self

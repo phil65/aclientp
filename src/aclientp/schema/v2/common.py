@@ -3,9 +3,9 @@
 from collections.abc import Sequence  # noqa: TC003
 from typing import Annotated, Any, Literal
 
-from pydantic import MISSING, Field, StringConstraints
+from pydantic import MISSING, Field, StrictInt, StrictStr, StringConstraints
 
-from aclientp.schema.lenient import DefaultOnError, SkipInvalidItems
+from aclientp.schema.lenient import OPEN_UNION, DefaultOnError, SkipInvalidItems
 from aclientp.schema.v2.base import AnnotatedObject, Schema
 
 
@@ -83,8 +83,11 @@ AbsolutePath = str
 ProtocolVersion = int
 """An ACP protocol version number."""
 
-RequestId = int | str
-"""A JSON-RPC request ID. Unlike base JSON-RPC, it MUST NOT be ``null``."""
+RequestId = StrictInt | StrictStr
+"""A JSON-RPC request ID. Unlike base JSON-RPC, it MUST NOT be ``null``.
+
+Strict: ``true`` is no ID (lax mode would read it as ``1``), nor is ``1.0``.
+"""
 
 
 # --- Errors -----------------------------------------------------------------------
@@ -133,7 +136,9 @@ class SessionNotFoundErrorData(AnnotatedObject):
     """The session ID from the request."""
 
 
-ErrorData = UnsupportedProtocolVersionErrorData | SessionNotFoundErrorData | Any
+ErrorData = Annotated[
+    UnsupportedProtocolVersionErrorData | SessionNotFoundErrorData | Any, OPEN_UNION
+]
 """Data of an :class:`Error`: a shape ACP defines, or any other value."""
 
 

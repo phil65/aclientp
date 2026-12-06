@@ -16,7 +16,10 @@ from aclientp.schema.capabilities import (
     PromptSuggestionsCapabilities,
 )
 from aclientp.schema.common import Implementation
-from aclientp.schema.config_options import InitialSessionConfigOption  # noqa: TC001
+from aclientp.schema.config_options import (
+    InitialSessionConfigOption,
+    check_config_value,
+)
 from aclientp.schema.content_blocks import ContentBlock  # noqa: TC001
 from aclientp.schema.lenient import (
     DefaultOnError,
@@ -297,9 +300,7 @@ class SetSessionConfigOptionRequest(Request):
 
     @model_validator(mode="after")
     def _boolean_needs_bool(self) -> Self:
-        if self.type == "boolean" and not isinstance(self.value, bool):
-            msg = 'type "boolean" requires a boolean value'
-            raise ValueError(msg)
+        check_config_value(self.type, self.value)
         return self
 
 

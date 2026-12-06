@@ -58,7 +58,8 @@ class SessionConfigSelectGroup(AnnotatedObject):
 
 
 SessionConfigSelectOptions = (
-    Sequence[SessionConfigSelectOption] | Sequence[SessionConfigSelectGroup]
+    Annotated[Sequence[SessionConfigSelectOption], Field(min_length=1)]
+    | Annotated[Sequence[SessionConfigSelectGroup], Field(min_length=1)]
 )
 """Values of a select config option: a flat list, or groups under headers."""
 

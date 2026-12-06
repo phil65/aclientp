@@ -1,7 +1,7 @@
 """Content block schema definitions."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
 from pydantic import Field
@@ -63,6 +63,8 @@ class Annotations(AnnotatedObject):
         if audience is None and last_modified is None and priority is None:
             return None
         if isinstance(last_modified, datetime):
+            if last_modified.tzinfo is not None:  # Naive ones are taken as UTC
+                last_modified = last_modified.astimezone(UTC)
             last_modified = last_modified.strftime("%Y-%m-%dT%H:%M:%SZ")
         return cls(audience=audience, last_modified=last_modified, priority=priority)
 

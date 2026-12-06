@@ -148,7 +148,8 @@ class UnknownMultiSelectItems(Unknown):
 
 def _multi_select_items_tag(value: Any) -> str:
     if isinstance(value, dict):
-        kind, titled = value.get("type"), "anyOf" in value
+        # By name too: models accept their field names besides the aliases.
+        kind, titled = value.get("type"), "anyOf" in value or "any_of" in value
     else:
         kind, titled = getattr(value, "type", None), isinstance(value, TitledMultiSelectItems)
     if titled:

@@ -1,6 +1,6 @@
 """Message schema definitions."""
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -10,6 +10,7 @@ from aclientp.schema.base import Schema
 from aclientp.schema.client_requests import ClientRequest
 from aclientp.schema.client_responses import ClientResponse
 from aclientp.schema.common import Error
+from aclientp.schema.lenient import OPEN_UNION
 from aclientp.schema.notifications import (
     CancelNotification,
     SessionNotification,
@@ -83,10 +84,10 @@ class ClientNotificationMessage(JsonRPCMessage):
     [1]: https://www.jsonrpc.org/specification#compatibility
     """
 
-    method: ClientMethod | str
+    method: AgentMethod | str
     """Method name."""
 
-    params: CancelNotification | Any | None = None
+    params: Annotated[CancelNotification | Any | None, OPEN_UNION] = None
     """Agent notification parameters."""
 
 
@@ -101,7 +102,7 @@ class ClientResponseMessage(JsonRPCMessage):
     id: int | str | None = None
     """JSON RPC Request Id."""
 
-    result: ClientResponse | Any
+    result: Annotated[ClientResponse | Any, OPEN_UNION]
     """All possible responses that a client can send to an agent.
 
     This enum is used internally for routing RPC responses. You typically won't need
@@ -120,7 +121,7 @@ class AgentResponseMessage(JsonRPCMessage):
     id: int | str | None = None
     """JSON RPC Request Id."""
 
-    result: AgentResponse | Any
+    result: Annotated[AgentResponse | Any, OPEN_UNION]
     """All possible responses that an agent can send to a client.
 
     This enum is used internally for routing RPC responses. You typically won't need
@@ -139,10 +140,10 @@ class ClientRequestMessage(JsonRPCMessage):
     id: int | str | None
     """JSON RPC Request Id. Required on requests; ``null`` is allowed but discouraged."""
 
-    method: ClientMethod | str
+    method: AgentMethod | str
     """Method name."""
 
-    params: ClientRequest | Any | None = None
+    params: Annotated[ClientRequest | Any | None, OPEN_UNION] = None
     """Client request parameters."""
 
 
@@ -157,10 +158,10 @@ class AgentRequestMessage(JsonRPCMessage):
     id: int | str | None
     """JSON RPC Request Id. Required on requests; ``null`` is allowed but discouraged."""
 
-    method: AgentMethod | str
+    method: ClientMethod | str
     """Method name."""
 
-    params: AgentRequest | Any | None = None
+    params: Annotated[AgentRequest | Any | None, OPEN_UNION] = None
     """Agent request parameters."""
 
 
@@ -172,10 +173,10 @@ class AgentNotificationMessage(JsonRPCMessage):
     [1]: https://www.jsonrpc.org/specification#compatibility
     """
 
-    method: AgentMethod | str
+    method: ClientMethod | str
     """Method name."""
 
-    params: SessionNotification | Any | None = None
+    params: Annotated[SessionNotification | Any | None, OPEN_UNION] = None
     """Agent notification parameters."""
 
 

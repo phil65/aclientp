@@ -36,7 +36,7 @@ from typing import (
     get_origin,
 )
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, WrapValidator
 from pydantic_core import PydanticUseDefault, core_schema
 
 
@@ -222,3 +222,28 @@ def coerce_protocol_version(value: Any) -> Any:
         except ValueError:
             return 0
     return value
+
+
+def _knows_keys(model: type[BaseModel], value: Mapping[Any, Any]) -> bool:
+    known: set[Any] = set()
+    for name, field in model.model_fields.items():
+        known.add(name)
+        if field.alias is not None:
+            known.add(field.alias)
+    return set(value) <= known
+
+
+def _keep_unknown_shapes(value: Any, handler: Any) -> Any:
+    result = handler(value)
+    if (
+        isinstance(value, Mapping)
+        and isinstance(result, BaseModel)
+        and not _knows_keys(type(result), value)
+    ):
+        return value  # Kept whole: the model would drop the keys it does not know
+    return result
+
+
+OPEN_UNION = WrapValidator(_keep_unknown_shapes)
+"""For a ``KnownShape | Any`` union: an object with keys the matched model does not know
+stays a plain value instead of losing those keys (models ignore unknown keys)."""
