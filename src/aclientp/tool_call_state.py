@@ -85,6 +85,7 @@ class ToolCallState:
             title=self._initial_title,
             kind=self._initial_kind,
             raw_input=self._raw_input,
+            name=self.tool_name,
         )
         self._started = True
 

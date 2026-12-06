@@ -13,7 +13,13 @@ from aclientp.agent.notifications import ACPNotifications
 from aclientp.client.implementations import DefaultACPClient, HeadlessACPClient
 from aclientp.client.implementations._lines import select_lines
 from aclientp.client.implementations.headless_client import _exit_status
-from aclientp.schema import ReadTextFileRequest, SessionNotification, ToolCallProgress
+from aclientp.schema import (
+    ReadTextFileRequest,
+    SessionNotification,
+    ToolCallProgress,
+    ToolCallStart,
+)
+from aclientp.tool_call_state import ToolCallState
 from tests.streams import make_streams
 
 
@@ -47,6 +53,19 @@ async def test_tool_call_progress_without_content_keeps_the_shown_content() -> N
 async def test_tool_call_update_with_empty_content_clears_it() -> None:
     update = await _sent_update(method="tool_call_update", content=[])
     assert update["content"] == []
+
+
+async def test_tool_call_state_sends_the_tool_name() -> None:
+    # Upstream: 8bed149 (python-sdk keeps `name` in its session snapshots; clients can only
+    # keep it if the agent sends it).
+    recorder = _Recorder()
+    notifications = ACPNotifications(recorder, "s")  # ty: ignore[invalid-argument-type]
+    state = ToolCallState(notifications, "t1", "read_file", "Read a.txt", "read", {"path": "a.txt"})
+    await state.start()
+    (notification,) = recorder.updates
+    assert isinstance(notification.update, ToolCallStart)
+    assert notification.update.name == "read_file"
+    assert notification.update.title == "Read a.txt"
 
 
 async def test_agent_side_sends_json_values_in_any_typed_fields() -> None:

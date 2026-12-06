@@ -129,6 +129,7 @@ class ACPNotifications:
         raw_input: dict[str, Any] | None = None,
         status: ToolCallStatus = "pending",
         raw_output: Any | None = None,
+        name: str | None = None,
     ) -> None:
         """Send a tool call start notification.
 
@@ -141,9 +142,11 @@ class ACPNotifications:
             raw_input: Optional raw input data
             status: Initial status
             raw_output: Optional raw output data
+            name: Optional programmatic name of the tool (``title`` is for humans)
         """
         start = ToolCallStart(
             tool_call_id=tool_call_id,
+            name=name,
             status=status,
             raw_output=raw_output,
             title=title,
