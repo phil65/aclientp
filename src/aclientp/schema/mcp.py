@@ -3,7 +3,16 @@
 from collections.abc import Sequence  # noqa: TC003
 from typing import Annotated, Any, Literal
 
-from pydantic import Discriminator, Field, HttpUrl, Tag, model_validator
+from pydantic import (
+    ConfigDict,
+    Discriminator,
+    Field,
+    HttpUrl,
+    SerializerFunctionWrapHandler,
+    Tag,
+    model_serializer,
+    model_validator,
+)
 
 from aclientp.schema.base import AnnotatedObject, Request, Response, Schema
 from aclientp.schema.common import EnvVariable  # noqa: TC001
@@ -186,7 +195,12 @@ class MessageMcpNotification(AnnotatedObject):
 
 
 class McpError(Schema):
-    """**UNSTABLE**: A structured inner MCP error. Never an ACP error code."""
+    """**UNSTABLE**: A structured inner MCP error. Never an ACP error code.
+
+    Unknown fields are kept (inner MCP errors are opaque).
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     code: int
     """Inner MCP error code."""
@@ -195,7 +209,14 @@ class McpError(Schema):
     """Inner MCP error message."""
 
     data: Any = None
-    """Optional error data."""
+    """Optional error data; an explicit ``None`` (``null``) is sent as such."""
+
+    @model_serializer(mode="wrap")
+    def _keep_null_data(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.data is None and "data" in self.model_fields_set:
+            data["data"] = None  # Also with `exclude_none`: omitted and null differ
+        return data
 
 
 class MessageMcpResponse(Response):
@@ -210,3 +231,10 @@ class MessageMcpResponse(Response):
 
     error: McpError | None = None
     """The inner MCP error."""
+
+    @model_serializer(mode="wrap")
+    def _keep_null_result(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.error is None:
+            data.setdefault("result", None)  # Also with `exclude_none`: a null result
+        return data

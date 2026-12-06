@@ -3,7 +3,7 @@
 from collections.abc import Sequence  # noqa: TC003
 from typing import Annotated, Any, Literal
 
-from pydantic import MISSING, Discriminator, Field, Tag, model_validator
+from pydantic import MISSING, ConfigDict, Discriminator, Field, Tag, model_validator
 
 from aclientp.schema.lenient import DefaultOnError, DefaultOnNull  # noqa: TC001
 from aclientp.schema.v2.base import OTHER_TAG, AnnotatedObject, Schema, Unknown, open_discriminator
@@ -143,7 +143,12 @@ class MessageMcpNotification(AnnotatedObject):
 
 
 class McpError(Schema):
-    """**UNSTABLE**: An inner MCP error, distinct from an outer ACP error."""
+    """**UNSTABLE**: An inner MCP error, distinct from an outer ACP error.
+
+    Unknown fields are kept (inner MCP errors are opaque).
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     code: int
     """Inner MCP error code. Never an ACP error code."""

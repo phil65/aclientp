@@ -110,6 +110,11 @@ class ClientSideConnection(Agent):
         handler = partial(_handle_client_method, client)
         self._conn = Connection(handler, input_stream, output_stream, observers=observers)
 
+    @property
+    def connection(self) -> Connection:
+        """The underlying JSON-RPC connection."""
+        return self._conn
+
     async def _request[T: BaseModel](
         self, method: str, params: BaseModel, response_type: type[T]
     ) -> T:

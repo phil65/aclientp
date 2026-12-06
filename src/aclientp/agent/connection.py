@@ -142,6 +142,11 @@ class AgentSideConnection(Client):
         self._conn = connection
         return self, partial(_agent_handler, agent)
 
+    @property
+    def connection(self) -> Connection:
+        """The underlying JSON-RPC connection."""
+        return self._conn
+
     # client-bound methods (agent -> client)
     async def session_update(self, params: SessionNotification) -> None:
         """Send session update notification."""
