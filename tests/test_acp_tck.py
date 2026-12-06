@@ -31,7 +31,7 @@ AGENT_SCRIPT = Path(__file__).with_name("tck_agent.py")
 
 pytestmark = [
     pytest.mark.skipif(not RUN_TCK, reason="Set ACP_TCK=1 to run acp-tck conformance suite"),
-    pytest.mark.timeout(600),
+    pytest.mark.timeout(1200),  # The v2 suite alone takes ~10 minutes
 ]
 
 
