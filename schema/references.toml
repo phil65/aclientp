@@ -10,7 +10,7 @@
 repo = "agentclientprotocol/typescript-sdk"
 commit = "584bd3ba8f7e81a98ef7c7618bc2acd85717761d"
 schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
-paths = ["src/protocol-router.ts", "src/v2", "src/core/jsonrpc.ts", "src/v1"]
+paths = ["src/protocol-router.ts", "src/v2", "src/core/jsonrpc.ts", "src/v1", "src/mcp/core.ts"]
 description = "Official TypeScript SDK: version router, v1/v2 agent and client bindings"
 
 [claude-agent-acp]
