@@ -8,22 +8,22 @@
 
 [typescript-sdk]
 repo = "agentclientprotocol/typescript-sdk"
-commit = "be320929c2b0a0fe7764023f83fbe307445c36d1"
-schema = ["schema-v1.34.1", "schema-v2.0.0-beta.3"]
+commit = "584bd3ba8f7e81a98ef7c7618bc2acd85717761d"
+schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
 paths = ["src/protocol-router.ts", "src/v2", "src/core/jsonrpc.ts", "src/v1"]
 description = "Official TypeScript SDK: version router, v1/v2 agent and client bindings"
 
 [claude-agent-acp]
 repo = "agentclientprotocol/claude-agent-acp"
-commit = "105e1c38daf76bc832e872e95904be6dabd32372"
-schema = ["schema-v1.34.1", "schema-v2.0.0-beta.3"]
+commit = "2c2c6008bfbb2f510e3d5fafb7b1ef0ca94ce243"
+schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
 paths = ["src/v2", "src/v1/acp-agent.ts"]
-description = "Claude Code ACP adapter (v0.110.0): a production agent serving v1 and v2"
+description = "Claude Code ACP adapter (v0.115.0): a production agent serving v1 and v2"
 
 [python-sdk]
 repo = "agentclientprotocol/python-sdk"
-commit = "9aedba35a3d991cfebcc1e3b2d8c9cf9a335edf2"
-schema = ["schema-v1.35.0", "schema-v2.0.0-alpha.7"]
+commit = "0cb703b058a910cd4b276449ad5eec537b5125aa"
+schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
 paths = [
   "src/acp/connection.py",
   "src/acp/task",
@@ -33,4 +33,4 @@ paths = [
   "src/acp/http",
   "src/acp/ws",
 ]
-description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-11-25"
+description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-06"
