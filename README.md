@@ -280,8 +280,13 @@ class MyAgent(Agent):
 
 
 outcome = await caller.request(
-    conn, server.server_id, "tools/call", {"name": "word_count", "arguments": {"text": "a b"}},
-    session_id=session_id, tool_call_id=tool_call_id, on_notification=print,
+    conn,
+    server.server_id,
+    "tools/call",
+    {"name": "word_count", "arguments": {"text": "a b"}},
+    session_id=session_id,
+    tool_call_id=tool_call_id,
+    on_notification=print,
 )
 outcome.result if not outcome.is_error else outcome.error  # inner MCP outcome
 ```
