@@ -2,19 +2,41 @@ import asyncio
 from collections import deque
 import contextlib
 from contextlib import asynccontextmanager
+import logging
 import os
 import queue
 import sys
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
+import anyenv
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
+from pydantic import BaseModel, ValidationError
+from stdiorpc import (
+    ChannelClosedError,
+    Framing,
+    IncomingRpcMessage,
+    JsonRpcChannel,
+    RpcError,
+    RpcRequest,
+)
 
 from aclientp.agent.connection import AgentSideConnection
 from aclientp.client.connection import ClientSideConnection
-from aclientp.connection import Connection
-from aclientp.transports import spawn_stdio_transport
+from aclientp.connection import (
+    CANCEL_REQUEST_METHOD,
+    Connection,
+    _error_data,
+    current_request_id,
+)
+from aclientp.exceptions import RequestError
+from aclientp.transports import (
+    _make_stderr_callback,
+    _merge_environment,
+    _StdioChannelProcess,
+    spawn_stdio_transport,
+)
 
 
 if TYPE_CHECKING:
@@ -25,7 +47,9 @@ if TYPE_CHECKING:
 
     from aclientp.agent.protocol import Agent
     from aclientp.client.protocol import Client
-    from aclientp.connection import MethodHandler, StreamObserver
+    from aclientp.connection import MethodHandler, NotificationFilter, RequestId, StreamObserver
+
+logger = logging.getLogger(__name__)
 
 
 class StdinStream(ByteReceiveStream):
@@ -176,38 +200,311 @@ def keep_logs_off_stdout() -> None:
         structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
 
 
+def _encode_json_bytes(value: Any) -> bytes:
+    if isinstance(value, BaseModel):
+        return value.model_dump_json(by_alias=True, exclude_none=True).encode()
+    return anyenv.dump_json(value).encode()
+
+
+def _log_skipped_frame(reason: str, preview: bytes) -> None:
+    logger.warning("Skipping JSON-RPC frame (%s): %.200r", reason, preview)
+
+
+class StdioRpcConnection:
+    """``aclientp.Connection``-compatible adapter backed directly by ``stdiorpc.JsonRpcChannel``."""
+
+    def __init__(self, handler: MethodHandler, channel: JsonRpcChannel) -> None:
+        self._handler = handler
+        self._channel = channel
+
+    @classmethod
+    def _wrap_handler(cls, handler: MethodHandler) -> Callable[[IncomingRpcMessage], Any]:
+        async def _rpc_handler(msg: IncomingRpcMessage) -> bytes | None:
+            params = anyenv.load_json(msg.params) if msg.params is not None else None
+            if isinstance(msg, RpcRequest):
+                token = current_request_id.set(msg.id)
+                try:
+                    result = await handler(msg.method, params, False)
+                except RequestError as exc:
+                    try:
+                        data = _encode_json_bytes(exc.data) if exc.data is not None else None
+                    except Exception:
+                        logger.exception("Failed to encode error data for %s", msg.method)
+                        raise RpcError.internal_error(
+                            data=b'{"details":"<unserializable response>"}'
+                        ) from exc
+                    raise RpcError(exc.code, str(exc), data=data) from exc
+                except ValidationError as exc:
+                    data = (
+                        b'{"errors":'
+                        + exc.json(include_url=False, include_context=False).encode()
+                        + b"}"
+                    )
+                    raise RpcError.invalid_params(data=data) from exc
+                except Exception as exc:
+                    logger.exception("Unhandled error while handling request %s", msg.method)
+                    err_data = _encode_json_bytes(_error_data(exc))
+                    raise RpcError.internal_error(data=err_data) from exc
+                finally:
+                    current_request_id.reset(token)
+                if result is None:
+                    return b"null"
+                try:
+                    return _encode_json_bytes(result)
+                except Exception as exc:
+                    logger.exception("Failed to encode response for %s", msg.method)
+                    raise RpcError.internal_error(
+                        data=b'{"details":"<unserializable response>"}'
+                    ) from exc
+            await handler(msg.method, params, True)
+            return None
+
+        return _rpc_handler
+
+    @classmethod
+    def spawn(
+        cls,
+        handler: MethodHandler,
+        command: str,
+        *args: str,
+        env: Mapping[str, str | None] | None = None,
+        cwd: str | Path | None = None,
+        log_stderr: bool = False,
+        stderr_log_level: int = logging.WARNING,
+        on_stderr: Callable[[str], object] | None = None,
+        reject_batches: bool = False,
+        strict_request_ids: bool = False,
+        max_frame_bytes: int = 16 * 1024 * 1024,
+    ) -> StdioRpcConnection:
+        """Spawn a subprocess and speak JSON-RPC 2.0 directly over ``stdiorpc.JsonRpcChannel``."""
+        merged_env = _merge_environment(env)
+        stderr_cb = _make_stderr_callback(
+            command, log=log_stderr, log_level=stderr_log_level, on_stderr=on_stderr
+        )
+        channel = JsonRpcChannel.spawn(
+            [command, *args],
+            handler=cls._wrap_handler(handler),
+            cwd=cwd,
+            env=merged_env,
+            clear_env=True,
+            framing=Framing.NDJSON,
+            max_frame_bytes=max_frame_bytes,
+            reject_batches=reject_batches,
+            strict_request_ids=strict_request_ids,
+            on_stderr=stderr_cb,
+            on_skipped=_log_skipped_frame,
+            reject_windows_batch=False,
+        )
+        return cls(handler, channel)
+
+    @classmethod
+    def from_fds(
+        cls,
+        handler: MethodHandler,
+        read_fd: int,
+        write_fd: int,
+        *,
+        reject_batches: bool = False,
+        strict_request_ids: bool = False,
+        max_frame_bytes: int = 16 * 1024 * 1024,
+    ) -> StdioRpcConnection:
+        """Attach to existing Unix file descriptors (duplicates them)."""
+        channel = JsonRpcChannel.from_fds(
+            read_fd,
+            write_fd,
+            handler=cls._wrap_handler(handler),
+            framing=Framing.NDJSON,
+            max_frame_bytes=max_frame_bytes,
+            reject_batches=reject_batches,
+            strict_request_ids=strict_request_ids,
+            on_skipped=_log_skipped_frame,
+        )
+        return cls(handler, channel)
+
+    @property
+    def channel(self) -> JsonRpcChannel:
+        """The underlying ``stdiorpc.JsonRpcChannel``."""
+        return self._channel
+
+    @property
+    def closed(self) -> bool:
+        """Whether the connection was closed or the peer disconnected."""
+        return self._channel.closed
+
+    @property
+    def reject_batches(self) -> bool:
+        """Whether incoming JSON-RPC batch arrays are rejected with ``-32600``."""
+        return self._channel.reject_batches
+
+    @reject_batches.setter
+    def reject_batches(self, value: bool) -> None:
+        self._channel.reject_batches = value
+
+    @property
+    def strict_request_ids(self) -> bool:
+        """Whether non-int/str request IDs are rejected with ``-32600``."""
+        return self._channel.strict_request_ids
+
+    @strict_request_ids.setter
+    def strict_request_ids(self, value: bool) -> None:
+        self._channel.strict_request_ids = value
+
+    async def send_request(
+        self,
+        method: str,
+        params: Any | None = None,
+        *,
+        on_answered: Callable[[dict[str, Any]], None] | None = None,
+    ) -> Any:
+        """Send a request and wait for the peer's response."""
+        raw_params = _encode_json_bytes(params) if params is not None else None
+        rpc_on_answered: Callable[[bytes | None, RpcError | None], None] | None = None
+        if on_answered is not None:
+
+            def _on_answered(result_bytes: bytes | None, err: RpcError | None) -> None:
+                if err is not None:
+                    msg: dict[str, Any] = {
+                        "jsonrpc": "2.0",
+                        "error": {
+                            "code": err.code,
+                            "message": err.message,
+                            "data": err.parsed_data(),
+                        },
+                    }
+                else:
+                    msg = {
+                        "jsonrpc": "2.0",
+                        "result": anyenv.load_json(result_bytes)
+                        if result_bytes is not None
+                        else None,
+                    }
+                on_answered(msg)
+
+            rpc_on_answered = _on_answered
+        try:
+            raw_result = await self._channel.request(
+                method, raw_params, on_answered=rpc_on_answered
+            )
+        except RpcError as exc:
+            raise RequestError(exc.code, exc.message, exc.parsed_data()) from exc
+        return anyenv.load_json(raw_result)
+
+    async def request_object(self, method: str, params: Any | None = None) -> dict[str, Any]:
+        """Send a request whose result is a JSON object (``null`` becomes ``{}``)."""
+        match await self.send_request(method, params):
+            case None:
+                return {}
+            case dict() as result:
+                return result
+            case other:
+                details = f"Expected an object result for {method}, got {type(other).__name__}"
+                raise RequestError.internal_error({"details": details})
+
+    async def send_notification(self, method: str, params: Any | None = None) -> None:
+        """Send a notification and flush it to the underlying pipe."""
+        if self.closed:
+            raise ChannelClosedError("Connection closed")
+        raw_params = _encode_json_bytes(params) if params is not None else None
+        self._channel.notify(method, raw_params)
+        await self._channel.flush()
+
+    async def cancel_request(self, request_id: RequestId) -> None:
+        """Ask the peer to cancel an in-flight request (``$/cancel_request``)."""
+        await self.send_notification(CANCEL_REQUEST_METHOD, {"requestId": request_id})
+
+    async def wait_for_notifications(self, select: NotificationFilter | None = None) -> None:
+        """Wait until matching in-flight notification handlers finish."""
+        if select is None:
+            await self._channel.wait_for_notifications()
+            return
+
+        def _select(method: str, raw_params: bytes | None) -> bool:
+            params = anyenv.load_json(raw_params) if raw_params is not None else None
+            return select(method, params)
+
+        await self._channel.wait_for_notifications(_select)
+
+    async def wait_closed(self) -> None:
+        """Wait until the peer sends EOF or ``close()`` completes."""
+        await self._channel.wait_closed()
+
+    async def close(self, *, shutdown_timeout: float = 2.0) -> None:
+        """Flush queued frames, cancel active handlers, and cleanly terminate the child."""
+        with anyio.CancelScope(shield=True):
+            await self._channel.close(
+                flush_timeout=shutdown_timeout,
+                graceful_timeout=shutdown_timeout,
+                terminate_timeout=shutdown_timeout,
+            )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.close()
+
+
 @asynccontextmanager
 async def spawn_stdio_connection(
     handler: MethodHandler,
     command: str,
     *args: str,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     cwd: str | Path | None = None,
     observers: list[StreamObserver] | None = None,
     log_stderr: bool = False,
-) -> AsyncGenerator[tuple[Connection, Process]]:
-    """Spawn a subprocess and bind its stdio to a low-level Connection.
+    on_stderr: Callable[[str], object] | None = None,
+    shutdown_timeout: float = 2.0,
+) -> AsyncGenerator[tuple[Connection | StdioRpcConnection, Process]]:
+    """Spawn a subprocess and bind its stdio to a low-level JSON-RPC connection.
+
+    When ``observers`` is not set, uses ``stdiorpc.JsonRpcChannel`` directly (zero-copy
+    JSON-RPC 2.0 over Rust-framed stdio); falls back to ``Connection`` when observers are
+    requested.
 
     Args:
         handler: Method handler for the connection.
         command: The command to execute.
         *args: Arguments for the command.
-        env: Environment variables for the subprocess.
+        env: Environment variables merged with defaults (``None`` removes an inherited var).
         cwd: Working directory for the subprocess.
         observers: Optional stream observers.
         log_stderr: If True, log stderr output from the subprocess.
+        on_stderr: Called with each stderr line (read in background).
+        shutdown_timeout: Timeout for graceful shutdown.
     """
-    async with spawn_stdio_transport(command, *args, env=env, cwd=cwd, log_stderr=log_stderr) as (
-        reader,
-        writer,
-        process,
-    ):
-        conn = Connection(handler, writer, reader, observers=observers)
+    if observers is None:
+        conn = StdioRpcConnection.spawn(
+            handler,
+            command,
+            *args,
+            env=env,
+            cwd=cwd,
+            log_stderr=log_stderr,
+            on_stderr=on_stderr,
+        )
+        process = _StdioChannelProcess(conn.channel)
         try:
             yield conn, process
         finally:
+            await conn.close(shutdown_timeout=shutdown_timeout)
+        return
+
+    async with spawn_stdio_transport(
+        command,
+        *args,
+        env=env,
+        cwd=cwd,
+        shutdown_timeout=shutdown_timeout,
+        log_stderr=log_stderr,
+        on_stderr=on_stderr,
+    ) as (reader, writer, process):
+        stream_conn = Connection(handler, writer, reader, observers=observers)
+        try:
+            yield stream_conn, process
+        finally:
             with anyio.CancelScope(shield=True):  # see spawn_stdio_transport
-                await conn.close()
+                await stream_conn.close()
 
 
 @asynccontextmanager
@@ -215,7 +512,7 @@ async def spawn_agent_process(
     to_client: Callable[[Agent], Client],
     command: str,
     *args: str,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     cwd: str | Path | None = None,
     log_stderr: bool = False,
     **connection_kwargs: Any,
@@ -251,7 +548,7 @@ async def spawn_client_process(
     to_agent: Callable[[AgentSideConnection], Agent],
     command: str,
     *args: str,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     cwd: str | Path | None = None,
     log_stderr: bool = False,
     **connection_kwargs: Any,

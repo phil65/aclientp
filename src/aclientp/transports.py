@@ -10,12 +10,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import logging
 import os
-import re
+import signal
 import subprocess
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 import anyio
-from anyio.abc import ByteReceiveStream, ByteSendStream
+from anyio.abc import ByteReceiveStream, ByteSendStream, Process
+from stdiorpc import ChannelClosedError, Framing, StdioChannel
 
 from aclientp._json import single_line
 
@@ -23,8 +24,9 @@ from aclientp._json import single_line
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
     from pathlib import Path
+    from signal import Signals
 
-    from anyio.abc import Process
+    from stdiorpc import JsonRpcChannel
     from websockets.asyncio.server import ServerConnection
     from websockets.http11 import Request, Response
 
@@ -40,7 +42,6 @@ logger = logging.getLogger(__name__)
 
 MAX_STDERR_LINE_BYTES = 64 * 1024
 """A partial stderr line longer than this is passed on without waiting for its end."""
-_LINE_BREAK = re.compile(rb"\r\n?|\n")
 
 
 # =============================================================================
@@ -541,31 +542,30 @@ def default_environment() -> dict[str, str]:
     return env
 
 
-async def _drain_stderr_to_log(
-    process: Process,
+def _merge_environment(env: Mapping[str, str | None] | None) -> dict[str, str]:
+    """Merge caller ``env`` over ``default_environment()``, dropping ``None`` entries."""
+    merged = default_environment()
+    if env:
+        for key, value in env.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+    return merged
+
+
+def _make_stderr_callback(
     command: str,
-    log_level: int = logging.WARNING,
     *,
-    log: bool = True,
+    log: bool = False,
+    log_level: int = logging.WARNING,
     on_stderr: Callable[[str], object] | None = None,
-) -> None:
-    """Read stderr from a process line by line; log each line and/or pass it on.
+) -> Callable[[str], None] | None:
+    """Build a stderr callback that logs lines and/or forwards them to ``on_stderr``."""
+    if not log and on_stderr is None:
+        return None
 
-    Args:
-        process: The subprocess to read stderr from.
-        command: Command name for log messages.
-        log_level: Log level for stderr output (default WARNING).
-        log: Whether to log the lines.
-        on_stderr: Called with each line (without line ending).
-    """
-    if process.stderr is None:
-        return
-
-    pending = bytearray()
-    after_cr = False
-
-    def emit(raw: bytes) -> None:
-        line = raw.decode(errors="replace").rstrip("\r\n")
+    def _handle_stderr(line: str) -> None:
         if log and line.strip():
             logger.log(log_level, "[%s stderr] %s", command, line)
         if on_stderr is not None:
@@ -574,36 +574,128 @@ async def _drain_stderr_to_log(
             except Exception:
                 logger.exception("stderr callback failed for %s", command)
 
-    try:
-        # Chunks are not lines: split them (on \n, \r\n and the \r of progress
-        # output), keeping a partial last line for later. Only the new chunk is
-        # searched, and a partial line is flushed once it exceeds the cap.
-        async for data in process.stderr:
-            chunk = data[1:] if after_cr and data.startswith(b"\n") else data
-            after_cr = chunk.endswith(b"\r")
-            *lines, rest = _LINE_BREAK.split(chunk)
-            if lines:
-                lines[0] = bytes(pending) + lines[0]
-                pending.clear()
-                for raw in lines:
-                    emit(raw)
-            pending += rest
-            if len(pending) > MAX_STDERR_LINE_BYTES:
-                emit(bytes(pending))
-                pending.clear()
-    except anyio.EndOfStream:
+    return _handle_stderr
+
+
+class _StdioChannelReadStream(ByteReceiveStream):
+    """Adapt a framed ``stdiorpc.StdioChannel`` into an anyio ``ByteReceiveStream``."""
+
+    def __init__(self, channel: StdioChannel) -> None:
+        self._channel = channel
+        self._buffer = b""
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        if self._buffer:
+            data, self._buffer = self._buffer[:max_bytes], self._buffer[max_bytes:]
+            return data
+        frame = await self._channel.recv()
+        if frame is None:
+            raise anyio.EndOfStream
+        payload = frame + b"\n"
+        self._buffer = payload[max_bytes:]
+        return payload[:max_bytes]
+
+    async def aclose(self) -> None:
         pass
-    except Exception:
-        logger.debug("Error reading stderr from %s", command, exc_info=True)
-    if pending:
-        emit(bytes(pending))
+
+
+class _StdioChannelWriteStream(ByteSendStream):
+    """Adapt a framed ``stdiorpc.StdioChannel`` into an anyio ``ByteSendStream``."""
+
+    def __init__(self, channel: StdioChannel) -> None:
+        self._channel = channel
+        self._pending = bytearray()
+
+    async def send(self, item: bytes) -> None:
+        if not item:
+            return
+        self._pending.extend(item)
+        sent = False
+        while (nl := self._pending.find(b"\n")) != -1:
+            line = bytes(self._pending[:nl]).rstrip(b"\r")
+            del self._pending[: nl + 1]
+            if not line.strip():
+                continue
+            try:
+                self._channel.send_nowait(line)
+            except ChannelClosedError as exc:
+                raise anyio.BrokenResourceError from exc
+            sent = True
+        if sent:
+            try:
+                await self._channel.flush()
+            except ChannelClosedError as exc:
+                raise anyio.BrokenResourceError from exc
+
+    async def aclose(self) -> None:
+        if self._pending:
+            line = bytes(self._pending).rstrip(b"\r")
+            self._pending.clear()
+            if line.strip():
+                with contextlib.suppress(ChannelClosedError):
+                    await self._channel.send(line, flush=True)
+        self._channel.end_input()
+
+
+class _StdioChannelProcess(Process):
+    """``anyio.abc.Process`` view over a ``stdiorpc`` channel."""
+
+    def __init__(
+        self,
+        channel: StdioChannel | JsonRpcChannel,
+        stdout: ByteReceiveStream | None = None,
+        stdin: ByteSendStream | None = None,
+    ) -> None:
+        self._channel = channel
+        self._stdout = stdout
+        self._stdin = stdin
+
+    @property
+    def pid(self) -> int:
+        return self._channel.pid or 0
+
+    @property
+    def returncode(self) -> int | None:
+        return self._channel.returncode
+
+    @property
+    def stdin(self) -> ByteSendStream | None:
+        return self._stdin
+
+    @property
+    def stdout(self) -> ByteReceiveStream | None:
+        return self._stdout
+
+    @property
+    def stderr(self) -> ByteReceiveStream | None:
+        return None
+
+    async def wait(self) -> int:
+        code = await self._channel.wait()
+        return 0 if code is None else code
+
+    def terminate(self) -> None:
+        if pid := self._channel.pid:
+            os.kill(pid, signal.SIGTERM)
+
+    def kill(self) -> None:
+        if pid := self._channel.pid:
+            sig: int = getattr(signal, "SIGKILL", signal.SIGTERM)
+            os.kill(pid, sig)
+
+    def send_signal(self, signal: Signals) -> None:
+        if pid := self._channel.pid:
+            os.kill(pid, signal)
+
+    async def aclose(self) -> None:
+        await self._channel.close()
 
 
 @asynccontextmanager
 async def spawn_stdio_transport(
     command: str,
     *args: str,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     cwd: str | Path | None = None,
     stderr: int | None = subprocess.PIPE,
     shutdown_timeout: float = 2.0,
@@ -613,15 +705,16 @@ async def spawn_stdio_transport(
 ) -> AsyncGenerator[tuple[ByteReceiveStream, ByteSendStream, Process]]:
     """Launch a subprocess and expose its stdio streams as anyio streams.
 
-    This mirrors the defensive shutdown behaviour used by the MCP Python SDK:
-    close stdin first, wait for graceful exit, then escalate to terminate/kill.
+    When ``stderr == subprocess.PIPE`` (the default), backed by ``stdiorpc.StdioChannel``
+    for Rust-managed pipes, framing, stderr draining, and defensive shutdown (close stdin
+    first, wait for graceful exit, then escalate to terminate/kill).
 
     Args:
         command: The command to execute.
         *args: Arguments for the command.
-        env: Environment variables (merged with defaults).
+        env: Environment variables merged with defaults (``None`` removes an inherited var).
         cwd: Working directory for the subprocess.
-        stderr: How to handle stderr (default: subprocess.PIPE).
+        stderr: How to handle stderr (default: ``subprocess.PIPE``).
         shutdown_timeout: Timeout for graceful shutdown.
         log_stderr: If True, read stderr in background and log each line.
         stderr_log_level: Log level for stderr output (default WARNING).
@@ -633,9 +726,37 @@ async def spawn_stdio_transport(
     ``on_stderr`` and / or the log, and are discarded otherwise. To read
     ``process.stderr`` yourself, pass another ``stderr`` (e.g. a file) instead.
     """
-    merged_env = default_environment()
-    if env:
-        merged_env.update(env)
+    merged_env = _merge_environment(env)
+
+    if stderr == subprocess.PIPE:
+        stderr_cb = _make_stderr_callback(
+            command, log=log_stderr, log_level=stderr_log_level, on_stderr=on_stderr
+        )
+        channel = StdioChannel.spawn(
+            [command, *args],
+            cwd=cwd,
+            env=merged_env,
+            clear_env=True,
+            framing=Framing.NDJSON,
+            skip_non_json=False,
+            on_stderr=stderr_cb,
+            reject_windows_batch=False,
+        )
+        reader = _StdioChannelReadStream(channel)
+        writer = _StdioChannelWriteStream(channel)
+        proc = _StdioChannelProcess(channel, reader, writer)
+        try:
+            yield reader, writer, proc
+        finally:
+            # Shielded: in a cancelled anyio scope every await would be cancelled at once
+            # (level-triggered) and the child would keep running.
+            with anyio.CancelScope(shield=True):
+                await channel.close(
+                    flush_timeout=shutdown_timeout,
+                    graceful_timeout=shutdown_timeout,
+                    terminate_timeout=shutdown_timeout,
+                )
+        return
 
     process = await anyio.open_process(
         [command, *args],
@@ -651,30 +772,11 @@ async def spawn_stdio_transport(
         await process.wait()
         raise RuntimeError("spawn_stdio_transport requires stdout/stdin pipes")
 
-    stderr_task: asyncio.Task[None] | None = None
-    if process.stderr is not None and stderr == subprocess.PIPE:
-        stderr_task = asyncio.create_task(
-            _drain_stderr_to_log(
-                process, command, stderr_log_level, log=log_stderr, on_stderr=on_stderr
-            )
-        )
-
     try:
         yield process.stdout, process.stdin, process
     finally:
-        # Shielded: in a cancelled anyio scope every await would be cancelled at once
-        # (level-triggered) and the child would keep running. Each await is bounded
-        # by shutdown_timeout.
         with anyio.CancelScope(shield=True):
             await _shutdown_process(process, shutdown_timeout)
-            # The process is gone: read what is left of stderr (e.g. a crash message)
-            # before stopping the reader.
-            if stderr_task is not None:
-                with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                    await asyncio.wait_for(asyncio.shield(stderr_task), shutdown_timeout)
-                stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await stderr_task
 
 
 async def _shutdown_process(process: Process, shutdown_timeout: float) -> None:

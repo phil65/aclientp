@@ -1,8 +1,11 @@
 """Spawning stdio agents with `spawn_stdio_transport`."""
 
+import errno
+import signal
 import sys
 
 import anyio
+import pytest
 
 from aclientp.transports import _shutdown_process, spawn_stdio_transport
 
@@ -124,3 +127,54 @@ async def test_shutdown_tolerates_a_child_that_already_exited() -> None:
     process = _ExitingProcess()
     await _shutdown_process(process, 0.01)  # ty: ignore[invalid-argument-type]
     assert process.waits == 2
+
+
+async def test_writer_aclose_half_closes_stdin_and_wait_returns_exit_code() -> None:
+    script = (
+        "import sys\n"
+        "data = sys.stdin.read()\n"
+        "sys.stdout.write(data)\n"
+        "sys.stdout.flush()\n"
+        "sys.exit(7)\n"
+    )
+    async with spawn_stdio_transport(sys.executable, "-c", script) as (reader, writer, process):
+        await writer.send(b'{"hello":"world"}\n')
+        await writer.aclose()
+        reply = await reader.receive()
+        assert reply == b'{"hello":"world"}\n'
+        assert await process.wait() == 7
+        assert process.returncode == 7
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal exit codes")
+async def test_process_wait_reports_negative_signal_returncode() -> None:
+    script = "import time; time.sleep(30)"
+    async with spawn_stdio_transport(sys.executable, "-c", script) as (_r, _w, process):
+        process.send_signal(signal.SIGTERM)
+        code = await process.wait()
+        assert code == -signal.SIGTERM
+        assert process.returncode == -signal.SIGTERM
+
+
+async def test_spawn_env_none_removes_inherited_var() -> None:
+    script = (
+        "import json, os\n"
+        'print(json.dumps({"home": os.environ.get("HOME"), "x": os.environ.get("X")}), flush=True)'
+    )
+    async with spawn_stdio_transport(
+        sys.executable,
+        "-c",
+        script,
+        env={"HOME": None, "X": "1"},
+    ) as (reader, _writer, process):
+        raw = await reader.receive()
+        assert b'"home": null' in raw
+        assert b'"x": "1"' in raw
+        assert await process.wait() == 0
+
+
+async def test_spawn_missing_command_raises_file_not_found_with_errno() -> None:
+    with pytest.raises(FileNotFoundError) as exc_info:
+        async with spawn_stdio_transport("definitely-nonexistent-aclientp-binary-xyz"):
+            pass
+    assert exc_info.value.errno == errno.ENOENT

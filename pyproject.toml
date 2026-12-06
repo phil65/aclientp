@@ -30,6 +30,7 @@ dependencies = [
   "anyio>=4.0",
   "httpx2>=2.16",
   "pydantic>=2.14",
+  "stdiorpc>=0.1.0",
   "structlog>=25.0",
   "upathtools>=1.20",
 ]
