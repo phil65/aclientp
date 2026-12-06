@@ -363,3 +363,20 @@ async def test_a_failing_lifespan_fails_start() -> None:
         await handler.start()
     with pytest.raises(RuntimeError, match="closed"):
         await handler.start()
+
+
+async def test_lazy_start_does_not_inherit_the_callers_context() -> None:
+    from contextvars import ContextVar
+
+    from fastmcp import FastMCP
+
+    marker: ContextVar[str] = ContextVar("marker")
+    marker.set("first request")
+    handler = fastmcp_handler(FastMCP("ctx"))
+    await handler.start()
+    try:
+        runner = handler._runner
+        assert runner is not None
+        assert marker not in runner.get_context()
+    finally:
+        await handler.aclose()

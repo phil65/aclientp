@@ -36,7 +36,7 @@ drives the MCP TypeScript SDK's request pipeline the same way.
 """
 
 import asyncio
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 import itertools
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -145,7 +145,11 @@ class FastMCPHandler:
                     raise RuntimeError(msg)
                 return
             ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-            self._runner = asyncio.create_task(self._serve(ready), name="aclientp-fastmcp")
+            # A fresh context: a lazy start must not carry the first request's contextvars
+            # (log bindings, spans, the current operation) into the long-lived server task
+            self._runner = asyncio.create_task(
+                self._serve(ready), name="aclientp-fastmcp", context=Context()
+            )
             # A failed start is reported through `ready`; mark the task's error retrieved
             self._runner.add_done_callback(lambda task: task.cancelled() or task.exception())
             await ready
