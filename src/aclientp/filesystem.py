@@ -87,6 +87,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         session_id: str,
         *,
         use_cli_find: bool = True,
+        command_timeout: int = 30,
         **kwargs: Any,
     ) -> None:
         """Initialize ACP filesystem.
@@ -98,6 +99,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
                 When True (default), uses a single `find` command for recursive
                 file discovery, which is much more efficient over the protocol
                 barrier than walking the tree with multiple ls calls.
+            command_timeout: Seconds a terminal command (listing, stat, tests) may take
+                on the client; longer ones (copies, finds) get at least their own
             **kwargs: Additional filesystem options
         """
         super().__init__(**kwargs)
@@ -107,6 +110,25 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         self.notifications = ACPNotifications(client, session_id)
         self.command_provider = get_os_command_provider()
         self.use_cli_find = use_cli_find
+        self.command_timeout = command_timeout
+
+    async def _run_command(
+        self, command: str, *, timeout: int | None = None, **kwargs: Any
+    ) -> tuple[str, int]:
+        """Run ``command`` in a client terminal; its output and exit code.
+
+        Raises:
+            TimeoutError: The command did not finish in time (a slow client is no
+                missing file)
+        """
+        seconds = max(timeout or 0, self.command_timeout)
+        output, exit_code = await self.requests.run_command(
+            command, timeout_seconds=seconds, **kwargs
+        )
+        if exit_code is None:
+            msg = f"{command!r} did not finish within {seconds}s"
+            raise TimeoutError(msg)
+        return output, exit_code
 
     def _local_path(self, path: str) -> str:
         """``path`` without the ``acp://`` prefix (the root stays ``/``)."""
@@ -142,6 +164,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
             try:
                 content = await self.requests.read_text_file(path)
                 return content.encode("utf-8")
+            except TimeoutError:  # A slow client, not a missing file
+                raise
             except Exception as e:
                 raise FileNotFoundError(f"Could not read file {path}: {e}") from e
 
@@ -149,9 +173,9 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         try:
             b64_cmd = self.command_provider.get_command("base64_encode")
             cmd_str = b64_cmd.create_command(path)
-            output, exit_code = await self.requests.run_command(
+            output, exit_code = await self._run_command(
                 cmd_str,
-                timeout_seconds=30,
+                timeout=30,
                 output_byte_limit=MAX_COMMAND_OUTPUT_BYTES,
                 fail_on_truncation=True,
             )
@@ -160,6 +184,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
                 raise FileNotFoundError(f"Could not read binary file {path}: {output}")  # noqa: TRY301
 
             return b64_cmd.parse_command(output)
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise FileNotFoundError(f"Could not read file {path}: {e}") from e
 
@@ -180,6 +206,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         content = Path(lpath).read_bytes()
         try:
             await self.requests.write_text_file(rpath, content.decode("utf-8"))
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise OSError(f"Could not write {lpath} to {rpath}: {e}") from e
 
@@ -207,6 +235,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         val = value.decode() if isinstance(value, bytes) else value
         try:
             await self.requests.write_text_file(path, val)
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise OSError(f"Could not write file {path}: {e}") from e
 
@@ -237,9 +267,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         ls_cmd = list_cmd.create_command(path)
 
         try:
-            output, exit_code = await self.requests.run_command(
+            output, exit_code = await self._run_command(
                 ls_cmd,
-                timeout_seconds=10,
                 output_byte_limit=MAX_COMMAND_OUTPUT_BYTES,
                 fail_on_truncation=True,
             )
@@ -262,6 +291,9 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
                 ]
             return [item.path for item in result]  # Return full paths for consistency
 
+        except TimeoutError:  # A slow client, not a missing file
+            raise
+
         except Exception as e:
             raise FileNotFoundError(f"Could not list directory {path}: {e}") from e
 
@@ -282,7 +314,7 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         stat_cmd = info_cmd.create_command(path)
 
         try:
-            output, exit_code = await self.requests.run_command(stat_cmd, timeout_seconds=5)
+            output, exit_code = await self._run_command(stat_cmd)
 
             if exit_code != 0:
                 raise FileNotFoundError(f"File not found: {path}")
@@ -295,6 +327,9 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
                 timestamp=file_info.timestamp,
                 permissions=file_info.permissions,
             )
+
+        except TimeoutError:  # A slow client, not a missing file
+            raise
 
         except (OSError, ValueError) as e:
             # Fallback: try to get basic info from ls
@@ -314,6 +349,8 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
                         )
 
                 raise FileNotFoundError(f"File not found: {path}")
+            except TimeoutError:  # A slow client, not a missing file
+                raise
             except OSError, ValueError:
                 raise FileNotFoundError(f"Could not get file info for {path}: {e}") from e
 
@@ -334,11 +371,13 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         test_cmd = exists_cmd.create_command(path)
 
         try:
-            output, exit_code = await self.requests.run_command(test_cmd, timeout_seconds=5)
+            output, exit_code = await self._run_command(test_cmd)
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except OSError, ValueError:
             return False
         else:
-            return exists_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            return exists_cmd.parse_command(output, exit_code)
 
     exists = sync_wrapper(_exists)
 
@@ -357,11 +396,13 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         test_cmd = isdir_cmd.create_command(path)
 
         try:
-            output, exit_code = await self.requests.run_command(test_cmd, timeout_seconds=5)
+            output, exit_code = await self._run_command(test_cmd)
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except OSError, ValueError:
             return False
         else:
-            return isdir_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            return isdir_cmd.parse_command(output, exit_code)
 
     isdir = sync_wrapper(_isdir)
 
@@ -380,11 +421,13 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         test_cmd = isfile_cmd.create_command(path)
 
         try:
-            output, exit_code = await self.requests.run_command(test_cmd, timeout_seconds=5)
+            output, exit_code = await self._run_command(test_cmd)
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except OSError, ValueError:
             return False
         else:
-            return isfile_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            return isfile_cmd.parse_command(output, exit_code)
 
     isfile = sync_wrapper(_isfile)
 
@@ -405,10 +448,12 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         mkdir_cmd = create_cmd.create_command(path, parents=True)
 
         try:
-            output, exit_code = await self.requests.run_command(mkdir_cmd, timeout_seconds=5)
-            success = create_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            output, exit_code = await self._run_command(mkdir_cmd)
+            success = create_cmd.parse_command(output, exit_code)
             if not success:
                 raise OSError(f"Error creating directory {path}: {output}")  # noqa: TRY301
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise OSError(f"Could not create directory {path}: {e}") from e
 
@@ -431,10 +476,12 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         cmd_str = copy_cmd.create_command(path1, path2, recursive=False)
 
         try:
-            output, exit_code = await self.requests.run_command(cmd_str, timeout_seconds=30)
-            success = copy_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            output, exit_code = await self._run_command(cmd_str, timeout=30)
+            success = copy_cmd.parse_command(output, exit_code)
             if not success:
                 raise OSError(f"Error copying {path1} to {path2}: {output}")  # noqa: TRY301
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise OSError(f"Could not copy {path1} to {path2}: {e}") from e
 
@@ -464,10 +511,12 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         rm_cmd = remove_cmd.create_command(path, recursive=recursive)
 
         try:
-            output, exit_code = await self.requests.run_command(rm_cmd, timeout_seconds=10)
-            success = remove_cmd.parse_command(output, exit_code if exit_code is not None else 1)
+            output, exit_code = await self._run_command(rm_cmd)
+            success = remove_cmd.parse_command(output, exit_code)
             if not success:
                 raise OSError(f"Error removing {path}: {output}")  # noqa: TRY301
+        except TimeoutError:  # A slow client, not a missing file
+            raise
         except Exception as e:
             raise OSError(f"Could not remove {path}: {e}") from e
 
@@ -535,9 +584,9 @@ class ACPFileSystem(BaseAsyncFileSystem[ACPPath, AcpInfo]):
         )
 
         try:
-            output, exit_code = await self.requests.run_command(
+            output, exit_code = await self._run_command(
                 cmd_str,
-                timeout_seconds=60,
+                timeout=60,
                 output_byte_limit=MAX_COMMAND_OUTPUT_BYTES,
                 fail_on_truncation=True,
             )
