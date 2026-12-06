@@ -70,12 +70,13 @@ class DebuggingMessageStateStore(InMemoryMessageStateStore):
     def resolve_outgoing(self, request_id: int, result: Any) -> None:
         """Resolve outgoing request with debug logging."""
         duration = self._calculate_duration(request_id)
+        method = self._get_method_for_request(request_id)  # Before the record goes
         super().resolve_outgoing(request_id, result)
         entry = DebugEntry(
             direction="outgoing",
             event="resolve",
             request_id=request_id,
-            method=self._get_method_for_request(request_id),
+            method=method,
             result=result,
             duration_ms=duration,
         )
@@ -85,12 +86,13 @@ class DebuggingMessageStateStore(InMemoryMessageStateStore):
     def reject_outgoing(self, request_id: int, error: RequestError) -> None:
         """Reject outgoing request with debug logging."""
         duration = self._calculate_duration(request_id)
+        method = self._get_method_for_request(request_id)  # Before the record goes
         super().reject_outgoing(request_id, error)
         entry = DebugEntry(
             direction="outgoing",
             event="reject",
             request_id=request_id,
-            method=self._get_method_for_request(request_id),
+            method=method,
             error=str(error),
             duration_ms=duration,
         )

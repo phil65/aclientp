@@ -111,7 +111,10 @@ class IdempotencyStore:
     """Maps ``(session_id, idempotency_key)`` to the ``messageId`` inserted for it."""
 
     def __init__(self, backend: IdempotencyBackend | None = None) -> None:
-        self.backend: IdempotencyBackend = backend or InMemoryIdempotencyBackend()
+        # `is None`: a custom backend may be falsy (e.g. a mapping that is empty yet).
+        self.backend: IdempotencyBackend = (
+            InMemoryIdempotencyBackend() if backend is None else backend
+        )
         self._locks: dict[tuple[str, str], tuple[anyio.Lock, int]] = {}
 
     async def lookup(self, session_id: str, key: str) -> str | None:

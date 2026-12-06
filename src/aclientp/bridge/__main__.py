@@ -114,7 +114,7 @@ def main() -> None:
         from aclientp.bridge.ws_server import ACPWebSocketServer
         from aclientp.server_auth import bearer_token_auth
 
-        port = parsed.port or 8765
+        port = 8765 if parsed.port is None else parsed.port
         server = ACPWebSocketServer(
             command=parsed.command,
             args=parsed.args,
@@ -133,7 +133,7 @@ def main() -> None:
     else:
         from aclientp.bridge import ACPBridge, BridgeSettings
 
-        port = parsed.port or 8080
+        port = 8080 if parsed.port is None else parsed.port
         settings = BridgeSettings(
             host=parsed.host,
             port=port,

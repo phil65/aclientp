@@ -322,7 +322,7 @@ def _constraints(schema: JSON, defs: Mapping[str, JSON] | None = None) -> dict[s
     for key in ("anyOf", "oneOf", "allOf"):
         parts = [part for part in schema.get(key, []) if part.get("type") != "null"]
         if len(parts) == 1:
-            found |= _constraints(parts[0], defs)
+            found = _constraints(parts[0], defs) | found  # The schema's own keys win
     return found
 
 
@@ -1276,6 +1276,22 @@ def _github(endpoint: str, **params: str | int) -> Any:
     return response.json()
 
 
+_PAGE_SIZE = 100
+
+
+def _github_pages(endpoint: str, key: str | None = None, **params: str | int) -> list[Any]:
+    """Every page of a list endpoint (``key``: the list's key in an object response)."""
+    items: list[Any] = []
+    page = 1
+    while True:
+        data = _github(endpoint, per_page=_PAGE_SIZE, page=page, **params)
+        batch = data if key is None else data.get(key, [])
+        items.extend(batch)
+        if len(batch) < _PAGE_SIZE:
+            return items
+        page += 1
+
+
 def _commit(data: JSON) -> UpstreamCommit:
     return UpstreamCommit(
         sha=data["sha"],
@@ -1289,7 +1305,9 @@ def reference_changes(reference: ReferenceImplementation) -> ReferenceChanges:
     repo = f"repos/{reference.repo}"
     head = _commit(_github(f"{repo}/commits/HEAD"))
     pinned = _commit(_github(f"{repo}/commits/{reference.commit}"))
-    compare = _github(f"{repo}/compare/{reference.commit}...{head.sha}")
+    compare_endpoint = f"{repo}/compare/{reference.commit}...{head.sha}"
+    # Files of a comparison are not paginated (GitHub lists at most 300 of them).
+    compare = _github(compare_endpoint)
     files = sorted(
         entry["filename"]
         for entry in compare.get("files", [])
@@ -1297,11 +1315,12 @@ def reference_changes(reference: ReferenceImplementation) -> ReferenceChanges:
     )
     seen: dict[str, UpstreamCommit] = {}
     for path in reference.paths:
-        for data in _github(f"{repo}/commits", path=path, since=f"{pinned.date}T00:00:00Z"):
+        since = f"{pinned.date}T00:00:00Z"
+        for data in _github_pages(f"{repo}/commits", path=path, since=since):
             commit = _commit(data)
             if commit.sha != reference.commit:
                 seen.setdefault(commit.sha, commit)
-    in_range = {entry["sha"] for entry in compare.get("commits", [])}
+    in_range = {entry["sha"] for entry in _github_pages(compare_endpoint, key="commits")}
     commits = sorted(
         (c for c in seen.values() if c.sha in in_range), key=lambda c: c.date, reverse=True
     )

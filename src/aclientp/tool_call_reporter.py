@@ -86,6 +86,8 @@ class ToolCallReporter:
             locations=self.locations or None,
             content=self.content or None,
             raw_input=self.raw_input,
+            status=self.status,
+            raw_output=self.raw_output,
         )
         self._started = True
 
@@ -135,23 +137,22 @@ class ToolCallReporter:
                 self.locations.extend(normalized)
 
         # Handle content (strings will be converted by tool_call_progress)
-        if content is not None:
-            content_list: list[ToolCallContent | str] = list(content)
-            if replace:
-                self.content = content_list
-            else:
-                self.content.extend(content_list)
-
+        added: list[ToolCallContent | str] = list(content or [])
         if message is not None:
-            self.content.append(message)
+            added.append(message)
+        if replace and (content is not None or message is not None):
+            self.content = added
+        else:
+            self.content.extend(added)
 
         await self._notifications.tool_call_progress(
             tool_call_id=self.tool_call_id,
             status=self.status,
             title=self.title,
             kind=self.kind,
-            locations=self.locations or None,
-            content=self.content or None,
+            # The whole state: an emptied list must reach the client as `[]`.
+            locations=self.locations,
+            content=self.content,
             raw_output=self.raw_output,
         )
 

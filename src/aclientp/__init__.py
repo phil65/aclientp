@@ -3,6 +3,8 @@
 # Last synced commit from https://github.com/agentclientprotocol/agent-client-protocol
 SPEC_SYNCED_COMMIT = "4aab69b4e6bcb53965ff5b1141d2f04a62a25c6c"
 
+from importlib.metadata import version
+
 # PEP 810 (3.15+): the imports below load on first use, so ``import aclientp.schema``
 # doesn't pay for the clients, transports and anyenv. Ignored on 3.14.
 __lazy_modules__ = [
@@ -161,7 +163,7 @@ from aclientp.transports import (
 from aclientp.exceptions import ProtocolVersionError, RequestError
 from aclientp.agent import acp_requests, notifications
 
-__version__ = "0.0.1"
+__version__ = version("aclientp")
 
 __all__ = [  # noqa: RUF022
     # bridge

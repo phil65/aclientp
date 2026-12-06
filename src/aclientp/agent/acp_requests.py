@@ -226,13 +226,16 @@ class ACPRequests:
         terminal_id = terminal_handle.terminal_id
 
         try:
-            if timeout_seconds:  # Wait for completion (with optional timeout)
+            if timeout_seconds is not None:  # Wait for completion (with optional timeout)
                 try:
                     coro = self.wait_for_terminal_exit(terminal_id, metadata=metadata)
                     exit_result = await asyncio.wait_for(coro, timeout=timeout_seconds)
                 except TimeoutError:  # Kill on timeout and get partial output
                     await self.kill_terminal(terminal_id, metadata=metadata)
                     output_response = await self.terminal_output(terminal_id, metadata=metadata)
+                    if fail_on_truncation and output_response.truncated:
+                        msg = f"Output of {command!r} was truncated by the client"
+                        raise OutputTruncatedError(msg) from None
                     return output_response.output, None
             else:
                 exit_result = await self.wait_for_terminal_exit(terminal_id, metadata=metadata)

@@ -11,15 +11,19 @@ import structlog
 
 from aclientp.client import Client
 from aclientp.client.implementations._lines import select_lines
-from aclientp.schema import ReadTextFileResponse, RequestPermissionResponse, WriteTextFileResponse
+from aclientp.schema import (
+    AllowedOutcome,
+    DeniedOutcome,
+    ReadTextFileResponse,
+    RequestPermissionResponse,
+    WriteTextFileResponse,
+)
 
 
 if TYPE_CHECKING:
     from aclientp.schema import (
-        AllowedOutcome,
         CreateTerminalRequest,
         CreateTerminalResponse,
-        DeniedOutcome,
         KillTerminalRequest,
         KillTerminalResponse,
         ReadTextFileRequest,
@@ -53,14 +57,15 @@ class DefaultACPClient(Client):
         self,
         *,
         allow_file_operations: bool = False,
-        permission_outcomes: list[dict[str, DeniedOutcome | AllowedOutcome]] | None = None,
+        permission_outcomes: list[DeniedOutcome | AllowedOutcome | dict[str, Any]] | None = None,
         use_real_files: bool = True,
     ) -> None:
         """Initialize default ACP client.
 
         Args:
             allow_file_operations: Whether to allow file read/write operations
-            permission_outcomes: Queue of permission outcomes for testing
+            permission_outcomes: Queue of permission outcomes for testing: outcome models,
+                or their wire form (``{"outcome": "selected", "optionId": ...}``)
             use_real_files: Whether to use real filesystem or in-memory storage
         """
         self.allow_file_operations = allow_file_operations
@@ -81,6 +86,10 @@ class DefaultACPClient(Client):
         # If we have test outcomes queued, use them
         if self.permission_outcomes:
             outcome = self.permission_outcomes.pop(0)
+            if isinstance(outcome, dict) and isinstance(
+                inner := outcome.get("outcome"), DeniedOutcome | AllowedOutcome
+            ):
+                outcome = inner  # The old annotation's `{"outcome": <model>}`
             return RequestPermissionResponse.model_validate({"outcome": outcome})
 
         # Default: grant permission for the first option

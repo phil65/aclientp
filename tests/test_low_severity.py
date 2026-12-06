@@ -1,0 +1,227 @@
+"""Smaller fixes from the 2026-12 review: helpers, bundled clients, tooling."""
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from aclientp.agent.acp_requests import ACPRequests, OutputTruncatedError
+from aclientp.agent.notifications import ACPNotifications
+from aclientp.client.implementations import DefaultACPClient, NoOpClient
+from aclientp.schema import (
+    AllowedOutcome,
+    PermissionOption,
+    RequestPermissionRequest,
+    SessionNotification,
+    ToolCallStart,
+    ToolCallUpdate,
+)
+from aclientp.task.sender import _find_non_serializable
+from aclientp.tool_call_reporter import ToolCallReporter
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.updates: list[Any] = []
+
+    async def session_update(self, params: SessionNotification) -> None:
+        self.updates.append(params.update)
+
+
+def _reporter(**kwargs: Any) -> tuple[ToolCallReporter, _Recorder]:
+    recorder = _Recorder()
+    notifications = ACPNotifications(recorder, "s")  # ty: ignore[invalid-argument-type]
+    return ToolCallReporter(notifications, "t1", "Run", **kwargs), recorder
+
+
+async def test_reporter_start_sends_initial_status_and_raw_output() -> None:
+    reporter, recorder = _reporter(status="in_progress", raw_output={"n": 1})
+    await reporter.start()
+    (start,) = recorder.updates
+    assert isinstance(start, ToolCallStart)
+    assert start.status == "in_progress"
+    assert start.raw_output == {"n": 1}
+
+
+async def test_reporter_replace_replaces_message_and_clears_lists() -> None:
+    reporter, recorder = _reporter()
+    await reporter.update(message="first", locations=["/a"])
+    await reporter.update(message="second", locations=[], replace=True)
+    last = recorder.updates[-1].model_dump(by_alias=True, exclude_none=True)
+    assert [block["content"]["text"] for block in last["content"]] == ["second"]
+    assert last["locations"] == []
+
+
+def _permission_request(*kinds: str) -> RequestPermissionRequest:
+    options = [
+        PermissionOption(option_id=f"o-{kind}", name=kind, kind=kind)  # ty: ignore[invalid-argument-type]
+        for kind in kinds
+    ]
+    return RequestPermissionRequest(
+        session_id="s", tool_call=ToolCallUpdate(tool_call_id="t"), options=options
+    )
+
+
+async def test_noop_client_selects_an_offered_allow_option() -> None:
+    response = await NoOpClient().request_permission(
+        _permission_request("reject_once", "allow_always")
+    )
+    assert isinstance(response.outcome, AllowedOutcome)
+    assert response.outcome.option_id == "o-allow_always"
+
+
+async def test_noop_client_without_options_cancels() -> None:
+    response = await NoOpClient().request_permission(_permission_request())
+    assert response.outcome.outcome == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "queued",
+    [
+        AllowedOutcome(option_id="x"),
+        {"outcome": AllowedOutcome(option_id="x")},
+        {"outcome": "selected", "optionId": "x"},
+    ],
+)
+async def test_default_client_permission_queue_accepts_models_and_wire_form(
+    queued: Any,
+) -> None:
+    client = DefaultACPClient(permission_outcomes=[queued])
+    response = await client.request_permission(_permission_request("allow_once"))
+    assert isinstance(response.outcome, AllowedOutcome)
+    assert response.outcome.option_id == "x"
+
+
+async def test_idempotency_store_keeps_a_falsy_custom_backend() -> None:
+    from aclientp.v2.idempotency import IdempotencyStore, InMemoryIdempotencyBackend
+
+    class EmptyBackend(InMemoryIdempotencyBackend):
+        def __len__(self) -> int:
+            return 0
+
+    backend = EmptyBackend()
+    assert IdempotencyStore(backend).backend is backend
+
+
+def test_non_serializable_report_survives_cycles() -> None:
+    payload: dict[str, Any] = {"a": [1, object()]}
+    payload["self"] = payload
+    report = dict(_find_non_serializable(payload))
+    assert report["$.self"] == "<cycle>"
+    assert "$.a[1]" in report
+
+
+class _TerminalClient:
+    """Answers terminal requests; the command never exits on its own."""
+
+    def __init__(self, *, truncated: bool) -> None:
+        self.truncated = truncated
+        self.killed = False
+
+    async def create_terminal(self, params: Any) -> Any:
+        return type("R", (), {"terminal_id": "term"})()
+
+    async def wait_for_terminal_exit(self, params: Any) -> Any:
+        await asyncio.sleep(10)
+
+    async def kill_terminal(self, params: Any) -> None:
+        self.killed = True
+
+    async def terminal_output(self, params: Any) -> Any:
+        return type("R", (), {"output": "partial", "truncated": self.truncated})()
+
+    async def release_terminal(self, params: Any) -> None:
+        return None
+
+
+async def test_run_command_timeout_zero_times_out() -> None:
+    client = _TerminalClient(truncated=False)
+    requests = ACPRequests(client, "s")  # ty: ignore[invalid-argument-type]
+    output, exit_code = await asyncio.wait_for(requests.run_command("sleep", timeout_seconds=0), 2)
+    assert (output, exit_code) == ("partial", None)
+    assert client.killed
+
+
+async def test_run_command_timeout_checks_truncation() -> None:
+    requests = ACPRequests(_TerminalClient(truncated=True), "s")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(OutputTruncatedError):
+        await requests.run_command("sleep", timeout_seconds=0, fail_on_truncation=True)
+
+
+def test_debug_store_logs_the_method_of_answered_requests(tmp_path: Any) -> None:
+    from aclientp.task import DebuggingMessageStateStore
+
+    debug_file = tmp_path / "debug.jsonl"
+    store = DebuggingMessageStateStore(debug_file=str(debug_file))
+
+    async def run() -> None:
+        store.register_outgoing(1, "session/prompt")
+        store.resolve_outgoing(1, {})
+        rejected = store.register_outgoing(2, "session/new")
+        from aclientp import RequestError
+
+        store.reject_outgoing(2, RequestError.internal_error())
+        assert isinstance(rejected.exception(), RequestError)
+
+    asyncio.run(run())
+    text = debug_file.read_text()
+    assert '"unknown"' not in text
+    assert text.count("session/prompt") >= 2
+
+
+def test_constraints_of_the_schema_itself_win_over_nested_ones() -> None:
+    from aclientp.schema_reference import _constraints
+
+    schema = {"maxLength": 5, "anyOf": [{"type": "string", "maxLength": 9}, {"type": "null"}]}
+    assert _constraints(schema)["max_length"] == 5
+
+
+def test_github_lists_are_read_past_the_first_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aclientp import schema_reference
+
+    pages = {1: list(range(100)), 2: list(range(100, 130))}
+    calls: list[dict[str, Any]] = []
+
+    def fake_github(endpoint: str, **params: Any) -> Any:
+        calls.append(params)
+        return pages.get(params["page"], [])
+
+    monkeypatch.setattr(schema_reference, "_github", fake_github)
+    assert schema_reference._github_pages("repos/x/commits") == list(range(130))
+    assert [c["page"] for c in calls] == [1, 2]
+
+
+async def test_fetch_agent_prefers_the_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aclientp.registry import fetch
+
+    builtin = fetch._BUILTIN_AGENTS[0]
+    newer = builtin.model_copy(update={"version": "99.0.0"})
+
+    async def registry() -> Any:
+        return type("Registry", (), {"agents": [newer]})()
+
+    monkeypatch.setattr(fetch, "fetch_registry", registry)
+    assert await fetch.fetch_agent(builtin.id) is newer
+
+    async def offline() -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(fetch, "fetch_registry", offline)
+    assert await fetch.fetch_agent(builtin.id) is builtin
+
+
+async def test_bridge_status_refuses_foreign_origins() -> None:
+    from starlette.requests import Request
+
+    from aclientp.bridge import ACPBridge, BridgeSettings
+
+    bridge = ACPBridge(
+        command="true", settings=BridgeSettings(allow_origins=["https://ok.example"])
+    )
+
+    def request(origin: str) -> Request:
+        headers = [(b"origin", origin.encode())]
+        return Request({"type": "http", "method": "GET", "path": "/status", "headers": headers})
+
+    assert (await bridge._handle_status(request("https://evil.example"))).status_code == 403
+    assert (await bridge._handle_status(request("https://ok.example"))).status_code == 200

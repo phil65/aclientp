@@ -17,7 +17,7 @@ from starlette.routing import Route
 import uvicorn
 
 from aclientp.bridge.settings import BridgeSettings
-from aclientp.http_server import AcpHttpServer
+from aclientp.http_server import AcpHttpServer, _origin_allowed
 from aclientp.server_auth import bearer_token_auth, check_exposure
 from aclientp.transports import spawn_stdio_transport
 
@@ -84,7 +84,9 @@ class ACPBridge:
             tg.start_soon(relay, agent_out, writer)
 
     async def _handle_status(self, request: Request) -> Response:
-        """Health check endpoint (authenticated like ``/acp``: it shows the command)."""
+        """Health check endpoint (guarded like ``/acp``: it shows the command)."""
+        if not _origin_allowed(request, self._server.allow_origins):
+            return JSONResponse({"error": "Forbidden origin"}, status_code=403)
         authenticate = self._server.authenticate
         if authenticate is not None and await authenticate(request) is None:
             return JSONResponse({"error": "Unauthorized"}, status_code=401)

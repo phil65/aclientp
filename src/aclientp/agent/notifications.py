@@ -127,6 +127,8 @@ class ACPNotifications:
         locations: Sequence[ToolCallLocation] | None = None,
         content: ContentType | None = None,
         raw_input: dict[str, Any] | None = None,
+        status: ToolCallStatus = "pending",
+        raw_output: Any | None = None,
     ) -> None:
         """Send a tool call start notification.
 
@@ -137,10 +139,13 @@ class ACPNotifications:
             locations: Optional sequence of file/path locations
             content: Optional sequence of content blocks
             raw_input: Optional raw input data
+            status: Initial status
+            raw_output: Optional raw output data
         """
         start = ToolCallStart(
             tool_call_id=tool_call_id,
-            status="pending",
+            status=status,
+            raw_output=raw_output,
             title=title,
             kind=kind,
             locations=locations,

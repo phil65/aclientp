@@ -52,10 +52,17 @@ async def list_agents() -> list[RegistryAgent]:
 
 
 async def fetch_agent(agent_id: str) -> RegistryAgent | None:
-    """Fetch a single agent by ID from the registry or built-in agents."""
-    if agent := _builtin_agent(agent_id):
-        return agent
-    agents = await list_agents()
+    """Fetch a single agent by ID from the registry or built-in agents.
+
+    The registry's entry wins over a built-in one, as in :func:`list_agents`; a
+    built-in agent is still found when the registry cannot be fetched.
+    """
+    try:
+        agents = await list_agents()
+    except Exception:
+        if agent := _builtin_agent(agent_id):
+            return agent
+        raise
     return next((a for a in agents if a.id == agent_id), None)
 
 

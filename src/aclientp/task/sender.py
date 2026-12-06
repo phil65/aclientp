@@ -20,16 +20,25 @@ logger = structlog.get_logger(__name__)
 _JSON_PRIMITIVE = (str, int, float, bool, type(None))
 
 
-def _find_non_serializable(obj: Any, path: str = "$") -> list[tuple[str, Any]]:
-    """Walk a nested dict/list and return paths to non-JSON-serializable values."""
+def _find_non_serializable(
+    obj: Any, path: str = "$", _parents: frozenset[int] = frozenset()
+) -> list[tuple[str, Any]]:
+    """Walk a nested dict/list and return paths to non-JSON-serializable values.
+
+    A container inside itself (a cycle) is reported instead of recursed into.
+    """
     results: list[tuple[str, Any]] = []
+    if isinstance(obj, dict | list | tuple):
+        if id(obj) in _parents:
+            return [(path, "<cycle>")]
+        _parents |= {id(obj)}
     match obj:
         case dict():
             for key, value in obj.items():
-                results.extend(_find_non_serializable(value, f"{path}.{key}"))
+                results.extend(_find_non_serializable(value, f"{path}.{key}", _parents))
         case list() | tuple():
             for idx, value in enumerate(obj):
-                results.extend(_find_non_serializable(value, f"{path}[{idx}]"))
+                results.extend(_find_non_serializable(value, f"{path}[{idx}]", _parents))
         case _ if not isinstance(obj, _JSON_PRIMITIVE):
             results.append((path, obj))
     return results
