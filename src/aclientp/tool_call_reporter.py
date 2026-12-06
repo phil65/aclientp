@@ -26,6 +26,7 @@ class ToolCallReporter:
             tool_call_id="abc123",
             title="Reading file",
             kind="read",
+            name="read_file",
         )
         await reporter.update(status="in_progress", message="Opening file...")
         await reporter.update(progress=0.5)
@@ -45,6 +46,7 @@ class ToolCallReporter:
         content: Sequence[ToolCallContent] | None = None,
         raw_input: Any | None = None,
         raw_output: Any | None = None,
+        name: str | None = None,
     ) -> None:
         """Initialize the reporter with initial state.
 
@@ -58,6 +60,7 @@ class ToolCallReporter:
             content: Content produced by the tool call
             raw_input: Raw input parameters sent to the tool
             raw_output: Raw output returned by the tool
+            name: The tool's programmatic name (``title`` is the human-readable one)
         """
         self._notifications = notifications
         self.tool_call_id = tool_call_id
@@ -68,6 +71,7 @@ class ToolCallReporter:
         self.content: list[ToolCallContent | str] = list(content) if content else []
         self.raw_input = raw_input
         self.raw_output = raw_output
+        self.name = name
         self._started = False
 
     async def start(self) -> None:
@@ -88,6 +92,7 @@ class ToolCallReporter:
             raw_input=self.raw_input,
             status=self.status,
             raw_output=self.raw_output,
+            name=self.name,
         )
         self._started = True
 

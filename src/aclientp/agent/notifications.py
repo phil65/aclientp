@@ -72,6 +72,7 @@ class ACPNotifications:
         locations: Sequence[ToolCallLocation] | None = None,
         content: Sequence[ToolCallContent] | None = None,
         raw_input: Any | None = None,
+        name: str | None = None,
         auto_start: bool = True,
     ) -> ToolCallReporter:
         """Create a stateful tool call reporter.
@@ -87,6 +88,7 @@ class ACPNotifications:
             locations: File locations affected by this tool call
             content: Initial content produced by the tool call
             raw_input: Raw input parameters sent to the tool
+            name: The tool's programmatic name, sent in the tool_call start
             auto_start: Whether to send the initial notification immediately
 
         Returns:
@@ -98,6 +100,7 @@ class ACPNotifications:
                 tool_call_id="abc123",
                 title="Reading file",
                 kind="read",
+                name="read_file",
             )
             await reporter.update(status="in_progress", message="Opening...")
             await reporter.update(message="Processing...")
@@ -113,6 +116,7 @@ class ACPNotifications:
             locations=locations,
             content=content,
             raw_input=raw_input,
+            name=name,
         )
         if auto_start:
             await reporter.start()

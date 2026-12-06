@@ -43,6 +43,18 @@ async def test_reporter_start_sends_initial_status_and_raw_output() -> None:
     assert start.raw_output == {"n": 1}
 
 
+async def test_create_tool_reporter_sends_the_tool_name() -> None:
+    recorder = _Recorder()
+    notifications = ACPNotifications(recorder, "s")  # ty: ignore[invalid-argument-type]
+    reporter = await notifications.create_tool_reporter("t1", "Reading a.py", name="read_file")
+    await reporter.complete()
+    start, update = recorder.updates
+    assert isinstance(start, ToolCallStart)
+    assert start.name == "read_file"
+    assert start.title == "Reading a.py"
+    assert update.status == "completed"
+
+
 async def test_reporter_replace_replaces_message_and_clears_lists() -> None:
     reporter, recorder = _reporter()
     await reporter.update(message="first", locations=["/a"])
