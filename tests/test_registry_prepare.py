@@ -116,3 +116,86 @@ def test_extract_binary_is_atomic_on_failure(tmp_path: Path) -> None:
         extract_binary(archive, "missing-agent", dest)
     # Neither target nor leftover temp files remain.
     assert list(dest.iterdir()) == []
+
+
+def _serve_archives(monkeypatch: pytest.MonkeyPatch, archives: dict[str, bytes]) -> list[str]:
+    """Serve *archives* by URL through a mocked httpx2 client; return the fetched URLs."""
+    fetched: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        fetched.append(str(request.url))
+        return httpx2.Response(200, content=archives[str(request.url)])
+
+    real_client = httpx2.AsyncClient
+
+    def mock_client(*args: Any, **kwargs: Any) -> httpx2.AsyncClient:
+        return real_client(*args, transport=httpx2.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", mock_client)
+    return fetched
+
+
+def _binary_agent(version: str, archive: str, agent_id: str = "agent-x") -> Any:
+    from aclientp.registry.model import DistributionUnion, RegistryAgent, get_platform_key
+
+    dist = BinaryDistribution(archive=archive, cmd="./my-agent")
+    return RegistryAgent(
+        id=agent_id,
+        name="My agent",
+        version=version,
+        description="test",
+        license="MIT",
+        distribution=DistributionUnion(binary={get_platform_key(): dist}),
+    )
+
+
+async def test_registry_upgrade_replaces_the_cached_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v1, v2 = "https://example.test/v1/agent", "https://example.test/v2/agent"
+    fetched = _serve_archives(monkeypatch, {v1: b"release 1", v2: b"release 2"})
+    old = await _binary_agent("1.0.0", v1).prepare(bin_dir=tmp_path)
+    assert Path(old[0]).read_bytes() == b"release 1"
+
+    # The same release again comes from the cache.
+    assert await _binary_agent("1.0.0", v1).prepare(bin_dir=tmp_path) == old
+    assert len(fetched) == 1
+
+    new = await _binary_agent("2.0.0", v2).prepare(bin_dir=tmp_path)
+    assert new != old
+    assert Path(new[0]).read_bytes() == b"release 2"
+    assert len(fetched) == 2
+    # The older release is removed after the upgrade.
+    assert not Path(old[0]).exists()
+    assert [p.name for p in (tmp_path / "agent-x").iterdir()] == [Path(new[0]).parent.name]
+
+
+async def test_republished_archive_under_the_same_version_is_downloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archives = {"https://example.test/a": b"first build", "https://example.test/b": b"rebuild"}
+    _serve_archives(monkeypatch, archives)
+    first = await _binary_agent("1.0.0", "https://example.test/a").prepare(bin_dir=tmp_path)
+    second = await _binary_agent("1.0.0", "https://example.test/b").prepare(bin_dir=tmp_path)
+    assert first != second
+    assert Path(second[0]).read_bytes() == b"rebuild"
+
+
+async def test_an_unrelated_binary_of_the_same_name_is_not_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_archives(monkeypatch, {"https://example.test/a": b"registry build"})
+    # Where the version-blind cache used to look for the agent's binary.
+    (tmp_path / "my-agent").write_bytes(b"unrelated")
+    cmd = await _binary_agent("1.0.0", "https://example.test/a").prepare(bin_dir=tmp_path)
+    assert Path(cmd[0]).read_bytes() == b"registry build"
+    assert (tmp_path / "my-agent").read_bytes() == b"unrelated"
+
+
+def test_cache_dir_keeps_registry_values_inside_the_root(tmp_path: Path) -> None:
+    from aclientp.registry.prepare import binary_cache_dir
+
+    for agent_id, version in (("../evil", "1.0"), ("a/b", "../../x"), ("..", ".."), ("", "")):
+        release = binary_cache_dir(agent_id, version, "https://example.test/a", tmp_path)
+        assert release.resolve().is_relative_to(tmp_path.resolve())
+        assert release.parent.parent == tmp_path

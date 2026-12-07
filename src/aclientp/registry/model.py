@@ -8,7 +8,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from aclientp.registry.prepare import DEFAULT_BIN_DIR, prepare_binary, prepare_npx, prepare_uvx
+from aclientp.registry.prepare import (
+    DEFAULT_BIN_DIR,
+    prepare_npx,
+    prepare_registry_binary,
+    prepare_uvx,
+)
 
 
 def get_platform_key() -> str:
@@ -127,7 +132,12 @@ class RegistryAgent(BaseModel):
         *,
         bin_dir: Path = DEFAULT_BIN_DIR,
     ) -> list[str]:
-        """Resolve this agent to a runnable command list."""
+        """Resolve this agent to a runnable command list.
+
+        Binary agents are cached per release under *bin_dir*
+        (``<bin_dir>/<id>/<version>-<archive hash>/<cmd>``); a new registry
+        version downloads the new binary and removes the older ones.
+        """
         args = extra_args or []
         match self.dist:
             case NpxDistribution() as dist:
@@ -135,7 +145,7 @@ class RegistryAgent(BaseModel):
             case UvxDistribution() as dist:
                 return prepare_uvx(dist, args)
             case BinaryDistribution() as dist:
-                return await prepare_binary(dist, args, bin_dir)
+                return await prepare_registry_binary(self.id, self.version, dist, args, bin_dir)
             case _:
                 raise ValueError("Unsupported distribution type.")
 
