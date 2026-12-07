@@ -50,12 +50,6 @@ aclientp-bridge = "aclientp.bridge.__main__:main"
 aclientp-connect = "aclientp.http_relay:main"
 aclientp-debug-server = "aclientp.agent.implementations.debug_server.cli:main"
 
-[project.entry-points."fsspec.specs"]
-acp = "aclientp.filesystem:ACPFileSystem"
-
-[project.entry-points."universal_pathlib.implementations"]
-acp = "aclientp.filesystem:ACPPath"
-
 [project.optional-dependencies]
 bridge = ["starlette", "uvicorn", "websockets"]  # stdio <-> HTTP / WebSocket bridge
 debug = ["fastapi", "uvicorn"]  # Debug server with a mock agent

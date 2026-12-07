@@ -1,17 +1,8 @@
 # Backlog
 
-Findings of the 2026-12 bug review that are still open. The rest of the review was
-verified and fixed on main (2026-12-06; see the commits after `c312f21`).
-
----
-
-## Deferred: breaking change
-
-### 1. `ACPFileSystem.open()` overrides `open()` instead of `_open()`
-- **Location:** `src/aclientp/filesystem.py` (`ACPFileSystem.open`)
-- **Issue:** Overriding `open()` bypasses `fsspec.AbstractFileSystem.open()` (protocol stripping, `io.TextIOWrapper`, `compression`, `block_size`, `cache_options`). `open(path, "w")` returns a binary `ACPFile`, so `f.write("hello")` and `UPath.write_text(...)` raise `TypeError`; `"rt"`/`"wt"` raise `NotImplementedError`; `"ab"`/`"xb"` overwrite existing files via `pipe_file` without appending or checking existence.
-- **Why deferred:** Text modes returning text streams breaks callers that rely on `"r"`/`"w"` giving bytes (`tests/test_filesystem.py::test_open` asserts `mode == "rb"`).
-- **Planned fix:** Implement `_open()`, support `"ab"` (preload existing bytes) and `"xb"` (check existence first), update the tests.
+Findings of the 2026-12 bug review. All of them were verified and fixed on main
+(2026-12-06/07; see the commits after `c312f21`); none is open. The two below were
+checked and kept on purpose.
 
 ---
 
