@@ -193,10 +193,13 @@ The wrapper inspects the client's `initialize` request:
   `session/load` mapped to `session/resume` with `replayFrom: {"type": "start"}`,
   held `session/prompt` answered on `state_update: idle` (every prompt the agent accepted:
   steered or queued alike), `tool_call` / `tool_call_update` upserts and accumulated
-  `tool_call_content_chunk`, `plan_update` -> `plan`, agent-owned terminals rendered as
-  text content on the referencing tool call, child subagent sessions folded into their
-  parent tool call, `session/request_permission` (tool calls and commands), `mcp/message`,
-  and elicitation.
+  `tool_call_content_chunk`, `diff` tool call content reconstructed from `git_patch` hunks
+  into v1 `diff` items (falling back to plain text for binary or unparseable patches),
+  `plan_update` -> `plan`, `notice` and `compaction_update` rendered as `agent_message_chunk`
+  text, agent-owned terminals rendered as text content on the referencing tool call, child
+  subagent sessions (messages, thinking, and tool calls) folded into their parent tool call
+  (or into the parent session as `agent_message_chunk` text when unlinked),
+  `session/request_permission` (tool calls and commands), `mcp/message`, and elicitation.
 
 When `RoutedAgentConnection` is given both `v1` and `v2`, the explicit `v1` agent handles
 v1 clients unchanged.

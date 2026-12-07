@@ -29,12 +29,15 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
     - ``plan_update`` with non-``"items"`` plans (e.g. ``markdown``) and
       ``plan_removed``
     - ``subagent_update`` (folded into the parent tool call's title; update
-      itself dropped) and all child-session updates other than streamed
-      ``agent_message_chunk`` / ``agent_message`` text
+      itself dropped) and child-session updates other than
+      ``agent_message_chunk`` / ``agent_message``, ``agent_thought_chunk`` /
+      ``agent_thought``, and ``tool_call_update`` start/end lines (folded into
+      the parent tool call, or into the parent session as
+      ``agent_message_chunk`` text when no parent tool call references the child)
     - ``session_message`` and ``session_message_chunk``
     - ``cursor_update``
-    - ``notice``
-    - ``compaction_update`` and ``compaction_summary_chunk``
+    - ``compaction_summary_chunk`` (``compaction_update`` lifecycle transitions
+      and ``notice`` updates are rendered as ``agent_message_chunk`` text)
     - ``prompt_suggestions_update`` (dropped unless the v1 client advertised
       ``clientCapabilities.session.promptSuggestions``)
     - Unknown / future ``sessionUpdate`` types
@@ -50,6 +53,7 @@ import base64
 from collections import deque
 import contextlib
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 import anyio
@@ -226,6 +230,19 @@ class _TerminalState:
     exit_status: JsonRecord | None = None
 
 
+_CHILD_TOOL_END_PREFIXES: dict[str, str] = {
+    "completed": "✅",
+    "failed": "❌",
+    "cancelled": "❌",
+}
+
+
+@dataclass(slots=True)
+class _ChildToolCallState:
+    title: str
+    ended: bool = False
+
+
 @dataclass(slots=True)
 class _ChildSessionState:
     child_session_id: str
@@ -234,6 +251,62 @@ class _ChildSessionState:
     title: str | None = None
     text_parts: list[str] = field(default_factory=list)
     streamed_message_ids: set[str] = field(default_factory=set)
+    tool_calls: dict[str, _ChildToolCallState] = field(default_factory=dict)
+    in_thought: bool = False
+    thought_line_open: bool = False
+
+    def _ends_with_newline(self) -> bool:
+        return not self.text_parts or self.text_parts[-1].endswith("\n")
+
+    def append_message(self, text: str) -> str:
+        if not text:
+            return ""
+        parts: list[str] = []
+        if self.in_thought:
+            self.in_thought = False
+            self.thought_line_open = False
+            if not self._ends_with_newline():
+                parts.append("\n")
+        parts.append(text)
+        delta = "".join(parts)
+        self.text_parts.append(delta)
+        return delta
+
+    def append_thought(self, text: str) -> str:
+        if not text:
+            return ""
+        parts: list[str] = []
+        ends_nl = self._ends_with_newline()
+        for segment in text.splitlines(keepends=True):
+            if not self.thought_line_open:
+                if not ends_nl:
+                    parts.append("\n")
+                    ends_nl = True
+                if segment == "\n":
+                    parts.append("\n")
+                    continue
+                parts.append("💭 ")
+                self.thought_line_open = True
+            parts.append(segment)
+            if segment.endswith("\n"):
+                self.thought_line_open = False
+                ends_nl = True
+            else:
+                ends_nl = False
+        self.in_thought = True
+        delta = "".join(parts)
+        self.text_parts.append(delta)
+        return delta
+
+    def append_line(self, line: str) -> str:
+        if not line:
+            return ""
+        self.in_thought = False
+        self.thought_line_open = False
+        prefix = "" if self._ends_with_newline() else "\n"
+        delta = f"{prefix}{line}\n"
+        self.text_parts.append(delta)
+        return delta
 
 
 @dataclass(slots=True)
@@ -244,6 +317,7 @@ class _SessionState:
     tool_calls: dict[str, _ToolCallState] = field(default_factory=dict)
     terminals: dict[str, _TerminalState] = field(default_factory=dict)
     terminal_tool_calls: dict[str, set[str]] = field(default_factory=dict)
+    compactions: dict[str, str] = field(default_factory=dict)
     streamed_message_ids: set[str] = field(default_factory=set)
 
 
@@ -670,6 +744,353 @@ def _translate_content_block_to_v1(block: object) -> JsonRecord | None:
     return None
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+_GIT_EXTENDED_HEADER_PREFIXES = (
+    "old mode ",
+    "new mode ",
+    "index ",
+    "similarity index ",
+    "dissimilarity index ",
+)
+
+_GIT_PATH_ESCAPES: dict[str, bytes] = {
+    "\\": b"\\",
+    '"': b'"',
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+}
+
+
+@dataclass(slots=True)
+class _ParsedHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    old_lines: list[str]
+    new_lines: list[str]
+
+
+@dataclass(slots=True)
+class _ParsedPatchFile:
+    old_path: str | None = None
+    new_path: str | None = None
+    op_hint: str | None = None
+    from_dev_null: bool = False
+    to_dev_null: bool = False
+    is_binary: bool = False
+    seen_unified_headers: bool = False
+    hunks: list[_ParsedHunk] = field(default_factory=list)
+    raw_lines: list[str] = field(default_factory=list)
+
+
+def _unquote_git_path(token: str) -> str:
+    if not (token.startswith('"') and token.endswith('"') and len(token) >= len('""')):
+        return token
+    inner = token[1:-1]
+    buf = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in _GIT_PATH_ESCAPES:
+                buf.extend(_GIT_PATH_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                buf.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
+
+
+def _strip_git_prefix(path: str, prefix: str) -> str:
+    return path[len(prefix) :] if path.startswith(prefix) else path
+
+
+def _parse_diff_git_paths(rest: str) -> tuple[str | None, str | None]:
+    rest = rest.strip()
+    if not rest:
+        return None, None
+    if rest.startswith('"'):
+        end = 1
+        while end < len(rest):
+            if rest[end] == "\\" and end + 1 < len(rest):
+                end += 2
+            elif rest[end] == '"':
+                end += 1
+                break
+            else:
+                end += 1
+        a_tok = _unquote_git_path(rest[:end])
+        b_tok = _unquote_git_path(rest[end:].strip())
+        if not a_tok or not b_tok:
+            return None, None
+        return _strip_git_prefix(a_tok, "a/"), _strip_git_prefix(b_tok, "b/")
+    if rest.startswith("a/") and " b/" in rest:
+        a_part, b_part = rest.split(" b/", 1)
+        return _strip_git_prefix(a_part, "a/"), _unquote_git_path(b_part.strip())
+    a_raw, sep, b_raw = rest.partition(" ")
+    if sep:
+        a_tok = _unquote_git_path(a_raw)
+        b_tok = _unquote_git_path(b_raw.strip())
+        return _strip_git_prefix(a_tok, "a/"), _strip_git_prefix(b_tok, "b/")
+    return None, None
+
+
+def _parse_unified_header_path(raw: str, prefix: str) -> tuple[str | None, bool]:
+    token = raw.split("\t", 1)[0].strip()
+    if not token:
+        return None, False
+    unquoted = _unquote_git_path(token)
+    if unquoted == "/dev/null":
+        return None, True
+    return _strip_git_prefix(unquoted, prefix), False
+
+
+def _parse_hunk(lines: list[str], start_idx: int, current: _ParsedPatchFile) -> int | None:
+    match = _HUNK_HEADER_RE.match(lines[start_idx])
+    if match is None:
+        return None
+    old_start = int(match.group(1))
+    old_count = int(match.group(2)) if match.group(2) is not None else 1
+    new_start = int(match.group(3))
+    new_count = int(match.group(4)) if match.group(4) is not None else 1
+    old_rem = old_count
+    new_rem = new_count
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+    current.raw_lines.append(lines[start_idx])
+    i = start_idx + 1
+    n = len(lines)
+
+    valid = True
+    while (old_rem > 0 or new_rem > 0) and valid:
+        if i >= n:
+            valid = False
+            break
+        hline = lines[i]
+        current.raw_lines.append(hline)
+        if hline.startswith(" ") or hline == "":
+            if old_rem == 0 or new_rem == 0:
+                valid = False
+            else:
+                text_line = hline[1:] if hline else ""
+                old_lines.append(text_line)
+                new_lines.append(text_line)
+                old_rem -= 1
+                new_rem -= 1
+        elif hline.startswith("-"):
+            if old_rem == 0:
+                valid = False
+            else:
+                old_lines.append(hline[1:])
+                old_rem -= 1
+        elif hline.startswith("+"):
+            if new_rem == 0:
+                valid = False
+            else:
+                new_lines.append(hline[1:])
+                new_rem -= 1
+        elif not hline.startswith("\\"):
+            valid = False
+        i += 1
+
+    if not valid:
+        return None
+
+    while i < n and lines[i].startswith("\\"):
+        current.raw_lines.append(lines[i])
+        i += 1
+    current.hunks.append(
+        _ParsedHunk(
+            old_start=old_start,
+            old_count=old_count,
+            new_start=new_start,
+            new_count=new_count,
+            old_lines=old_lines,
+            new_lines=new_lines,
+        )
+    )
+    return i
+
+
+def _apply_git_extended_header(line: str, current: _ParsedPatchFile) -> bool:
+    current.raw_lines.append(line)
+    if line.startswith("new file mode "):
+        current.op_hint = "add"
+    elif line.startswith("deleted file mode "):
+        current.op_hint = "delete"
+    elif line.startswith("rename from "):
+        current.op_hint = "move"
+        current.old_path = _unquote_git_path(line[len("rename from ") :].strip())
+    elif line.startswith("rename to "):
+        current.op_hint = "move"
+        current.new_path = _unquote_git_path(line[len("rename to ") :].strip())
+    elif line.startswith("copy from "):
+        current.op_hint = "copy"
+        current.old_path = _unquote_git_path(line[len("copy from ") :].strip())
+    elif line.startswith("copy to "):
+        current.op_hint = "copy"
+        current.new_path = _unquote_git_path(line[len("copy to ") :].strip())
+    elif line.startswith("Binary files ") or line == "GIT binary patch":
+        current.is_binary = True
+    elif not line.startswith(_GIT_EXTENDED_HEADER_PREFIXES):
+        return False
+    return True
+
+
+def _parse_git_patch(text: str) -> list[_ParsedPatchFile] | None:
+    lines = text.splitlines()
+    if not lines:
+        return None
+
+    files: list[_ParsedPatchFile] = []
+    current: _ParsedPatchFile | None = None
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+
+        if current is None and not line:
+            i += 1
+            continue
+
+        if line.startswith("diff --git "):
+            old_p, new_p = _parse_diff_git_paths(line[len("diff --git ") :])
+            current = _ParsedPatchFile(old_path=old_p, new_path=new_p, raw_lines=[line])
+            files.append(current)
+            i += 1
+            continue
+
+        if (
+            line.startswith("--- ")
+            and i + 1 < n
+            and lines[i + 1].startswith("+++ ")
+            and (current is None or not current.is_binary)
+        ):
+            if current is None or current.seen_unified_headers or current.hunks:
+                current = _ParsedPatchFile()
+                files.append(current)
+            current.seen_unified_headers = True
+            current.raw_lines.extend((line, lines[i + 1]))
+            old_p, is_old_null = _parse_unified_header_path(line[4:], "a/")
+            new_p, is_new_null = _parse_unified_header_path(lines[i + 1][4:], "b/")
+            if is_old_null:
+                current.from_dev_null = True
+                if current.op_hint is None:
+                    current.op_hint = "add"
+            elif old_p is not None:
+                current.old_path = old_p
+            if is_new_null:
+                current.to_dev_null = True
+                if current.op_hint is None:
+                    current.op_hint = "delete"
+            elif new_p is not None:
+                current.new_path = new_p
+            i += 2
+            continue
+
+        if current is None:
+            return None
+
+        if current.is_binary:
+            current.raw_lines.append(line)
+            i += 1
+            continue
+
+        if line.startswith("@@ "):
+            next_i = _parse_hunk(lines, i, current)
+            if next_i is None:
+                return None
+            i = next_i
+            continue
+
+        if not line:
+            i += 1
+            continue
+
+        if current.hunks or not _apply_git_extended_header(line, current):
+            return None
+        i += 1
+
+    return files or None
+
+
+def _rebuild_texts_from_hunks(hunks: list[_ParsedHunk]) -> tuple[str, str]:
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+    prev: _ParsedHunk | None = None
+    for hunk in hunks:
+        if prev is not None:
+            prev_old_next = prev.old_start + (prev.old_count if prev.old_count > 0 else 1)
+            prev_new_next = prev.new_start + (prev.new_count if prev.new_count > 0 else 1)
+            if hunk.old_start > prev_old_next or hunk.new_start > prev_new_next:
+                old_lines.append("...")
+                new_lines.append("...")
+        old_lines.extend(hunk.old_lines)
+        new_lines.extend(hunk.new_lines)
+        prev = hunk
+    return "\n".join(old_lines), "\n".join(new_lines)
+
+
+def _path_matches(candidate: str, patch_path: str) -> bool:
+    c_norm = candidate.replace("\\", "/")
+    p_norm = patch_path.replace("\\", "/")
+    if c_norm == p_norm:
+        return True
+    p_stripped = p_norm.lstrip("/")
+    if not p_stripped:
+        return False
+    return c_norm == "/" + p_stripped or c_norm.endswith("/" + p_stripped)
+
+
+def _match_diff_change(
+    sec: _ParsedPatchFile,
+    changes: list[JsonRecord],
+    used: set[int],
+    section_count: int,
+) -> JsonRecord | None:
+    target = sec.old_path if sec.op_hint == "delete" else (sec.new_path or sec.old_path)
+    if target:
+        if sec.old_path and sec.new_path and sec.old_path != sec.new_path:
+            for idx, change in enumerate(changes):
+                if idx in used:
+                    continue
+                c_path = change.get("path")
+                c_old = change.get("oldPath")
+                if (
+                    isinstance(c_path, str)
+                    and isinstance(c_old, str)
+                    and _path_matches(c_path, sec.new_path)
+                    and _path_matches(c_old, sec.old_path)
+                ):
+                    used.add(idx)
+                    return change
+        for idx, change in enumerate(changes):
+            if idx in used:
+                continue
+            c_path = change.get("path")
+            if isinstance(c_path, str) and _path_matches(c_path, target):
+                used.add(idx)
+                return change
+    if section_count == 1 and len(changes) == 1 and 0 not in used:
+        used.add(0)
+        return changes[0]
+    return None
+
+
 def _translate_diff_to_text(diff: JsonRecord) -> str:
     patch = diff.get("patch")
     if isinstance(patch, dict) and isinstance(text := patch.get("text"), str) and text:
@@ -688,6 +1109,122 @@ def _translate_diff_to_text(diff: JsonRecord) -> str:
                 else:
                     lines.append(f"{op} {path}")
     return "\n".join(lines) if lines else "[diff]"
+
+
+def _diff_text_fallback(diff: JsonRecord) -> list[JsonRecord]:
+    return [
+        {
+            "type": "content",
+            "content": {"type": "text", "text": _translate_diff_to_text(diff)},
+        }
+    ]
+
+
+def _translate_diff_section(
+    sec: _ParsedPatchFile,
+    change: JsonRecord | None,
+) -> list[JsonRecord] | None:
+    if sec.is_binary or (change is not None and change.get("fileType") == "binary"):
+        return None
+
+    raw_op = change.get("operation") if change is not None else None
+    op = (
+        raw_op
+        if isinstance(raw_op, str) and raw_op in ("add", "delete", "modify", "move", "copy")
+        else (sec.op_hint or "modify")
+    )
+    c_path = change.get("path") if change is not None else None
+    c_old_path = change.get("oldPath") if change is not None else None
+    path = (
+        c_path
+        if isinstance(c_path, str) and c_path
+        else (sec.old_path if op == "delete" else (sec.new_path or sec.old_path))
+    )
+    if not path:
+        return None
+    old_path = c_old_path if isinstance(c_old_path, str) and c_old_path else sec.old_path
+
+    out: list[JsonRecord] | None = None
+    old_text, new_text = _rebuild_texts_from_hunks(sec.hunks)
+    if op == "add":
+        out = [{"type": "diff", "path": path, "oldText": None, "newText": new_text}]
+    elif op == "delete":
+        out = [{"type": "diff", "path": path, "oldText": old_text, "newText": ""}]
+    elif op in ("move", "copy"):
+        out = []
+        if old_path:
+            verb = "Moved" if op == "move" else "Copied"
+            out.append({
+                "type": "content",
+                "content": {"type": "text", "text": f"{verb} {old_path} -> {path}"},
+            })
+        v1_old: str | None = None if sec.from_dev_null else old_text
+        out.append({"type": "diff", "path": path, "oldText": v1_old, "newText": new_text})
+    elif sec.hunks:
+        out = [{"type": "diff", "path": path, "oldText": old_text, "newText": new_text}]
+    return out
+
+
+def _translate_diff_to_v1_items(diff: JsonRecord) -> list[JsonRecord]:
+    patch = diff.get("patch")
+    if (
+        not isinstance(patch, dict)
+        or patch.get("format") != "git_patch"
+        or not isinstance(patch_text := patch.get("text"), str)
+        or not patch_text
+        or not (sections := _parse_git_patch(patch_text))
+    ):
+        return _diff_text_fallback(diff)
+
+    raw_changes = diff.get("changes")
+    changes: list[JsonRecord] = (
+        [c for c in raw_changes if isinstance(c, dict)] if isinstance(raw_changes, list) else []
+    )
+    used_changes: set[int] = set()
+    section_count = len(sections)
+    items: list[JsonRecord] = []
+
+    for sec in sections:
+        change = _match_diff_change(sec, changes, used_changes, section_count)
+        translated = _translate_diff_section(sec, change)
+        if translated is None:
+            if section_count == 1:
+                return _diff_text_fallback(diff)
+            fallback_label = "[binary diff]" if sec.is_binary else "[diff]"
+            raw_text = "\n".join(sec.raw_lines).strip() or fallback_label
+            items.append({"type": "content", "content": {"type": "text", "text": raw_text}})
+        else:
+            items.extend(translated)
+
+    return items or _diff_text_fallback(diff)
+
+
+def _format_notice_text(update: JsonRecord) -> str | None:
+    title = update.get("title")
+    if not isinstance(title, str) or not title:
+        return None
+    description = update.get("description")
+    body = f"{title}: {description}" if isinstance(description, str) and description else title
+    severity = update.get("severity")
+    if severity in ("warning", "error"):
+        return f"⚠️ {body}\n"
+    return f"{body}\n"
+
+
+def _format_compaction_text(status: str, error: object) -> str:
+    match status:
+        case "in_progress":
+            return "Compacting context...\n"
+        case "completed":
+            return "Context compacted.\n"
+        case "failed":
+            if isinstance(error, str) and error:
+                return f"Context compaction failed: {error}\n"
+            return "Context compaction failed.\n"
+        case "cancelled":
+            return "Context compaction cancelled.\n"
+        case _:
+            return f"Context compaction: {status}\n"
 
 
 def _render_terminal(term: _TerminalState) -> str:
@@ -859,37 +1396,34 @@ class _V1AdapterBridge:
                 if refs is not None:
                     refs.discard(tc.tool_call_id)
 
-    def _convert_tool_call_content_item(
+    def _convert_tool_call_content_items(
         self,
         session_id: str,
         session: _SessionState,
         tool_call_id: str,
         raw_item: object,
-    ) -> _StoredContentItem | None:
+    ) -> list[_StoredContentItem]:
         if not isinstance(raw_item, dict):
-            return None
+            return []
         item_type = raw_item.get("type")
-        result: _StoredContentItem | None = None
         if item_type == "content":
             if (block := _translate_content_block_to_v1(raw_item.get("content"))) is not None:
                 out: JsonRecord = {"type": "content", "content": block}
                 if isinstance(meta := raw_item.get("_meta"), dict):
                     out["_meta"] = meta
-                result = _StaticContentItem(out)
+                return [_StaticContentItem(out)]
         elif item_type == "diff":
-            text = _translate_diff_to_text(raw_item)
-            result = _StaticContentItem({
-                "type": "content",
-                "content": {"type": "text", "text": text},
-            })
+            return [
+                _StaticContentItem(v1_item) for v1_item in _translate_diff_to_v1_items(raw_item)
+            ]
         elif item_type == "terminal" and isinstance(tid := raw_item.get("terminalId"), str):
             session.terminal_tool_calls.setdefault(tid, set()).add(tool_call_id)
-            result = _TerminalRefItem(tid)
+            return [_TerminalRefItem(tid)]
         elif item_type == "session" and isinstance(child_id := raw_item.get("sessionId"), str):
             child = self._get_child(child_id, session_id)
             child.parent_tool_call_id = tool_call_id
-            result = _SubagentRefItem(child_id)
-        return result
+            return [_SubagentRefItem(child_id)]
+        return []
 
     def _render_tool_call_items(
         self,
@@ -1370,12 +1904,16 @@ class _V1AdapterBridge:
             case "session_info_update":
                 v1_info = {k: v for k, v in update.items() if v is not None}
                 frames = [self._encode_session_update(session_id, v1_info)]
+            case "notice":
+                frames = self._translate_notice_update(session_id, update)
+            case "compaction_update":
+                frames = self._translate_compaction_update(session_id, session, update)
             case "prompt_suggestions_update" if self.client_supports_prompt_suggestions:
                 frames = [self._encode_session_update(session_id, update)]
             case _:
                 # replay_complete, plan_removed, session_message, session_message_chunk,
-                # cursor_update, notice, compaction_update, compaction_summary_chunk,
-                # unadvertised prompt_suggestions_update, and unknown updates are dropped.
+                # cursor_update, compaction_summary_chunk, unadvertised
+                # prompt_suggestions_update, and unknown updates are dropped.
                 pass
 
         return frames
@@ -1524,10 +2062,9 @@ class _V1AdapterBridge:
             elif isinstance(raw_content, list):
                 new_items: list[_StoredContentItem] = []
                 for raw_item in raw_content:
-                    stored = self._convert_tool_call_content_item(
+                    for stored in self._convert_tool_call_content_items(
                         session_id, session, tool_call_id, raw_item
-                    )
-                    if stored is not None:
+                    ):
                         new_items.append(stored)
                         if isinstance(stored, _SubagentRefItem):
                             child = self.child_sessions.get(stored.child_session_id)
@@ -1566,12 +2103,12 @@ class _V1AdapterBridge:
         if not isinstance(tool_call_id, str):
             return []
         tc = self._get_tool_call(session, tool_call_id)
-        stored = self._convert_tool_call_content_item(
+        stored_items = self._convert_tool_call_content_items(
             session_id, session, tool_call_id, update.get("content")
         )
-        if stored is None:
+        if not stored_items:
             return []
-        tc.items.append(stored)
+        tc.items.extend(stored_items)
         rendered = self._render_tool_call_items(session, tc.items)
 
         is_first = not tc.started
@@ -1586,9 +2123,13 @@ class _V1AdapterBridge:
                 "content": rendered,
             }
         else:
-            if not rendered and isinstance(stored, _SubagentRefItem):
+            if (
+                not rendered
+                and len(stored_items) == 1
+                and isinstance(sub_ref := stored_items[0], _SubagentRefItem)
+            ):
                 # Subagent reference with no streamed text yet; update if child has title.
-                child = self.child_sessions.get(stored.child_session_id)
+                child = self.child_sessions.get(sub_ref.child_session_id)
                 if child is not None and child.title:
                     tc.title = child.title
                     return [
@@ -1718,7 +2259,7 @@ class _V1AdapterBridge:
         update: JsonRecord,
     ) -> list[bytes]:
         kind = update.get("sessionUpdate")
-        appended = False
+        delta = ""
         if kind == "agent_message_chunk":
             content = update.get("content")
             if (
@@ -1729,27 +2270,90 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                child.text_parts.append(text)
-                appended = True
+                delta = child.append_message(text)
         elif kind == "agent_message":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
-                    for block in raw_content:
-                        if (
-                            isinstance(block, dict)
-                            and block.get("type") == "text"
-                            and isinstance(text := block.get("text"), str)
-                            and text
-                        ):
-                            child.text_parts.append(text)
-                            appended = True
-                    if appended and isinstance(mid, str):
+                    delta = "".join(
+                        child.append_message(text)
+                        for block in raw_content
+                        if isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and isinstance(text := block.get("text"), str)
+                        and text
+                    )
+                    if delta and isinstance(mid, str):
                         child.streamed_message_ids.add(mid)
+        elif kind == "agent_thought_chunk":
+            content = update.get("content")
+            if (
+                isinstance(content, dict)
+                and content.get("type") == "text"
+                and isinstance(text := content.get("text"), str)
+                and text
+            ):
+                if isinstance(mid := update.get("messageId"), str):
+                    child.streamed_message_ids.add(mid)
+                delta = child.append_thought(text)
+        elif kind == "agent_thought":
+            mid = update.get("messageId")
+            if not (isinstance(mid, str) and mid in child.streamed_message_ids):
+                raw_content = update.get("content")
+                if isinstance(raw_content, list):
+                    delta = "".join(
+                        child.append_thought(text)
+                        for block in raw_content
+                        if isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and isinstance(text := block.get("text"), str)
+                        and text
+                    )
+                    if delta and isinstance(mid, str):
+                        child.streamed_message_ids.add(mid)
+        elif kind == "tool_call_update":
+            tc_id = update.get("toolCallId")
+            if isinstance(tc_id, str) and tc_id:
+                raw_title = update.get("title")
+                raw_name = update.get("name")
+                status = update.get("status")
+                end_icon = _CHILD_TOOL_END_PREFIXES.get(status) if isinstance(status, str) else None
+                tc_state = child.tool_calls.get(tc_id)
+                if tc_state is None:
+                    title = (
+                        raw_title
+                        if isinstance(raw_title, str) and raw_title
+                        else raw_name
+                        if isinstance(raw_name, str) and raw_name
+                        else tc_id
+                    )
+                    tc_state = _ChildToolCallState(title=title)
+                    child.tool_calls[tc_id] = tc_state
+                    if end_icon is not None:
+                        tc_state.ended = True
+                        delta = child.append_line(f"{end_icon} {tc_state.title}")
+                    else:
+                        delta = child.append_line(f"🔧 {tc_state.title}")
+                else:
+                    if isinstance(raw_title, str) and raw_title:
+                        tc_state.title = raw_title
+                    if end_icon is not None and not tc_state.ended:
+                        tc_state.ended = True
+                        delta = child.append_line(f"{end_icon} {tc_state.title}")
 
-        if not appended or child.parent_tool_call_id is None:
+        if not delta:
             return []
+        if child.parent_tool_call_id is None:
+            return [
+                self._encode_session_update(
+                    child.parent_session_id,
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": delta},
+                    },
+                )
+            ]
         parent = self._get_session(child.parent_session_id)
         tc = parent.tool_calls.get(child.parent_tool_call_id)
         if tc is None or not tc.started:
@@ -1764,6 +2368,52 @@ class _V1AdapterBridge:
                 },
             )
         ]
+
+    def _translate_notice_update(self, session_id: str, update: JsonRecord) -> list[bytes]:
+        text = _format_notice_text(update)
+        if text is None:
+            return []
+        v1_upd: JsonRecord = {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        }
+        if isinstance(meta := update.get("_meta"), dict):
+            v1_upd["_meta"] = meta
+        return [self._encode_session_update(session_id, v1_upd)]
+
+    def _translate_compaction_update(
+        self,
+        session_id: str,
+        session: _SessionState,
+        update: JsonRecord,
+    ) -> list[bytes]:
+        compaction_id = update.get("compactionId")
+        if not isinstance(compaction_id, str) or not compaction_id:
+            return []
+        prev_status = session.compactions.get(compaction_id)
+        if "status" not in update:
+            if prev_status is not None:
+                return []
+            new_status = "in_progress"
+        else:
+            raw_status = update["status"]
+            if raw_status is None:
+                new_status = "in_progress"
+            elif isinstance(raw_status, str):
+                new_status = raw_status
+            else:
+                return []
+        if new_status == prev_status:
+            return []
+        session.compactions[compaction_id] = new_status
+        text = _format_compaction_text(new_status, update.get("error"))
+        v1_upd: JsonRecord = {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        }
+        if isinstance(meta := update.get("_meta"), dict):
+            v1_upd["_meta"] = meta
+        return [self._encode_session_update(session_id, v1_upd)]
 
     def _translate_config_option_update(
         self,
@@ -1842,16 +2492,11 @@ class _V1AdapterBridge:
             if raw_tc.get("rawOutput") is not None:
                 tool_call["rawOutput"] = raw_tc["rawOutput"]
             if isinstance(raw_content := raw_tc.get("content"), list):
-                items = [
-                    stored
-                    for raw_item in raw_content
-                    if (
-                        stored := self._convert_tool_call_content_item(
-                            session_id, session, tc_id, raw_item
-                        )
+                items: list[_StoredContentItem] = []
+                for raw_item in raw_content:
+                    items.extend(
+                        self._convert_tool_call_content_items(session_id, session, tc_id, raw_item)
                     )
-                    is not None
-                ]
                 tool_call["content"] = self._render_tool_call_items(session, items)
             if isinstance(tc_meta := raw_tc.get("_meta"), dict):
                 tool_call["_meta"] = tc_meta

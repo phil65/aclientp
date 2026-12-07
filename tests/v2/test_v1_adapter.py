@@ -29,6 +29,7 @@ from aclientp.schema import (
     ElicitationFormCapabilities as V1ElicitationFormCapabilities,
     ElicitationRequest as V1ElicitationRequest,
     ElicitationResponse as V1ElicitationResponse,
+    FileEditToolCallContent as V1FileEditToolCallContent,
     Implementation as V1Implementation,
     InitializeRequest as V1InitializeRequest,
     ListSessionsRequest as V1ListSessionsRequest,
@@ -49,6 +50,7 @@ from aclientp.schema.v2 import (
     AcceptElicitationResponse,
     AgentCapabilities as V2AgentCapabilities,
     AgentMessageChunk as V2AgentMessageChunk,
+    AgentThoughtChunk as V2AgentThoughtChunk,
     AuthMethodAgent as V2AuthMethodAgent,
     AuthMethodTerminal as V2AuthMethodTerminal,
     BooleanSessionConfigOption as V2BooleanConfigOption,
@@ -57,8 +59,11 @@ from aclientp.schema.v2 import (
     CloseSessionResponse as V2CloseSessionResponse,
     Command as V2Command,
     CommandPermissionSubject as V2CommandPermissionSubject,
+    CompactionUpdate as V2CompactionUpdate,
     ConfigOptionUpdate as V2ConfigOptionUpdate,
     Content as V2ToolCallContent,
+    Diff as V2Diff,
+    DiffPatch as V2DiffPatch,
     ElicitationSchema as V2ElicitationSchema,
     EnvVariable as V2EnvVariable,
     FormElicitationRequest as V2FormElicitationRequest,
@@ -71,8 +76,10 @@ from aclientp.schema.v2 import (
     McpAcpCapabilities as V2McpAcpCapabilities,
     McpCapabilities as V2McpCapabilities,
     McpHttpCapabilities as V2McpHttpCapabilities,
+    ModifyDiffChange as V2ModifyDiffChange,
     NewSessionRequest as V2NewSessionRequest,
     NewSessionResponse as V2NewSessionResponse,
+    Notice as V2Notice,
     PermissionOption as V2PermissionOption,
     PromptCapabilities as V2PromptCapabilities,
     PromptImageCapabilities as V2PromptImageCapabilities,
@@ -940,7 +947,7 @@ def test_tool_call_upsert_patch_semantics_diff_and_content_chunks() -> None:
         "content": [{"type": "content", "content": {"type": "text", "text": "part1"}}],
     }
 
-    # 4. Content chunk 2 (diff) -> tool_call_update with FULL accumulated [chunk1, diff-as-text]
+    # 4. Content chunk 2 (diff) -> tool_call_update with FULL accumulated [chunk1, v1 diff]
     out_c2 = send_update({
         "sessionUpdate": "tool_call_content_chunk",
         "toolCallId": "tc-1",
@@ -953,7 +960,12 @@ def test_tool_call_upsert_patch_semantics_diff_and_content_chunks() -> None:
     content_c2 = out_c2[0]["params"]["update"]["content"]
     assert len(content_c2) == 2
     assert content_c2[0]["content"]["text"] == "part1"
-    assert "--- a/a.py" in content_c2[1]["content"]["text"]
+    assert content_c2[1] == {
+        "type": "diff",
+        "path": "/a.py",
+        "oldText": "x",
+        "newText": "y",
+    }
 
     # 5. Patch with null content/locations/status -> clears content & locations, resets status
     out_clear = send_update({
@@ -1124,15 +1136,15 @@ def test_subagent_and_child_session_folded_into_parent_tool_call() -> None:
         {"type": "content", "content": {"type": "text", "text": "Found 3 files."}}
     ]
 
-    # Non-message child updates are dropped
+    # Non-folded child updates are dropped
     for dropped in (
         {"sessionUpdate": "state_update", "state": "running"},
-        {"sessionUpdate": "tool_call_update", "toolCallId": "child-tc", "title": "Read"},
         {
-            "sessionUpdate": "agent_thought_chunk",
-            "messageId": "t1",
-            "content": {"type": "text", "text": "hmm"},
+            "sessionUpdate": "tool_call_content_chunk",
+            "toolCallId": "child-tc",
+            "content": {"type": "content", "content": {"type": "text", "text": "raw"}},
         },
+        {"sessionUpdate": "usage_update", "used": 10, "size": 100},
         {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"},
     ):
         assert send_update("child-1", dropped) == []
@@ -1208,8 +1220,6 @@ def test_plan_usage_session_info_and_dropped_v2_updates() -> None:
             "content": {"type": "text", "text": "x"},
         },
         {"sessionUpdate": "cursor_update", "cursorId": "c1"},
-        {"sessionUpdate": "notice", "severity": "info", "title": "FYI"},
-        {"sessionUpdate": "compaction_update", "compactionId": "cmp1", "status": "in_progress"},
         {
             "sessionUpdate": "compaction_summary_chunk",
             "compactionId": "cmp1",
@@ -1219,6 +1229,664 @@ def test_plan_usage_session_info_and_dropped_v2_updates() -> None:
         {"sessionUpdate": "future_update_kind", "foo": 1},
     ):
         assert send_update(dropped) == []
+
+
+def test_diff_git_patch_modify_single_adjacent_and_non_adjacent_hunks() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_diff(diff: dict[str, Any], tc_id: str) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "title": "Edit",
+                    "kind": "edit",
+                    "content": [diff],
+                },
+            },
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))[0]["params"]["update"][
+            "content"
+        ]
+
+    # Non-adjacent hunks -> separated by "..." in both oldText and newText
+    non_adj = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/repo/src/app.py"}],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "diff --git a/src/app.py b/src/app.py\n"
+                    "index 1111111..2222222 100644\n"
+                    "--- a/src/app.py\n"
+                    "+++ b/src/app.py\n"
+                    "@@ -1,3 +1,3 @@\n"
+                    " a\n"
+                    "-b\n"
+                    "+B\n"
+                    " c\n"
+                    "@@ -20,3 +20,3 @@\n"
+                    " x\n"
+                    "-y\n"
+                    "+Y\n"
+                    " z\n"
+                    "\\ No newline at end of file\n"
+                ),
+            },
+        },
+        "tc-non-adj",
+    )
+    assert non_adj == [
+        {
+            "type": "diff",
+            "path": "/repo/src/app.py",
+            "oldText": "a\nb\nc\n...\nx\ny\nz",
+            "newText": "a\nB\nc\n...\nx\nY\nz",
+        }
+    ]
+
+    # Adjacent hunks -> joined directly without "..."
+    adj = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/repo/src/adj.py"}],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "--- a/src/adj.py\t2026-01-01\n"
+                    "+++ b/src/adj.py\t2026-01-01\n"
+                    "@@ -1,2 +1,2 @@\n"
+                    "-a\n"
+                    "+A\n"
+                    " b\n"
+                    "@@ -3,2 +3,2 @@\n"
+                    " c\n"
+                    "-d\n"
+                    "+D\n"
+                ),
+            },
+        },
+        "tc-adj",
+    )
+    assert adj == [
+        {
+            "type": "diff",
+            "path": "/repo/src/adj.py",
+            "oldText": "a\nb\nc\nd",
+            "newText": "A\nb\nc\nD",
+        }
+    ]
+
+    # Lines starting with "---" / "+++" inside a hunk are not mistaken for file headers
+    dashes = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/repo/doc.md"}],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "--- a/doc.md\n+++ b/doc.md\n@@ -1,3 +1,3 @@\n # Title\n----\n++++\n End\n"
+                ),
+            },
+        },
+        "tc-dashes",
+    )
+    assert dashes == [
+        {
+            "type": "diff",
+            "path": "/repo/doc.md",
+            "oldText": "# Title\n---\nEnd",
+            "newText": "# Title\n+++\nEnd",
+        }
+    ]
+
+
+def test_diff_git_patch_add_delete_move_copy_and_multi_file() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_diff(diff: dict[str, Any], tc_id: str) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "title": "Edit",
+                    "content": [diff],
+                },
+            },
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))[0]["params"]["update"][
+            "content"
+        ]
+
+    # Multi-file patch covering add, delete, move (with edit), and copy (with edit)
+    multi = send_diff(
+        {
+            "type": "diff",
+            "changes": [
+                {"operation": "add", "path": "/repo/new.py"},
+                {"operation": "delete", "path": "/repo/old.py"},
+                {"operation": "move", "oldPath": "/repo/a.py", "path": "/repo/b.py"},
+                {"operation": "copy", "oldPath": "/repo/src.py", "path": "/repo/dst.py"},
+            ],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "diff --git a/new.py b/new.py\n"
+                    "new file mode 100644\n"
+                    "--- /dev/null\n"
+                    "+++ b/new.py\n"
+                    "@@ -0,0 +1,2 @@\n"
+                    "+hello\n"
+                    "+world\n"
+                    "diff --git a/old.py b/old.py\n"
+                    "deleted file mode 100644\n"
+                    "--- a/old.py\n"
+                    "+++ /dev/null\n"
+                    "@@ -1,2 +0,0 @@\n"
+                    "-gone1\n"
+                    "-gone2\n"
+                    "diff --git a/a.py b/b.py\n"
+                    "similarity index 75%\n"
+                    "rename from a.py\n"
+                    "rename to b.py\n"
+                    "--- a/a.py\n"
+                    "+++ b/b.py\n"
+                    "@@ -1,2 +1,2 @@\n"
+                    " keep\n"
+                    "-old_val\n"
+                    "+new_val\n"
+                    "diff --git a/src.py b/dst.py\n"
+                    "similarity index 80%\n"
+                    "copy from src.py\n"
+                    "copy to dst.py\n"
+                    "--- a/src.py\n"
+                    "+++ b/dst.py\n"
+                    "@@ -1 +1 @@\n"
+                    "-x\n"
+                    "+y\n"
+                ),
+            },
+        },
+        "tc-multi",
+    )
+    assert multi == [
+        {"type": "diff", "path": "/repo/new.py", "oldText": None, "newText": "hello\nworld"},
+        {"type": "diff", "path": "/repo/old.py", "oldText": "gone1\ngone2", "newText": ""},
+        {
+            "type": "content",
+            "content": {"type": "text", "text": "Moved /repo/a.py -> /repo/b.py"},
+        },
+        {
+            "type": "diff",
+            "path": "/repo/b.py",
+            "oldText": "keep\nold_val",
+            "newText": "keep\nnew_val",
+        },
+        {
+            "type": "content",
+            "content": {"type": "text", "text": "Copied /repo/src.py -> /repo/dst.py"},
+        },
+        {"type": "diff", "path": "/repo/dst.py", "oldText": "x", "newText": "y"},
+    ]
+
+    # Empty new file & empty deleted file & quoted path with spaces
+    empty_ops = send_diff(
+        {
+            "type": "diff",
+            "changes": [
+                {"operation": "add", "path": "/repo/my file.txt"},
+                {"operation": "delete", "path": "/repo/empty.txt"},
+            ],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    'diff --git "a/my file.txt" "b/my file.txt"\n'
+                    "new file mode 100644\n"
+                    "index 0000000..e69de29\n"
+                    "diff --git a/empty.txt b/empty.txt\n"
+                    "deleted file mode 100644\n"
+                    "index e69de29..0000000\n"
+                ),
+            },
+        },
+        "tc-empty",
+    )
+    assert empty_ops == [
+        {"type": "diff", "path": "/repo/my file.txt", "oldText": None, "newText": ""},
+        {"type": "diff", "path": "/repo/empty.txt", "oldText": "", "newText": ""},
+    ]
+
+
+def test_diff_fallbacks_to_text_for_binary_unknown_format_and_unparseable() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_diff(diff: dict[str, Any], tc_id: str) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "title": "Edit",
+                    "content": [diff],
+                },
+            },
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))[0]["params"]["update"][
+            "content"
+        ]
+
+    # Binary patch -> text fallback
+    binary_patch = (
+        "diff --git a/img.png b/img.png\n"
+        "index 111..222 100644\n"
+        "Binary files a/img.png and b/img.png differ\n"
+    )
+    out_bin = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/repo/img.png", "fileType": "binary"}],
+            "patch": {"format": "git_patch", "text": binary_patch},
+        },
+        "tc-bin",
+    )
+    assert out_bin == [{"type": "content", "content": {"type": "text", "text": binary_patch}}]
+
+    # Unknown format -> text fallback
+    out_fmt = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/a.py"}],
+            "patch": {"format": "custom_diff", "text": "custom payload"},
+        },
+        "tc-fmt",
+    )
+    assert out_fmt == [{"type": "content", "content": {"type": "text", "text": "custom payload"}}]
+
+    # Missing patch -> changes summary fallback
+    out_no_patch = send_diff(
+        {"type": "diff", "changes": [{"operation": "modify", "path": "/a.py"}]},
+        "tc-nopatch",
+    )
+    assert out_no_patch == [
+        {"type": "content", "content": {"type": "text", "text": "modify /a.py"}}
+    ]
+
+    # Truncated / unparseable hunk -> text fallback
+    bad_patch = "--- a/a.py\n+++ b/a.py\n@@ -1,5 +1,5 @@\n-only one line\n"
+    out_bad = send_diff(
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/a.py"}],
+            "patch": {"format": "git_patch", "text": bad_patch},
+        },
+        "tc-bad",
+    )
+    assert out_bad == [{"type": "content", "content": {"type": "text", "text": bad_patch}}]
+
+    # Mixed multi-file patch (binary + text) -> text file becomes v1 diff, binary stays text
+    mixed_patch = (
+        "diff --git a/img.png b/img.png\n"
+        "index 111..222 100644\n"
+        "GIT binary patch\n"
+        "literal 0\n"
+        "HcmV?d00001\n\n"
+        "diff --git a/a.py b/a.py\n"
+        "--- a/a.py\n"
+        "+++ b/a.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    out_mixed = send_diff(
+        {
+            "type": "diff",
+            "changes": [
+                {"operation": "modify", "path": "/repo/img.png", "fileType": "binary"},
+                {"operation": "modify", "path": "/repo/a.py"},
+            ],
+            "patch": {"format": "git_patch", "text": mixed_patch},
+        },
+        "tc-mixed",
+    )
+    assert len(out_mixed) == 2
+    assert out_mixed[0]["type"] == "content"
+    assert "GIT binary patch" in out_mixed[0]["content"]["text"]
+    assert out_mixed[1] == {
+        "type": "diff",
+        "path": "/repo/a.py",
+        "oldText": "old",
+        "newText": "new",
+    }
+
+
+def test_notice_and_compaction_render_as_agent_message_chunks_without_answering_prompt() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    # Hold and accept a prompt on s1
+    p = _v1_prompt(70, "work")
+    bridge.handle_incoming(p, _encode(p))
+    assert (
+        bridge.handle_outgoing({"jsonrpc": "2.0", "id": 70, "result": {"messageId": "m-70"}}, b"")
+        == []
+    )
+
+    def send_update(upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # Info notice (plain)
+    out_info = send_update({"sessionUpdate": "notice", "severity": "info", "title": "Indexed"})
+    assert out_info == [
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Indexed\n"},
+                },
+            },
+        }
+    ]
+
+    # Warning & error notices with description
+    out_warn = send_update({
+        "sessionUpdate": "notice",
+        "severity": "warning",
+        "title": "Slow network",
+        "description": "Retrying in 5s",
+    })
+    assert out_warn[0]["params"]["update"]["content"]["text"] == "⚠️ Slow network: Retrying in 5s\n"
+
+    out_err = send_update({
+        "sessionUpdate": "notice",
+        "severity": "error",
+        "title": "MCP server crashed",
+    })
+    assert out_err[0]["params"]["update"]["content"]["text"] == "⚠️ MCP server crashed\n"
+
+    # Compaction lifecycle: start (omitted status defaults to in_progress), intermediate patch,
+    # completed, and duplicate completed
+    out_cmp_start = send_update({"sessionUpdate": "compaction_update", "compactionId": "c1"})
+    assert out_cmp_start[0]["params"]["update"] == {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "Compacting context...\n"},
+    }
+    # Summary patch without status change does not repeat start line
+    assert (
+        send_update({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "summary": [{"type": "text", "text": "Summarized 10 turns"}],
+        })
+        == []
+    )
+    out_cmp_done = send_update({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "c1",
+        "status": "completed",
+    })
+    assert out_cmp_done[0]["params"]["update"]["content"]["text"] == "Context compacted.\n"
+    assert (
+        send_update({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c1",
+            "status": "completed",
+        })
+        == []
+    )
+
+    # Failed compaction with error & cancelled compaction
+    out_cmp_fail = send_update({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "c2",
+        "status": "failed",
+        "error": "token budget exceeded",
+    })
+    assert (
+        out_cmp_fail[0]["params"]["update"]["content"]["text"]
+        == "Context compaction failed: token budget exceeded\n"
+    )
+    out_cmp_cancel = send_update({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "c3",
+        "status": "cancelled",
+    })
+    assert (
+        out_cmp_cancel[0]["params"]["update"]["content"]["text"]
+        == "Context compaction cancelled.\n"
+    )
+
+    # Held prompt is still pending and answered only on state_update: idle
+    idle = _idle("end_turn")
+    assert _decode(bridge.handle_outgoing(idle, _encode(idle))) == [
+        {"jsonrpc": "2.0", "id": 70, "result": {"stopReason": "end_turn"}}
+    ]
+
+
+def test_child_session_folds_thinking_and_tool_calls_into_parent_tool_call() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_update(session_id: str, upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    send_update(
+        "s1",
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-sub",
+            "title": "Researcher",
+            "status": "in_progress",
+            "content": [{"type": "session", "sessionId": "child-1"}],
+        },
+    )
+
+    # Streamed thinking across multiple chunks + multiline -> single accumulated text item
+    send_update(
+        "child-1",
+        {
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "th-1",
+            "content": {"type": "text", "text": "Checking "},
+        },
+    )
+    out_th2 = send_update(
+        "child-1",
+        {
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "th-1",
+            "content": {"type": "text", "text": "auth.\nNext step"},
+        },
+    )
+    content = out_th2[0]["params"]["update"]["content"]
+    assert len(content) == 1
+    assert content[0]["content"]["text"] == "💭 Checking auth.\n💭 Next step"
+
+    # Duplicate agent_thought upsert with same messageId is skipped
+    assert (
+        send_update(
+            "child-1",
+            {
+                "sessionUpdate": "agent_thought",
+                "messageId": "th-1",
+                "content": [{"type": "text", "text": "Checking auth.\nNext step"}],
+            },
+        )
+        == []
+    )
+
+    # Child tool calls: start, intermediate (no-op), completed, failed, cancelled
+    out_t1_start = send_update(
+        "child-1",
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c-tc1",
+            "title": "Read auth.py",
+            "status": "in_progress",
+        },
+    )
+    assert out_t1_start[0]["params"]["update"]["content"][0]["content"]["text"] == (
+        "💭 Checking auth.\n💭 Next step\n🔧 Read auth.py\n"
+    )
+    # Intermediate progress update does not repeat start line
+    assert (
+        send_update(
+            "child-1",
+            {"sessionUpdate": "tool_call_update", "toolCallId": "c-tc1", "status": "in_progress"},
+        )
+        == []
+    )
+    out_t1_end = send_update(
+        "child-1",
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c-tc1", "status": "completed"},
+    )
+    assert out_t1_end[0]["params"]["update"]["content"][0]["content"]["text"].endswith(
+        "🔧 Read auth.py\n✅ Read auth.py\n"
+    )
+    # Duplicate terminal update is a no-op
+    assert (
+        send_update(
+            "child-1",
+            {"sessionUpdate": "tool_call_update", "toolCallId": "c-tc1", "status": "completed"},
+        )
+        == []
+    )
+
+    # Failed and cancelled child tool calls
+    send_update(
+        "child-1",
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c-tc2", "name": "run_cmd"},
+    )
+    send_update(
+        "child-1",
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c-tc2", "status": "failed"},
+    )
+    send_update(
+        "child-1",
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c-tc3",
+            "title": "Fetch docs",
+            "status": "cancelled",
+        },
+    )
+    out_msg = send_update(
+        "child-1",
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "cm-1",
+            "content": {"type": "text", "text": "Summary ready."},
+        },
+    )
+    final_content = out_msg[0]["params"]["update"]["content"]
+    assert len(final_content) == 1
+    assert final_content[0]["content"]["text"] == (
+        "💭 Checking auth.\n"
+        "💭 Next step\n"
+        "🔧 Read auth.py\n"
+        "✅ Read auth.py\n"
+        "🔧 run_cmd\n"
+        "❌ run_cmd\n"
+        "❌ Fetch docs\n"
+        "Summary ready."
+    )
+
+
+def test_unlinked_child_session_folds_into_parent_as_agent_message_chunk() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    # Hold a prompt on parent s1
+    p = _v1_prompt(80, "delegate")
+    bridge.handle_incoming(p, _encode(p))
+    bridge.handle_outgoing({"jsonrpc": "2.0", "id": 80, "result": {"messageId": "m-80"}}, b"")
+
+    def send_update(session_id: str, upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # Announce child session without any parent tool call
+    assert (
+        send_update(
+            "s1",
+            {"sessionUpdate": "subagent_update", "sessionId": "bg-1", "title": "Background helper"},
+        )
+        == []
+    )
+
+    chunks: list[str] = []
+    for upd in (
+        {
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "t1",
+            "content": {"type": "text", "text": "Scanning"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-tc1",
+            "title": "Grep",
+            "status": "in_progress",
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-tc1",
+            "status": "completed",
+        },
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m1",
+            "content": {"type": "text", "text": "All "},
+        },
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m1",
+            "content": {"type": "text", "text": "clear."},
+        },
+    ):
+        out = send_update("bg-1", upd)
+        assert len(out) == 1
+        assert out[0]["params"]["sessionId"] == "s1"
+        assert out[0]["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        chunks.append(out[0]["params"]["update"]["content"]["text"])
+
+    assert "".join(chunks) == "💭 Scanning\n🔧 Grep\n✅ Grep\nAll clear."
+
+    # Child idle must not answer the parent's held prompt
+    assert send_update("bg-1", {"sessionUpdate": "state_update", "state": "idle"}) == []
+    assert _decode(bridge.handle_outgoing(_idle("end_turn"), b"")) == [
+        {"jsonrpc": "2.0", "id": 80, "result": {"stopReason": "end_turn"}}
+    ]
 
 
 def test_agent_requests_permission_mcp_elicitation_and_dropped_client_notifications() -> None:
@@ -2090,6 +2758,224 @@ async def test_v1_client_receives_rpc_error_from_v2_agent_prompt() -> None:
                 TIMEOUT,
             )
         assert exc_info.value.code == -32602
+    finally:
+        await client_conn.close()
+        await routed.close()
+
+
+async def test_e2e_routed_v2_agent_delivers_v1_diff_notices_compaction_and_subagents() -> None:
+    """End-to-end via RoutedAgentConnection(v2=...) with a real v1 client."""
+
+    class RichV2Agent(V2Agent):
+        def __init__(self, conn: V2AgentSideConnection) -> None:
+            self.conn = conn
+            self._tasks: set[asyncio.Task[None]] = set()
+
+        async def initialize(self, params: V2InitializeRequest) -> V2InitializeResponse:
+            return V2InitializeResponse(
+                protocol_version=2,
+                info=V2Implementation(name="rich-v2", version="1.0"),
+                capabilities=V2AgentCapabilities(session=V2SessionCapabilities()),
+            )
+
+        async def new_session(self, params: V2NewSessionRequest) -> V2NewSessionResponse:
+            return V2NewSessionResponse(session_id="s1")
+
+        async def prompt(self, params: V2PromptRequest) -> V2PromptResponse:
+            task = asyncio.create_task(self._run(params.session_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            return V2PromptResponse(message_id="u1")
+
+        async def _run(self, sid: str) -> None:
+            await self.conn.session_update(
+                V2UpdateNotification(session_id=sid, update=V2RunningStateUpdate())
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2Notice(
+                        severity="warning",
+                        title="Low disk space",
+                        description="200MB left",
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2CompactionUpdate(compaction_id="cmp-1", status="in_progress"),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2CompactionUpdate(compaction_id="cmp-1", status="completed"),
+                )
+            )
+            # Edit tool call carrying a multi-hunk git_patch diff
+            patch_text = (
+                "diff --git a/main.py b/main.py\n"
+                "--- a/main.py\n"
+                "+++ b/main.py\n"
+                "@@ -1,3 +1,3 @@\n"
+                " import os\n"
+                "-DEBUG = False\n"
+                "+DEBUG = True\n"
+                " \n"
+                "@@ -20,2 +20,2 @@\n"
+                "-return 1\n"
+                "+return 0\n"
+                " # end\n"
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2ToolCallSessionUpdate(
+                        tool_call_id="tc-edit",
+                        title="Edit main.py",
+                        kind="edit",
+                        status="completed",
+                        content=[
+                            V2Diff(
+                                changes=[V2ModifyDiffChange(path="/work/main.py")],
+                                patch=V2DiffPatch(format="git_patch", text=patch_text),
+                            )
+                        ],
+                    ),
+                )
+            )
+            # Linked subagent with thinking + child tool call + message
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2ToolCallSessionUpdate(
+                        tool_call_id="tc-sub",
+                        title="Helper",
+                        status="in_progress",
+                        content=[V2SessionReference(session_id="child-1")],
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id="child-1",
+                    update=V2AgentThoughtChunk(
+                        message_id="ct-1",
+                        content=V2TextContent(text="Planning"),
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id="child-1",
+                    update=V2ToolCallSessionUpdate(
+                        tool_call_id="sub-tc", title="Check types", status="in_progress"
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id="child-1",
+                    update=V2ToolCallSessionUpdate(tool_call_id="sub-tc", status="completed"),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id="child-1",
+                    update=V2AgentMessageChunk(
+                        message_id="cm-1", content=V2TextContent(text="Clean.")
+                    ),
+                )
+            )
+            # Unlinked child session announced via subagent_update only
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2SubagentUpdate(session_id="child-bg", title="Background"),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id="child-bg",
+                    update=V2AgentMessageChunk(
+                        message_id="bg-m1", content=V2TextContent(text="BG note.")
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid,
+                    update=V2IdleStateUpdate(stop_reason="end_turn"),
+                )
+            )
+
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+    routed = RoutedAgentConnection(to_client_writer, to_agent_reader, v2=RichV2Agent)
+    client = RecordingV1Client()
+    client_conn = V1ClientSideConnection(client, to_agent_writer, to_client_reader)
+    try:
+        await asyncio.wait_for(
+            client_conn.initialize(V1InitializeRequest(protocol_version=1)), TIMEOUT
+        )
+        sess = await asyncio.wait_for(
+            client_conn.new_session(V1NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        resp = await asyncio.wait_for(
+            client_conn.prompt(
+                V1PromptRequest(
+                    session_id=sess.session_id,
+                    prompt=[V1TextContentBlock(text="go")],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert resp.stop_reason == "end_turn"
+        assert all(u.session_id == "s1" for u in client.updates)
+
+        # Edit tool call arrived with v1 FileEditToolCallContent (type="diff")
+        edit_starts = [
+            u.update
+            for u in client.updates
+            if isinstance(u.update, V1ToolCallStart) and u.update.tool_call_id == "tc-edit"
+        ]
+        assert len(edit_starts) == 1
+        assert edit_starts[0].content is not None
+        assert len(edit_starts[0].content) == 1
+        diff_item = edit_starts[0].content[0]
+        assert isinstance(diff_item, V1FileEditToolCallContent)
+        assert diff_item.path == "/work/main.py"
+        assert diff_item.old_text == "import os\nDEBUG = False\n\n...\nreturn 1\n# end"
+        assert diff_item.new_text == "import os\nDEBUG = True\n\n...\nreturn 0\n# end"
+
+        # Notice, compaction, and unlinked child text arrived as V1AgentMessageChunk
+        msg_text = "".join(
+            u.update.content.text
+            for u in client.updates
+            if isinstance(u.update, V1AgentMessageChunk)
+            and isinstance(u.update.content, V1TextContentBlock)
+        )
+        assert "⚠️ Low disk space: 200MB left\n" in msg_text
+        assert "Compacting context...\n" in msg_text
+        assert "Context compacted.\n" in msg_text
+        assert "BG note." in msg_text
+
+        # Linked subagent folded thinking + tool call + message into single text item on tc-sub
+        sub_updates = [
+            u.update
+            for u in client.updates
+            if isinstance(u.update, V1ToolCallProgress)
+            and u.update.tool_call_id == "tc-sub"
+            and u.update.content is not None
+        ]
+        assert sub_updates
+        last_sub = sub_updates[-1].content
+        assert last_sub is not None
+        assert len(last_sub) == 1
+        assert isinstance(last_sub[0], V1ContentToolCallContent)
+        assert isinstance(last_sub[0].content, V1TextContentBlock)
+        assert last_sub[0].content.text == ("💭 Planning\n🔧 Check types\n✅ Check types\nClean.")
     finally:
         await client_conn.close()
         await routed.close()
