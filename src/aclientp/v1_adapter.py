@@ -875,6 +875,15 @@ def _parse_hunk(lines: list[str], start_idx: int, current: _ParsedPatchFile) -> 
     n = len(lines)
 
     valid = True
+    # Lines keep their newline; git's "\\ No newline at end of file" strips it from the
+    # line before it (on the side(s) that line belongs to).
+    last: list[list[str]] = []
+
+    def no_newline() -> None:
+        for side in last:
+            if side and side[-1].endswith("\n"):
+                side[-1] = side[-1][:-1]
+
     while (old_rem > 0 or new_rem > 0) and valid:
         if i >= n:
             valid = False
@@ -885,24 +894,29 @@ def _parse_hunk(lines: list[str], start_idx: int, current: _ParsedPatchFile) -> 
             if old_rem == 0 or new_rem == 0:
                 valid = False
             else:
-                text_line = hline[1:] if hline else ""
+                text_line = (hline[1:] if hline else "") + "\n"
                 old_lines.append(text_line)
                 new_lines.append(text_line)
+                last = [old_lines, new_lines]
                 old_rem -= 1
                 new_rem -= 1
         elif hline.startswith("-"):
             if old_rem == 0:
                 valid = False
             else:
-                old_lines.append(hline[1:])
+                old_lines.append(hline[1:] + "\n")
+                last = [old_lines]
                 old_rem -= 1
         elif hline.startswith("+"):
             if new_rem == 0:
                 valid = False
             else:
-                new_lines.append(hline[1:])
+                new_lines.append(hline[1:] + "\n")
+                last = [new_lines]
                 new_rem -= 1
-        elif not hline.startswith("\\"):
+        elif hline.startswith("\\"):
+            no_newline()
+        else:
             valid = False
         i += 1
 
@@ -911,6 +925,7 @@ def _parse_hunk(lines: list[str], start_idx: int, current: _ParsedPatchFile) -> 
 
     while i < n and lines[i].startswith("\\"):
         current.raw_lines.append(lines[i])
+        no_newline()
         i += 1
     current.hunks.append(
         _ParsedHunk(
@@ -1037,12 +1052,12 @@ def _rebuild_texts_from_hunks(hunks: list[_ParsedHunk]) -> tuple[str, str]:
             prev_old_next = prev.old_start + (prev.old_count if prev.old_count > 0 else 1)
             prev_new_next = prev.new_start + (prev.new_count if prev.new_count > 0 else 1)
             if hunk.old_start > prev_old_next or hunk.new_start > prev_new_next:
-                old_lines.append("...")
-                new_lines.append("...")
+                old_lines.append("...\n")
+                new_lines.append("...\n")
         old_lines.extend(hunk.old_lines)
         new_lines.extend(hunk.new_lines)
         prev = hunk
-    return "\n".join(old_lines), "\n".join(new_lines)
+    return "".join(old_lines), "".join(new_lines)
 
 
 def _path_matches(candidate: str, patch_path: str) -> bool:

@@ -963,8 +963,8 @@ def test_tool_call_upsert_patch_semantics_diff_and_content_chunks() -> None:
     assert content_c2[1] == {
         "type": "diff",
         "path": "/a.py",
-        "oldText": "x",
-        "newText": "y",
+        "oldText": "x\n",
+        "newText": "y\n",
     }
 
     # 5. Patch with null content/locations/status -> clears content & locations, resets status
@@ -1286,6 +1286,7 @@ def test_diff_git_patch_modify_single_adjacent_and_non_adjacent_hunks() -> None:
         {
             "type": "diff",
             "path": "/repo/src/app.py",
+            # The patch ends with "\\ No newline at end of file": z has none
             "oldText": "a\nb\nc\n...\nx\ny\nz",
             "newText": "a\nB\nc\n...\nx\nY\nz",
         }
@@ -1318,8 +1319,8 @@ def test_diff_git_patch_modify_single_adjacent_and_non_adjacent_hunks() -> None:
         {
             "type": "diff",
             "path": "/repo/src/adj.py",
-            "oldText": "a\nb\nc\nd",
-            "newText": "A\nb\nc\nD",
+            "oldText": "a\nb\nc\nd\n",
+            "newText": "A\nb\nc\nD\n",
         }
     ]
 
@@ -1341,8 +1342,8 @@ def test_diff_git_patch_modify_single_adjacent_and_non_adjacent_hunks() -> None:
         {
             "type": "diff",
             "path": "/repo/doc.md",
-            "oldText": "# Title\n---\nEnd",
-            "newText": "# Title\n+++\nEnd",
+            "oldText": "# Title\n---\nEnd\n",
+            "newText": "# Title\n+++\nEnd\n",
         }
     ]
 
@@ -1421,8 +1422,8 @@ def test_diff_git_patch_add_delete_move_copy_and_multi_file() -> None:
         "tc-multi",
     )
     assert multi == [
-        {"type": "diff", "path": "/repo/new.py", "oldText": None, "newText": "hello\nworld"},
-        {"type": "diff", "path": "/repo/old.py", "oldText": "gone1\ngone2", "newText": ""},
+        {"type": "diff", "path": "/repo/new.py", "oldText": None, "newText": "hello\nworld\n"},
+        {"type": "diff", "path": "/repo/old.py", "oldText": "gone1\ngone2\n", "newText": ""},
         {
             "type": "content",
             "content": {"type": "text", "text": "Moved /repo/a.py -> /repo/b.py"},
@@ -1430,14 +1431,14 @@ def test_diff_git_patch_add_delete_move_copy_and_multi_file() -> None:
         {
             "type": "diff",
             "path": "/repo/b.py",
-            "oldText": "keep\nold_val",
-            "newText": "keep\nnew_val",
+            "oldText": "keep\nold_val\n",
+            "newText": "keep\nnew_val\n",
         },
         {
             "type": "content",
             "content": {"type": "text", "text": "Copied /repo/src.py -> /repo/dst.py"},
         },
-        {"type": "diff", "path": "/repo/dst.py", "oldText": "x", "newText": "y"},
+        {"type": "diff", "path": "/repo/dst.py", "oldText": "x\n", "newText": "y\n"},
     ]
 
     # Empty new file & empty deleted file & quoted path with spaces
@@ -1569,8 +1570,8 @@ def test_diff_fallbacks_to_text_for_binary_unknown_format_and_unparseable() -> N
     assert out_mixed[1] == {
         "type": "diff",
         "path": "/repo/a.py",
-        "oldText": "old",
-        "newText": "new",
+        "oldText": "old\n",
+        "newText": "new\n",
     }
 
 
@@ -2946,8 +2947,8 @@ async def test_e2e_routed_v2_agent_delivers_v1_diff_notices_compaction_and_subag
         diff_item = edit_starts[0].content[0]
         assert isinstance(diff_item, V1FileEditToolCallContent)
         assert diff_item.path == "/work/main.py"
-        assert diff_item.old_text == "import os\nDEBUG = False\n\n...\nreturn 1\n# end"
-        assert diff_item.new_text == "import os\nDEBUG = True\n\n...\nreturn 0\n# end"
+        assert diff_item.old_text == "import os\nDEBUG = False\n\n...\nreturn 1\n# end\n"
+        assert diff_item.new_text == "import os\nDEBUG = True\n\n...\nreturn 0\n# end\n"
 
         # Notice, compaction, and unlinked child text arrived as V1AgentMessageChunk
         msg_text = "".join(
