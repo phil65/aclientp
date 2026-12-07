@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 
 TIMEOUT = 3.0
+SPAWN_TIMEOUT = 30.0
+"""Steps that start a Python subprocess (imports aclientp first): only a guard against
+hangs, generous so a busy machine does not fail them (6 s seen under load)."""
 
 SUBPROCESS_AGENT = """
 import asyncio
@@ -118,12 +121,12 @@ async def test_spawn_stdio_connection_runs_full_acp_session() -> None:
     ):
         assert isinstance(conn, StdioRpcConnection)
         init = await asyncio.wait_for(
-            conn.request_object("initialize", {"protocolVersion": 1}), TIMEOUT
+            conn.request_object("initialize", {"protocolVersion": 1}), SPAWN_TIMEOUT
         )
         assert init["protocolVersion"] == 1
 
         session = await asyncio.wait_for(
-            conn.request_object("session/new", {"cwd": "/tmp", "mcpServers": []}), TIMEOUT
+            conn.request_object("session/new", {"cwd": "/tmp", "mcpServers": []}), SPAWN_TIMEOUT
         )
         session_id = session["sessionId"]
 
@@ -135,7 +138,7 @@ async def test_spawn_stdio_connection_runs_full_acp_session() -> None:
                     "prompt": [{"type": "text", "text": "hello stdiorpc"}],
                 },
             ),
-            TIMEOUT,
+            SPAWN_TIMEOUT,
         )
         assert prompt["stopReason"] == "end_turn"
         assert conn.channel.stats.frames_in >= 3
@@ -154,7 +157,7 @@ async def test_spawn_stdio_connection_with_observers_uses_connection() -> None:
     ) as (conn, _process):
         assert isinstance(conn, Connection)
         init = await asyncio.wait_for(
-            conn.request_object("initialize", {"protocolVersion": 1}), TIMEOUT
+            conn.request_object("initialize", {"protocolVersion": 1}), SPAWN_TIMEOUT
         )
         assert init["protocolVersion"] == 1
         assert any(ev.direction == "outgoing" for ev in events)
