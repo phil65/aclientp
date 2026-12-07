@@ -21,12 +21,6 @@ verified and fixed on main (2026-12-06; see the commits after `c312f21`).
 
 ---
 
-## Upstream (anyenv)
-
-- **`ProcessManager.wait_for_exit()` after `kill_process()` raises `CancelledError`**: `kill_process()` cancels the output task but leaves it in `_output_tasks`; `wait_for_exit()` then awaits the cancelled task. `HeadlessACPClient` passes this through for `terminal/kill` followed by `terminal/wait_for_exit`. Fix belongs in anyenv (drop the task after cancelling it, or suppress the cancellation in `wait_for_exit()`).
-
----
-
 ## Reviewed, kept as is
 
 - **v1 `RequestPermissionOutcome` / `ToolCallContent` are undiscriminated unions with defaulted tags** (`src/aclientp/schema/tool_call.py`): checked: tagged input always resolves to the right variant (a wrong literal fails the others); untagged input resolves sensibly (`{"optionId": ...}` → selected, `{}` → cancelled). Strict discrimination would reject inputs the lenient v1 parsing accepts today.
