@@ -26,6 +26,8 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
     - ``state_update`` (``running``, ``requires_action``, ``unknown``, custom
       states, and ``idle`` when no v1 prompt is held for the session)
     - ``replay_complete``
+    - ``user_message`` / ``user_message_chunk`` outside a ``session/load`` replay: a v2
+      agent echoes every inserted prompt, a v1 client shows its own prompts itself
     - ``plan_update`` with non-``"items"`` plans (e.g. ``markdown``) and
       ``plan_removed``
     - ``subagent_update`` (folded into the parent tool call's title; update
@@ -319,6 +321,8 @@ class _SessionState:
     terminal_tool_calls: dict[str, set[str]] = field(default_factory=dict)
     compactions: dict[str, str] = field(default_factory=dict)
     streamed_message_ids: set[str] = field(default_factory=set)
+    loads: int = 0
+    """``session/load`` requests in flight: only their replay carries user messages to v1."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -1547,6 +1551,8 @@ class _V1AdapterBridge:
                     method="session/load",
                     session_id=sid if isinstance(sid, str) else None,
                 )
+                if isinstance(sid, str):
+                    self._get_session(sid).loads += 1
                 v2_params = _translate_session_setup_params_to_v2(
                     params, add_replay_from_start=True
                 )
@@ -1673,6 +1679,13 @@ class _V1AdapterBridge:
 
         has_error = "error" in msg and msg["error"] is not None
         out: list[bytes] = [raw_frame]
+        if (
+            isinstance(req, _InFlightSessionSetup)
+            and req.method == "session/load"
+            and req.session_id is not None
+        ):
+            session = self._get_session(req.session_id)
+            session.loads = max(0, session.loads - 1)
 
         match req:
             case _InFlightInitialize(is_v1=is_v1):
@@ -1883,6 +1896,11 @@ class _V1AdapterBridge:
         frames: list[bytes] = []
 
         match kind:
+            case "user_message_chunk" | "user_message" if session.loads == 0:
+                # A v2 agent reports every inserted prompt as a user message, the client's
+                # own included; a v1 client shows its prompts itself and gets user messages
+                # only from a session/load replay (a v1 connection has one client).
+                frames = []
             case "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk":
                 frames = self._translate_chunk_update(session_id, session, update)
             case "agent_message" | "agent_thought" | "user_message":

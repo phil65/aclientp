@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `v1_adapter`: a v2 agent's `user_message` / `user_message_chunk` reaches a v1 client only
+  during a `session/load` replay. v2 agents echo every inserted prompt (the v2 prompt
+  lifecycle, and prompt delivery below); a v1 client shows its own prompts itself, so
+  the echo appeared twice.
 - v2 prompt delivery (**unstable**, upcoming upstream #1261): `PromptRequest.delivery`
   (`"steer"` inserts the message into the running turn at the next safe point, `"queue"`
   holds it for a new turn after `idle`; a closed enum, so another value is `-32602`) and

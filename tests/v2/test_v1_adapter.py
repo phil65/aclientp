@@ -2980,3 +2980,65 @@ async def test_e2e_routed_v2_agent_delivers_v1_diff_notices_compaction_and_subag
     finally:
         await client_conn.close()
         await routed.close()
+
+
+# --- user messages: only a session/load replay carries them to v1 ------------------
+
+
+def _user_message(session_id: str, text: str, message_id: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "user_message",
+                "messageId": message_id,
+                "content": [{"type": "text", "text": text}],
+            },
+        },
+    }
+
+
+def test_live_user_message_echo_is_dropped_but_load_replay_keeps_it() -> None:
+    """A v2 agent echoes each inserted prompt; v1 clients show their own prompts."""
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    live = _user_message("s1", "my prompt", "m1")
+    assert bridge.handle_outgoing(live, _encode(live)) == []
+
+    load = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    to_agent, _ = bridge.handle_incoming(load, _encode(load))
+    assert _decode(to_agent)[0]["method"] == "session/resume"
+    replayed = _user_message("s1", "earlier prompt", "m0")
+    frames = _decode(bridge.handle_outgoing(replayed, _encode(replayed)))
+    assert frames[0]["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+    assert frames[0]["params"]["update"]["content"]["text"] == "earlier prompt"
+
+    response = {"jsonrpc": "2.0", "id": 50, "result": {}}
+    bridge.handle_outgoing(response, _encode(response))
+    after = _user_message("s1", "next prompt", "m2")
+    assert bridge.handle_outgoing(after, _encode(after)) == []
+
+
+def test_failed_load_ends_the_replay_window() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    load = {
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    bridge.handle_incoming(load, _encode(load))
+    error = {"jsonrpc": "2.0", "id": 51, "error": {"code": -32002, "message": "not found"}}
+    bridge.handle_outgoing(error, _encode(error))
+
+    live = _user_message("s1", "my prompt", "m1")
+    assert bridge.handle_outgoing(live, _encode(live)) == []
