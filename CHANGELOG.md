@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- v2 prompt delivery (**unstable**, upcoming upstream #1261): `PromptRequest.delivery`
+  (`"steer"` inserts the message into the running turn at the next safe point, `"queue"`
+  holds it for a new turn after `idle`; a closed enum, so another value is `-32602`) and
+  `PromptCapabilities.delivery` (`PromptDeliveryCapabilities` with `steer` / `queue`).
 - New `aclientp.v1_adapter` (re-exported as `wrap_v1_client` from `aclientp`):
   bidirectional ACP v1 <-> v2 byte-stream adapter for the agent side so an ACP v2 agent
   (`aclientp.v2.agent`) can transparently serve ACP v1 clients without a separate v1

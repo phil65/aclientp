@@ -27,6 +27,11 @@ from aclientp.schema.v2.common import (  # noqa: TC001
 from aclientp.schema.v2.content import ContentBlock  # noqa: TC001
 
 
+type PromptDelivery = Literal["steer", "queue"]
+"""**UNSTABLE** (upcoming upstream #1261): delivery of a prompt sent while the agent works.
+Closed on purpose: the agent acts on it, so an unknown value is an error, not a fallback."""
+
+
 class PromptRequest(AnnotatedObject):
     """Parameters of ``session/prompt``: a user message for the session.
 
@@ -46,6 +51,14 @@ class PromptRequest(AnnotatedObject):
     Omitted and ``None`` mean no key. Agents that advertise ``capabilities.session`` MUST
     support it: a retry with a recorded key returns the original ``message_id`` without
     inserting another message (see :class:`aclientp.v2.idempotency.IdempotencyStore`)."""
+
+    delivery: PromptDelivery | MISSING | None = MISSING
+    """**UNSTABLE** (upcoming upstream #1261): what happens to the message while the agent
+    is working. ``steer`` inserts it into the current turn at the next safe point; ``queue``
+    holds it until the turn ends and starts a new turn with it. Omitted and ``None`` keep
+    the agent's own behaviour. Only values the agent advertises in
+    ``PromptCapabilities.delivery`` may be sent; another value fails validation
+    (``-32602``)."""
 
 
 class PromptResponse(AnnotatedObject):

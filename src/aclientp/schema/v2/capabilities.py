@@ -157,6 +157,27 @@ class PromptSkillCapabilities(AnnotatedObject):
     """Agent supports ``skill`` content blocks at any position in a prompt."""
 
 
+class PromptDeliverySteerCapabilities(AnnotatedObject):
+    """**UNSTABLE** (upcoming upstream #1261): the agent accepts ``delivery: "steer"``."""
+
+
+class PromptDeliveryQueueCapabilities(AnnotatedObject):
+    """**UNSTABLE** (upcoming upstream #1261): the agent accepts ``delivery: "queue"``."""
+
+
+class PromptDeliveryCapabilities(AnnotatedObject):
+    """**UNSTABLE** (upcoming upstream #1261): ``delivery`` values the agent supports.
+
+    Omitted and ``None`` mean unsupported, for the object and for each value.
+    """
+
+    steer: DefaultOnError[PromptDeliverySteerCapabilities | MISSING | None] = MISSING
+    """Insert the message into the current turn at the next safe point."""
+
+    queue: DefaultOnError[PromptDeliveryQueueCapabilities | MISSING | None] = MISSING
+    """Hold the message until the turn ends, then start a new turn with it."""
+
+
 class PromptCapabilities(AnnotatedObject):
     """Prompt capabilities supported by the agent in ``session/prompt`` requests."""
 
@@ -171,6 +192,9 @@ class PromptCapabilities(AnnotatedObject):
 
     skill: DefaultOnError[PromptSkillCapabilities | MISSING | None] = MISSING
     """Agent supports ``skill`` content blocks."""
+
+    delivery: DefaultOnError[PromptDeliveryCapabilities | MISSING | None] = MISSING
+    """**UNSTABLE** (upcoming upstream #1261): ``delivery`` values of ``session/prompt``."""
 
 
 class McpStdioCapabilities(AnnotatedObject):

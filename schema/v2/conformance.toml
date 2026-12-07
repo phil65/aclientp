@@ -23,6 +23,8 @@ check_constraints = true
 "extra-field:ClientRequest.jsonrpc" = "upstream adds jsonrpc at the top level of the schema, not per envelope"
 "extra-field:ProxyNotification.jsonrpc" = "upstream adds jsonrpc at the top level of the schema, not per envelope"
 "extra-field:ProxyRequest.jsonrpc" = "upstream adds jsonrpc at the top level of the schema, not per envelope"
+"extra-field:PromptCapabilities.delivery" = "upcoming upstream #1261 (steer / queue prompts while the agent works), unstable"
+"extra-field:PromptRequest.delivery" = "upcoming upstream #1261 (steer / queue prompts while the agent works), unstable"
 
 # Found by the `not` / `if`-`then` probes (behaviour, not fields).
 "conditional:Error.code->data" = "Error is also read from peers: a -32022 without data stays readable instead of failing the whole message"
