@@ -84,9 +84,10 @@ async def test_routed_serves_v1_to_a_v1_client() -> None:
     assert reply["result"]["protocolVersion"] == 1
 
 
-async def test_v2_only_rejects_a_v1_client() -> None:
+async def test_v2_only_serves_a_v1_client_via_adapter() -> None:
     reply = await _serve_and_initialize(1, v1=False, v2=True)
-    assert reply["error"]["code"] == -32022
+    assert reply["result"]["protocolVersion"] == 1
+    assert reply["result"]["agentInfo"]["name"] == "test"
 
 
 async def test_routed_connection_writes_the_debug_file(tmp_path: Path) -> None:

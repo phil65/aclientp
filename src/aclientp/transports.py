@@ -210,7 +210,8 @@ async def serve(
     With only ``agent``, every client is served by that v1 agent. With ``v2_agent``,
     each client connection is routed on ``initialize``
     (:class:`~aclientp.router.RoutedAgentConnection`): clients asking for v2 or later
-    get the v2 agent, others the v1 agent (if given).
+    get the v2 agent, and v1 clients get the v1 agent if given or the v2 agent through
+    :func:`~aclientp.v1_adapter.wrap_v1_client` when only ``v2_agent`` is configured.
 
     Args:
         agent: The v1 agent, or a factory that takes an AgentSideConnection and

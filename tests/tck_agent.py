@@ -45,6 +45,9 @@ from aclientp.schema.v2 import (
     JsonValue,
     ListSessionsRequest as V2ListSessionsRequest,
     ListSessionsResponse as V2ListSessionsResponse,
+    McpCapabilities as V2McpCapabilities,
+    McpServerStdio as V2McpServerStdio,
+    McpStdioCapabilities as V2McpStdioCapabilities,
     NewSessionRequest as V2NewSessionRequest,
     NewSessionResponse as V2NewSessionResponse,
     PromptRequest as V2PromptRequest,
@@ -161,12 +164,16 @@ class V2TckAgent(V2Agent):
         return V2InitializeResponse(
             protocol_version=2,
             info=V2Implementation(name="aclientp-tck", version="1.0"),
-            capabilities=V2AgentCapabilities(session=V2SessionCapabilities()),
+            capabilities=V2AgentCapabilities(
+                session=V2SessionCapabilities(mcp=V2McpCapabilities(stdio=V2McpStdioCapabilities()))
+            ),
         )
 
     async def new_session(self, params: V2NewSessionRequest) -> V2NewSessionResponse:
         _assert_absolute_cwd(params.cwd)
-        if params.mcp_servers not in (None, MISSING) and params.mcp_servers:
+        if params.mcp_servers not in (None, MISSING) and any(
+            not isinstance(server, V2McpServerStdio) for server in params.mcp_servers
+        ):
             raise RequestError.invalid_params({"mcpServers": "unsupported transport"})
         session_id = f"v2-{uuid.uuid4().hex[:12]}"
         self._sessions[session_id] = _V2Session(session_id=session_id, cwd=params.cwd)
@@ -174,7 +181,9 @@ class V2TckAgent(V2Agent):
 
     async def resume_session(self, params: V2ResumeSessionRequest) -> V2ResumeSessionResponse:
         _assert_absolute_cwd(params.cwd)
-        if params.mcp_servers not in (None, MISSING) and params.mcp_servers:
+        if params.mcp_servers not in (None, MISSING) and any(
+            not isinstance(server, V2McpServerStdio) for server in params.mcp_servers
+        ):
             raise RequestError.invalid_params({"mcpServers": "unsupported transport"})
         session = self._sessions.get(params.session_id)
         if session is None:
@@ -331,7 +340,8 @@ def main() -> None:
     os.environ.setdefault("LOGFIRE_IGNORE_NO_CONFIG", "1")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
-    asyncio.run(serve(lambda conn: V1TckAgent(conn), v2_agent=lambda conn: V2TckAgent(conn)))
+    v1_factory = None if "--v2-only" in sys.argv[1:] else (lambda conn: V1TckAgent(conn))
+    asyncio.run(serve(v1_factory, v2_agent=lambda conn: V2TckAgent(conn)))
 
 
 if __name__ == "__main__":

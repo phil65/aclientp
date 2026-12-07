@@ -289,14 +289,19 @@ async def test_router_rejects_requests_before_initialize(
     assert reply["error"]["code"] == -32600
 
 
-async def test_v2_only_router_rejects_v1() -> None:
+async def test_v2_only_router_serves_v1_via_adapter() -> None:
     writer, reader, peer = make_streams()
     conn = RoutedAgentConnection(writer, reader, v2=EchoAgent)
-    await peer.send(_init(1, version=1))
+    params = {"protocolVersion": 1, "clientCapabilities": {}}
+    await peer.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params})
 
     reply = await peer.receive()
 
-    assert reply["error"]["code"] == -32022
+    assert reply["result"]["protocolVersion"] == 1
+    assert reply["result"]["agentInfo"]["name"] == "test"
+    assert conn.protocol_version == 1
+    assert conn.v2_side is not None
+    assert conn.v1_side is None
     await conn.close()
 
 

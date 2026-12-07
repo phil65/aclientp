@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New `aclientp.v1_adapter` (re-exported as `wrap_v1_client` from `aclientp`):
+  bidirectional ACP v1 <-> v2 byte-stream adapter for the agent side so an ACP v2 agent
+  (`aclientp.v2.agent`) can transparently serve ACP v1 clients without a separate v1
+  implementation, switching to pass-through for v2 clients. `RoutedAgentConnection` (and
+  `serve(v2_agent=...)`) now serves v1 clients through this adapter whenever only a v2
+  agent is configured (keeping the explicit v1 agent path unchanged when one is given).
+  See "Serving v1 clients from a v2 agent" in the README.
 - New `aclientp.v1_compat` (re-exported as `wrap_v1_compat` and `is_v1_initialize_result`
   from `aclientp`): bidirectional ACP v1 <-> v2 byte-stream adapter so a v2
   `ClientSideConnection` can transparently drive v1 agents over any transport (stdio,

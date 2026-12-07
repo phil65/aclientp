@@ -164,6 +164,43 @@ The wrapper inspects the agent's `initialize` response (`is_v1_initialize_result
   calls and diffs, `session/request_permission`, and `session/prompt` completion synthesized
   as v2 `state_update` (`running` -> `idle` with `stopReason`/`usage` or `error`).
 
+### Serving v1 clients from a v2 agent
+
+An agent written against ACP v2 (`aclientp.v2.agent`) can also serve ACP v1 clients
+(such as Zed) without a separate v1 implementation. Pass only `v2` to
+`RoutedAgentConnection` (or `v2_agent` to `serve()`), or wrap a v2
+`AgentSideConnection`'s `(writer, reader)` streams directly with `wrap_v1_client`:
+
+```python
+from aclientp import serve, wrap_v1_client
+from aclientp.v2.agent import AgentSideConnection
+
+# Via serve() / RoutedAgentConnection (v2-only serves v2 natively and v1 through the adapter)
+await serve(v2_agent=MyV2Agent)
+
+# Or directly around a v2 AgentSideConnection's byte streams
+conn = AgentSideConnection(MyV2Agent, *wrap_v1_client(writer, reader))
+```
+
+The wrapper inspects the client's `initialize` request:
+
+- **Real v2 clients** (`protocolVersion >= 2`) switch both streams to zero-overhead
+  pass-through once `initialize` succeeds.
+- **v1 clients** (`protocolVersion < 2`, including legacy date strings) are translated in
+  both directions on raw JSON dicts: capabilities (`loadSession`, `promptCapabilities`,
+  `mcpCapabilities` incl. `acp`, `sessionCapabilities`, `authMethods`), stdio `mcpServers`,
+  `configOptions` with synthesized v1 `modes` and `session/set_mode` / `current_mode_update`,
+  `session/load` mapped to `session/resume` with `replayFrom: {"type": "start"}`,
+  held `session/prompt` answered on `state_update: idle` (every prompt the agent accepted:
+  steered or queued alike), `tool_call` / `tool_call_update` upserts and accumulated
+  `tool_call_content_chunk`, `plan_update` -> `plan`, agent-owned terminals rendered as
+  text content on the referencing tool call, child subagent sessions folded into their
+  parent tool call, `session/request_permission` (tool calls and commands), `mcp/message`,
+  and elicitation.
+
+When `RoutedAgentConnection` is given both `v1` and `v2`, the explicit `v1` agent handles
+v1 clients unchanged.
+
 ### Remote agents over Streamable HTTP (experimental)
 
 `connect_remote_transport` is the client side of ACP's remote transports (the

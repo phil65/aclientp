@@ -3,9 +3,10 @@
 The router owns the connection until a valid ``initialize`` request arrives. Before
 that, notifications are ignored, other requests get ``-32600``, and a JSON-RPC batch
 gets a single ``-32600``. ``initialize`` selects the highest configured version at or
-below the requested one (v1-only endpoints keep the legacy fallback to v1); the
-selected implementation then handles ``initialize`` and every later message. A
-connection is never re-routed.
+below the requested one (v1-only endpoints keep the legacy fallback to v1; v2-only
+endpoints serve v1 clients through :mod:`aclientp.v1_adapter`); the selected
+implementation then handles ``initialize`` and every later message. A connection is
+never re-routed.
 
 Mirrors ``AgentProtocolRouter`` of the pinned TypeScript SDK
 (``schema/references.toml``).
@@ -19,6 +20,7 @@ from aclientp.exceptions import RequestError
 from aclientp.schema import InitializeRequest as V1InitializeRequest
 from aclientp.schema.lenient import coerce_protocol_version, is_protocol_version
 from aclientp.task import DebuggingMessageStateStore
+from aclientp.v1_adapter import _V1AdapterBridge, _wrap_v1_client_with_bridge
 from aclientp.v2.agent import AgentSideConnection as V2AgentSideConnection, parse_initialize
 
 
@@ -61,10 +63,14 @@ class RoutedAgentConnection:
         self._v1 = v1
         self._v2 = v2
         self._target: MethodHandler | None = None
-        self.protocol_version: int | None = None
-        """The selected protocol version; ``None`` until ``initialize`` arrived."""
+        self._protocol_version: int | None = None
         self.v1_side: V1AgentSideConnection | None = None
         self.v2_side: V2AgentSideConnection | None = None
+        self._v1_adapter_bridge: _V1AdapterBridge | None = None
+        if v1 is None and v2 is not None:
+            input_stream, output_stream, self._v1_adapter_bridge = _wrap_v1_client_with_bridge(
+                input_stream, output_stream
+            )
         store = DebuggingMessageStateStore(debug_file=debug_file) if debug_file else None
         self._conn = Connection(
             self._route,
@@ -74,6 +80,13 @@ class RoutedAgentConnection:
             observers=observers,
             reject_batches=True,
         )
+
+    @property
+    def protocol_version(self) -> int | None:
+        """The selected protocol version; ``None`` until ``initialize`` arrived."""
+        if self._v1_adapter_bridge is not None and self._v1_adapter_bridge.mode == "v1":
+            return 1
+        return self._protocol_version
 
     @property
     def connection(self) -> Connection:
@@ -107,13 +120,13 @@ class RoutedAgentConnection:
     def _select(self, requested: int) -> MethodHandler:
         if self._v2 is not None and self._uses_v2(requested):
             side = V2AgentSideConnection.on_connection(self._conn, self._v2)
-            self.v2_side, self.protocol_version = side, side.PROTOCOL_VERSION
+            self.v2_side, self._protocol_version = side, side.PROTOCOL_VERSION
             return side.handle
         if self._v1 is not None:
             # v1 negotiates down itself; keep v1's handling of batches (skipped).
             self._conn.reject_batches = False
             self.v1_side, handler = V1AgentSideConnection.on_connection(self._conn, self._v1)
-            self.protocol_version = 1
+            self._protocol_version = 1
             return handler
         supported = [V2AgentSideConnection.PROTOCOL_VERSION]
         raise RequestError.unsupported_protocol_version(requested, supported)

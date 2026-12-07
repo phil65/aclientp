@@ -1,0 +1,2095 @@
+"""Tests for agent-side ACP v1 adapter (``aclientp.v1_adapter``)."""
+
+import asyncio
+import base64
+from typing import Any
+
+import anyenv
+import anyio
+import pytest
+
+from aclientp import (
+    Client as V1Client,
+    ClientSideConnection as V1ClientSideConnection,
+    RequestError,
+    wrap_v1_client,
+)
+from aclientp.agent.implementations.testing import TestAgent as V1TestAgent
+from aclientp.router import RoutedAgentConnection
+from aclientp.schema import (
+    AgentMessageChunk as V1AgentMessageChunk,
+    AvailableCommandsUpdate as V1AvailableCommandsUpdate,
+    CancelNotification as V1CancelNotification,
+    ClientCapabilities as V1ClientCapabilities,
+    CloseSessionRequest as V1CloseSessionRequest,
+    ConfigOptionUpdate as V1ConfigOptionUpdate,
+    ContentToolCallContent as V1ContentToolCallContent,
+    CurrentModeUpdate as V1CurrentModeUpdate,
+    ElicitationCapabilities as V1ElicitationCapabilities,
+    ElicitationFormCapabilities as V1ElicitationFormCapabilities,
+    ElicitationRequest as V1ElicitationRequest,
+    ElicitationResponse as V1ElicitationResponse,
+    Implementation as V1Implementation,
+    InitializeRequest as V1InitializeRequest,
+    ListSessionsRequest as V1ListSessionsRequest,
+    LoadSessionRequest as V1LoadSessionRequest,
+    NewSessionRequest as V1NewSessionRequest,
+    PromptRequest as V1PromptRequest,
+    RequestPermissionRequest as V1RequestPermissionRequest,
+    RequestPermissionResponse as V1RequestPermissionResponse,
+    SessionNotification as V1SessionNotification,
+    SetSessionConfigOptionRequest as V1SetConfigOptionRequest,
+    SetSessionModeRequest as V1SetSessionModeRequest,
+    StdioMcpServer as V1StdioMcpServer,
+    TextContentBlock as V1TextContentBlock,
+    ToolCallProgress as V1ToolCallProgress,
+    ToolCallStart as V1ToolCallStart,
+)
+from aclientp.schema.v2 import (
+    AcceptElicitationResponse,
+    AgentCapabilities as V2AgentCapabilities,
+    AgentMessageChunk as V2AgentMessageChunk,
+    AuthMethodAgent as V2AuthMethodAgent,
+    AuthMethodTerminal as V2AuthMethodTerminal,
+    BooleanSessionConfigOption as V2BooleanConfigOption,
+    CancelSessionNotification as V2CancelNotification,
+    CloseSessionRequest as V2CloseSessionRequest,
+    CloseSessionResponse as V2CloseSessionResponse,
+    Command as V2Command,
+    CommandPermissionSubject as V2CommandPermissionSubject,
+    ConfigOptionUpdate as V2ConfigOptionUpdate,
+    Content as V2ToolCallContent,
+    ElicitationSchema as V2ElicitationSchema,
+    EnvVariable as V2EnvVariable,
+    FormElicitationRequest as V2FormElicitationRequest,
+    IdleStateSessionUpdate as V2IdleStateUpdate,
+    Implementation as V2Implementation,
+    InitializeRequest as V2InitializeRequest,
+    InitializeResponse as V2InitializeResponse,
+    ListSessionsRequest as V2ListSessionsRequest,
+    ListSessionsResponse as V2ListSessionsResponse,
+    McpAcpCapabilities as V2McpAcpCapabilities,
+    McpCapabilities as V2McpCapabilities,
+    McpHttpCapabilities as V2McpHttpCapabilities,
+    NewSessionRequest as V2NewSessionRequest,
+    NewSessionResponse as V2NewSessionResponse,
+    PermissionOption as V2PermissionOption,
+    PromptCapabilities as V2PromptCapabilities,
+    PromptImageCapabilities as V2PromptImageCapabilities,
+    PromptRequest as V2PromptRequest,
+    PromptResponse as V2PromptResponse,
+    ReplayComplete as V2ReplayComplete,
+    ReplayFromStart as V2ReplayFromStart,
+    RequestPermissionRequest as V2RequestPermissionRequest,
+    ResumeSessionRequest as V2ResumeSessionRequest,
+    ResumeSessionResponse as V2ResumeSessionResponse,
+    RunningStateSessionUpdate as V2RunningStateUpdate,
+    SelectedPermissionOutcome as V2SelectedPermissionOutcome,
+    SelectSessionConfigOption as V2SelectConfigOption,
+    SessionCapabilities as V2SessionCapabilities,
+    SessionConfigSelectOption as V2SelectOption,
+    SessionForkCapabilities as V2SessionForkCapabilities,
+    SessionInfo as V2SessionInfo,
+    SessionReference as V2SessionReference,
+    SetConfigOptionIdRequest as V2SetConfigOptionIdRequest,
+    SetSessionConfigOptionRequest as V2SetConfigOptionRequest,
+    SetSessionConfigOptionResponse as V2SetConfigOptionResponse,
+    StringPropertySchema as V2StringPropertySchema,
+    SubagentUpdate as V2SubagentUpdate,
+    Terminal as V2TerminalContent,
+    TerminalExitStatus as V2TerminalExitStatus,
+    TerminalOutputChunk as V2TerminalOutputChunk,
+    TerminalUpdate as V2TerminalUpdate,
+    TextCommandInput as V2TextCommandInput,
+    TextContent as V2TextContent,
+    ToolCallContentChunk as V2ToolCallContentChunk,
+    ToolCallPermissionSubject as V2ToolCallPermissionSubject,
+    ToolCallSessionUpdate as V2ToolCallSessionUpdate,
+    ToolCallUpdate as V2ToolCallUpdate,
+    UpdateSessionNotification as V2UpdateNotification,
+    Usage as V2Usage,
+    UserMessage as V2UserMessage,
+)
+from aclientp.v1_adapter import _V1AdapterBridge
+from aclientp.v2.agent import (
+    Agent as V2Agent,
+    AgentSideConnection as V2AgentSideConnection,
+)
+from aclientp.v2.client import (
+    Client as V2Client,
+    ClientSideConnection as V2ClientSideConnection,
+)
+from tests.streams import TIMEOUT, MemoryReader, MemoryWriter, make_streams
+
+
+def _pipe() -> tuple[MemoryWriter, MemoryReader]:
+    send, receive = anyio.create_memory_object_stream[bytes](100)
+    return MemoryWriter(send), MemoryReader(receive)
+
+
+def _decode(frames: list[bytes]) -> list[dict[str, Any]]:
+    return [anyenv.load_json(frame.decode()) for frame in frames]
+
+
+def _encode(msg: dict[str, Any]) -> bytes:
+    return (anyenv.dump_json(msg) + "\n").encode()
+
+
+def _init_v1_bridge(
+    bridge: _V1AdapterBridge,
+    *,
+    client_caps: dict[str, Any] | None = None,
+    agent_result: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run v1 initialize through ``bridge`` and return (v2_req, v1_resp)."""
+    v1_req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientInfo": {"name": "zed", "version": "1.2.3"},
+            "clientCapabilities": client_caps if client_caps is not None else {},
+        },
+    }
+    to_agent, to_client = bridge.handle_incoming(v1_req, _encode(v1_req))
+    assert to_client == []
+    assert len(to_agent) == 1
+    v2_req = _decode(to_agent)[0]
+
+    v2_resp: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": agent_result
+        if agent_result is not None
+        else {
+            "protocolVersion": 2,
+            "info": {"name": "v2-agent", "version": "2.0.0"},
+            "capabilities": {"session": {}},
+        },
+    }
+    v1_frames = bridge.handle_outgoing(v2_resp, _encode(v2_resp))
+    assert len(v1_frames) == 1
+    return v2_req, _decode(v1_frames)[0]
+
+
+# --- Unit tests: initialize ----------------------------------------------------------
+
+
+def test_initialize_translates_request_and_response_full_capabilities() -> None:
+    bridge = _V1AdapterBridge()
+    v2_req, v1_resp = _init_v1_bridge(
+        bridge,
+        client_caps={
+            "auth": {"terminal": True},
+            "elicitation": {"form": {}, "url": {}},
+            "session": {"promptSuggestions": {"image": {}}},
+            "fs": {"readTextFile": True},
+            "terminal": True,
+        },
+        agent_result={
+            "protocolVersion": 2,
+            "info": {"name": "pool", "version": "3.0.0", "title": "AgentPool"},
+            "capabilities": {
+                "session": {
+                    "prompt": {"image": {}, "embeddedContext": {}, "skill": {}},
+                    "mcp": {"stdio": {}, "http": {}, "acp": {}},
+                    "fork": {},
+                    "delete": {},
+                    "archive": {},
+                    "status": {},
+                    "options": {},
+                    "title": {},
+                    "additionalDirectories": {},
+                    "systemPrompt": {"mode": {"override": {}}},
+                },
+                "auth": {"status": {}},
+                "providers": {},
+            },
+            "authMethods": [
+                {"type": "agent", "methodId": "oauth", "name": "OAuth", "description": "Sign in"},
+                {
+                    "type": "terminal",
+                    "methodId": "cli",
+                    "name": "CLI Login",
+                    "args": ["login"],
+                    "env": [{"name": "MODE", "value": "1"}],
+                },
+                {"type": "custom_unknown", "methodId": "x", "name": "X"},
+            ],
+        },
+    )
+
+    assert bridge.mode == "v1"
+    assert v2_req["params"] == {
+        "protocolVersion": 2,
+        "info": {"name": "zed", "version": "1.2.3"},
+        "capabilities": {
+            "auth": {"terminal": {}},
+            "elicitation": {"form": {}, "url": {}},
+            "session": {"promptSuggestions": {"image": {}}},
+        },
+    }
+    assert v1_resp["result"] == {
+        "protocolVersion": 1,
+        "agentInfo": {"name": "pool", "version": "3.0.0", "title": "AgentPool"},
+        "agentCapabilities": {
+            "loadSession": True,
+            "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
+            "mcpCapabilities": {"http": True, "sse": False, "acp": True},
+            "sessionCapabilities": {
+                "list": {},
+                "resume": {},
+                "close": {},
+                "fork": {},
+                "delete": {},
+                "archive": {},
+                "status": {},
+                "options": {},
+                "title": {},
+                "additionalDirectories": {},
+                "systemPrompt": {"mode": {"override": {}}},
+            },
+            "auth": {"status": {}, "logout": {}},
+            "providers": {},
+        },
+        "authMethods": [
+            {"id": "oauth", "name": "OAuth", "description": "Sign in"},
+            {
+                "id": "cli",
+                "name": "CLI Login",
+                "type": "terminal",
+                "args": ["login"],
+                "env": {"MODE": "1"},
+            },
+        ],
+    }
+
+
+def test_initialize_without_session_capability_sets_load_session_false() -> None:
+    bridge = _V1AdapterBridge()
+    _, v1_resp = _init_v1_bridge(
+        bridge,
+        agent_result={
+            "protocolVersion": 2,
+            "info": {"name": "minimal", "version": "0.1.0"},
+        },
+    )
+    caps = v1_resp["result"]["agentCapabilities"]
+    assert caps["loadSession"] is False
+    assert caps["sessionCapabilities"] == {}
+
+
+def test_initialize_coerces_legacy_date_string_and_missing_client_info() -> None:
+    bridge = _V1AdapterBridge()
+    v1_req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05"},
+    }
+    to_agent, _ = bridge.handle_incoming(v1_req, _encode(v1_req))
+    v2_req = _decode(to_agent)[0]
+    assert v2_req["params"] == {
+        "protocolVersion": 2,
+        "info": {"name": "client", "version": "0.0.0"},
+    }
+
+
+def test_initialize_v2_client_switches_to_passthrough_on_success() -> None:
+    bridge = _V1AdapterBridge()
+    v2_req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 2, "info": {"name": "v2-client", "version": "1.0"}},
+    }
+    raw = _encode(v2_req)
+    to_agent, _ = bridge.handle_incoming(v2_req, raw)
+    assert to_agent == [raw]
+    assert bridge.mode == "pending"
+
+    v2_resp: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"protocolVersion": 2, "info": {"name": "v2-agent", "version": "1.0"}},
+    }
+    raw_resp = _encode(v2_resp)
+    out = bridge.handle_outgoing(v2_resp, raw_resp)
+    assert out == [raw_resp]
+    assert bridge.mode == "v2"
+
+
+def test_initialize_error_does_not_lock_mode() -> None:
+    bridge = _V1AdapterBridge()
+    v1_req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 1},
+    }
+    bridge.handle_incoming(v1_req, _encode(v1_req))
+    err_resp: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32603, "message": "boom"},
+    }
+    out = bridge.handle_outgoing(err_resp, _encode(err_resp))
+    assert _decode(out)[0]["error"]["code"] == -32603
+    assert bridge.mode == "pending"
+
+
+# --- Unit tests: session setup, load, list, close, status, options, auth -------------
+
+
+def test_session_new_translates_mcp_servers_config_options_modes_and_commands() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": "/work",
+            "mcpServers": [
+                {"name": "local", "command": "/bin/mcp", "args": [], "env": []},
+                {"type": "http", "name": "remote", "url": "https://example.com", "headers": []},
+                {"type": "acp", "name": "bridge", "serverId": "srv-1"},
+            ],
+            "configOptions": [
+                {"configId": "mode", "value": "plan"},
+                {"configId": "verbose", "type": "boolean", "value": True},
+            ],
+        },
+    }
+    to_agent, _ = bridge.handle_incoming(req, _encode(req))
+    v2_req = _decode(to_agent)[0]
+    assert v2_req["params"]["mcpServers"] == [
+        {"type": "stdio", "name": "local", "command": "/bin/mcp", "args": [], "env": []},
+        {"type": "http", "name": "remote", "url": "https://example.com", "headers": []},
+        {"type": "acp", "name": "bridge", "serverId": "srv-1"},
+    ]
+    assert v2_req["params"]["configOptions"] == [
+        {"configId": "mode", "type": "id", "value": "plan"},
+        {"configId": "verbose", "type": "boolean", "value": True},
+    ]
+
+    v2_resp: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "sessionId": "s1",
+            "configOptions": [
+                {
+                    "configId": "mode_opt",
+                    "name": "Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "code",
+                    "options": [
+                        {
+                            "groupId": "g1",
+                            "name": "Standard",
+                            "options": [
+                                {"value": "code", "name": "Code", "description": "Edit code"},
+                                {"value": "plan", "name": "Plan"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "configId": "verbose",
+                    "name": "Verbose",
+                    "type": "boolean",
+                    "currentValue": True,
+                },
+                {"configId": "future", "name": "Future", "type": "slider", "currentValue": 5},
+            ],
+            "availableCommands": [
+                {
+                    "type": "command",
+                    "name": "review",
+                    "description": "Review code",
+                    "input": {"type": "text", "hint": "file"},
+                },
+                {"type": "skill", "name": "deploy", "description": "Deploy skill"},
+            ],
+        },
+    }
+    out = _decode(bridge.handle_outgoing(v2_resp, _encode(v2_resp)))
+    assert len(out) == 2
+    assert out[0]["result"] == {
+        "sessionId": "s1",
+        "configOptions": [
+            {
+                "id": "mode_opt",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "code",
+                "options": [
+                    {
+                        "group": "g1",
+                        "name": "Standard",
+                        "options": [
+                            {"value": "code", "name": "Code", "description": "Edit code"},
+                            {"value": "plan", "name": "Plan"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "verbose",
+                "name": "Verbose",
+                "type": "boolean",
+                "currentValue": True,
+            },
+        ],
+        "modes": {
+            "currentModeId": "code",
+            "availableModes": [
+                {"id": "code", "name": "Code", "description": "Edit code"},
+                {"id": "plan", "name": "Plan"},
+            ],
+        },
+    }
+    assert out[1] == {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {
+                        "name": "review",
+                        "description": "Review code",
+                        "input": {"hint": "file"},
+                    }
+                ],
+            },
+        },
+    }
+
+
+def test_session_load_maps_to_resume_with_replay_and_drops_replay_complete_and_state() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/load",
+        "params": {
+            "sessionId": "s1",
+            "cwd": "/work",
+            "mcpServers": [{"name": "t", "command": "/bin/t", "args": [], "env": []}],
+        },
+    }
+    to_agent, _ = bridge.handle_incoming(req, _encode(req))
+    v2_req = _decode(to_agent)[0]
+    assert v2_req["method"] == "session/resume"
+    assert v2_req["params"]["replayFrom"] == {"type": "start"}
+    assert v2_req["params"]["mcpServers"][0]["type"] == "stdio"
+
+    # Replayed message -> forwarded as chunk
+    replay_user = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "user_message",
+                "messageId": "m1",
+                "content": [{"type": "text", "text": "hello"}],
+            },
+        },
+    }
+    assert _decode(bridge.handle_outgoing(replay_user, _encode(replay_user))) == [
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "m1",
+                    "content": {"type": "text", "text": "hello"},
+                },
+            },
+        }
+    ]
+
+    # replay_complete & idle state_update preceding response -> dropped
+    for upd in (
+        {"sessionUpdate": "replay_complete"},
+        {"sessionUpdate": "state_update", "state": "idle"},
+    ):
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": upd},
+        }
+        assert bridge.handle_outgoing(notif, _encode(notif)) == []
+
+    # Resume response -> LoadSessionResponse (no sessionId)
+    v2_resp: dict[str, Any] = {"jsonrpc": "2.0", "id": 3, "result": {}}
+    out = _decode(bridge.handle_outgoing(v2_resp, _encode(v2_resp)))
+    assert out == [{"jsonrpc": "2.0", "id": 3, "result": {}}]
+
+
+def test_session_list_status_options_auth_and_close() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    # authenticate -> auth/login, logout -> auth/logout
+    auth_req = {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "authenticate",
+        "params": {"methodId": "oauth"},
+    }
+    assert (
+        _decode(bridge.handle_incoming(auth_req, _encode(auth_req))[0])[0]["method"] == "auth/login"
+    )
+    logout_req = {"jsonrpc": "2.0", "id": 11, "method": "logout"}
+    assert (
+        _decode(bridge.handle_incoming(logout_req, _encode(logout_req))[0])[0]["method"]
+        == "auth/logout"
+    )
+
+    # session/list drops null nextCursor and null optional fields
+    list_req = {"jsonrpc": "2.0", "id": 12, "method": "session/list", "params": {}}
+    bridge.handle_incoming(list_req, _encode(list_req))
+    list_resp = {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+            "sessions": [
+                {
+                    "sessionId": "s1",
+                    "cwd": "/work",
+                    "title": None,
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                }
+            ],
+            "nextCursor": None,
+        },
+    }
+    out_list = _decode(bridge.handle_outgoing(list_resp, _encode(list_resp)))[0]
+    assert out_list["result"] == {
+        "sessions": [{"sessionId": "s1", "cwd": "/work", "updatedAt": "2026-01-01T00:00:00Z"}]
+    }
+
+    # session/status strips v2-only state
+    st_req = {"jsonrpc": "2.0", "id": 13, "method": "session/status", "params": {"sessionId": "s1"}}
+    bridge.handle_incoming(st_req, _encode(st_req))
+    st_resp = {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "result": {"status": "open", "state": {"state": "idle"}},
+    }
+    assert _decode(bridge.handle_outgoing(st_resp, _encode(st_resp)))[0]["result"] == {
+        "status": "open"
+    }
+
+    # session/options synthesizes modes
+    opt_req = {"jsonrpc": "2.0", "id": 14, "method": "session/options", "params": {"cwd": "/work"}}
+    bridge.handle_incoming(opt_req, _encode(opt_req))
+    opt_resp = {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "result": {
+            "configOptions": [
+                {
+                    "configId": "mode",
+                    "name": "Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "ask",
+                    "options": [{"value": "ask", "name": "Ask"}],
+                }
+            ],
+            "availableCommands": [{"type": "command", "name": "a", "description": "b"}],
+        },
+    }
+    out_opt = _decode(bridge.handle_outgoing(opt_resp, _encode(opt_resp)))[0]
+    assert out_opt["result"]["modes"] == {
+        "currentModeId": "ask",
+        "availableModes": [{"id": "ask", "name": "Ask"}],
+    }
+    assert "availableCommands" not in out_opt["result"]
+
+
+# --- Unit tests: session/prompt & concurrent prompts ---------------------------------
+
+
+def test_prompt_held_until_idle_with_usage_and_errors() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    p1 = {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "session/prompt",
+        "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]},
+    }
+    to_agent, to_client = bridge.handle_incoming(p1, _encode(p1))
+    assert to_client == []
+    assert len(to_agent) == 1
+
+    # v2 ack ({messageId}) is suppressed
+    ack = {"jsonrpc": "2.0", "id": 20, "result": {"messageId": "m1"}}
+    assert bridge.handle_outgoing(ack, _encode(ack)) == []
+
+    # running & requires_action are suppressed
+    for st in ("running", "requires_action", "unknown"):
+        upd = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "state_update", "state": st}},
+        }
+        assert bridge.handle_outgoing(upd, _encode(upd)) == []
+
+    # idle answers the held prompt with stopReason and usage
+    idle = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            },
+        },
+    }
+    out = _decode(bridge.handle_outgoing(idle, _encode(idle)))
+    assert out == [
+        {
+            "jsonrpc": "2.0",
+            "id": 20,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            },
+        }
+    ]
+
+    # stopReason "error" or error object -> JSON-RPC error response
+    p2 = {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "session/prompt",
+        "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "fail"}]},
+    }
+    bridge.handle_incoming(p2, _encode(p2))
+    bridge.handle_outgoing({"jsonrpc": "2.0", "id": 21, "result": {"messageId": "m2"}}, b"")
+    idle_err = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "error",
+                "error": {"code": -32000, "message": "Rate limited", "data": {"retryAfter": 5}},
+            },
+        },
+    }
+    out_err = _decode(bridge.handle_outgoing(idle_err, _encode(idle_err)))
+    assert out_err == [
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "error": {"code": -32000, "message": "Rate limited", "data": {"retryAfter": 5}},
+        }
+    ]
+
+    # JSON-RPC error directly on v2 session/prompt -> forwarded & removed from pending
+    p3 = {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "session/prompt",
+        "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "bad"}]},
+    }
+    bridge.handle_incoming(p3, _encode(p3))
+    rpc_err = {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "error": {"code": -32602, "message": "Invalid params"},
+    }
+    assert _decode(bridge.handle_outgoing(rpc_err, _encode(rpc_err))) == [rpc_err]
+    # Later idle with no pending prompt is dropped
+    assert bridge.handle_outgoing(idle, _encode(idle)) == []
+
+
+def _v1_prompt(req_id: int, text: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/prompt",
+        "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": text}]},
+    }
+
+
+def _idle(stop_reason: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": stop_reason},
+        },
+    }
+
+
+def test_idle_answers_every_accepted_prompt_steered_or_queued() -> None:
+    """`idle` means no foreground work is left: all accepted prompts are done."""
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    for req_id, text in ((30, "first"), (31, "steered or queued")):
+        p = _v1_prompt(req_id, text)
+        to_agent, _ = bridge.handle_incoming(p, _encode(p))
+        assert len(to_agent) == 1
+        ack = {"jsonrpc": "2.0", "id": req_id, "result": {"messageId": f"m-{req_id}"}}
+        assert bridge.handle_outgoing(ack, b"") == []
+
+    idle = _idle("end_turn")
+    assert _decode(bridge.handle_outgoing(idle, _encode(idle))) == [
+        {"jsonrpc": "2.0", "id": 30, "result": {"stopReason": "end_turn"}},
+        {"jsonrpc": "2.0", "id": 31, "result": {"stopReason": "end_turn"}},
+    ]
+    assert bridge.handle_outgoing(idle, _encode(idle)) == []  # nothing held any more
+
+
+def test_prompt_not_yet_accepted_waits_for_the_next_idle() -> None:
+    """An `idle` that precedes a prompt's acceptance ends the earlier turn only."""
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    first = _v1_prompt(30, "first")
+    bridge.handle_incoming(first, _encode(first))
+    bridge.handle_outgoing({"jsonrpc": "2.0", "id": 30, "result": {"messageId": "m-30"}}, b"")
+    second = _v1_prompt(31, "second")
+    bridge.handle_incoming(second, _encode(second))
+
+    idle1 = _idle("end_turn")
+    assert _decode(bridge.handle_outgoing(idle1, _encode(idle1))) == [
+        {"jsonrpc": "2.0", "id": 30, "result": {"stopReason": "end_turn"}}
+    ]
+    bridge.handle_outgoing({"jsonrpc": "2.0", "id": 31, "result": {"messageId": "m-31"}}, b"")
+    idle2 = _idle("max_tokens")
+    assert _decode(bridge.handle_outgoing(idle2, _encode(idle2))) == [
+        {"jsonrpc": "2.0", "id": 31, "result": {"stopReason": "max_tokens"}}
+    ]
+
+
+# --- Unit tests: set_mode, set_config_option, config_option_update -------------------
+
+
+def test_set_mode_and_config_option_update_emits_current_mode_update() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    # Before any mode option is known -> -32601
+    set_mode_early = {
+        "jsonrpc": "2.0",
+        "id": 40,
+        "method": "session/set_mode",
+        "params": {"sessionId": "s1", "modeId": "plan"},
+    }
+    to_agent, to_client = bridge.handle_incoming(set_mode_early, _encode(set_mode_early))
+    assert to_agent == []
+    assert _decode(to_client)[0]["error"]["code"] == -32601
+
+    # config_option_update announces mode option -> also emits current_mode_update
+    cfg_upd = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "configId": "agent_mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "code",
+                        "options": [
+                            {"value": "code", "name": "Code"},
+                            {"value": "plan", "name": "Plan"},
+                        ],
+                    }
+                ],
+            },
+        },
+    }
+    out = _decode(bridge.handle_outgoing(cfg_upd, _encode(cfg_upd)))
+    assert len(out) == 2
+    assert out[0]["params"]["update"]["sessionUpdate"] == "config_option_update"
+    assert out[0]["params"]["update"]["configOptions"][0]["id"] == "agent_mode"
+    assert out[1]["params"]["update"] == {
+        "sessionUpdate": "current_mode_update",
+        "currentModeId": "code",
+    }
+
+    # session/set_mode now translates to session/set_config_option on agent_mode
+    set_mode = {
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "session/set_mode",
+        "params": {"sessionId": "s1", "modeId": "plan"},
+    }
+    to_agent, to_client = bridge.handle_incoming(set_mode, _encode(set_mode))
+    assert to_client == []
+    assert _decode(to_agent)[0] == {
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": "s1",
+            "configId": "agent_mode",
+            "type": "id",
+            "value": "plan",
+        },
+    }
+    v2_set_resp = {"jsonrpc": "2.0", "id": 41, "result": {"configOptions": []}}
+    assert _decode(bridge.handle_outgoing(v2_set_resp, _encode(v2_set_resp))) == [
+        {"jsonrpc": "2.0", "id": 41, "result": {}}
+    ]
+
+    # session/set_config_option adds type: "id" for select, preserves type: "boolean"
+    set_sel = {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "session/set_config_option",
+        "params": {"sessionId": "s1", "configId": "model", "value": "fast"},
+    }
+    assert (
+        _decode(bridge.handle_incoming(set_sel, _encode(set_sel))[0])[0]["params"]["type"] == "id"
+    )
+    set_bool = {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "session/set_config_option",
+        "params": {"sessionId": "s1", "configId": "verbose", "type": "boolean", "value": False},
+    }
+    assert (
+        _decode(bridge.handle_incoming(set_bool, _encode(set_bool))[0])[0]["params"]["type"]
+        == "boolean"
+    )
+
+
+# --- Unit tests: tool calls, chunks, diffs, plans, terminals, subagents, drops -------
+
+
+def test_tool_call_upsert_patch_semantics_diff_and_content_chunks() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_update(upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # 1. First upsert -> tool_call (with fallback title from name, paused -> in_progress)
+    out1 = send_update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "name": "edit_file",
+        "kind": "edit",
+        "status": "paused",
+        "capabilities": {"cancel": {}},
+    })
+    assert out1[0]["params"]["update"] == {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-1",
+        "name": "edit_file",
+        "title": "edit_file",
+        "kind": "edit",
+        "status": "in_progress",
+    }
+
+    # 2. Pure capabilities-only patch -> dropped
+    assert (
+        send_update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "capabilities": None,
+        })
+        == []
+    )
+
+    # 3. Content chunk 1 -> tool_call_update with [chunk1]
+    out_c1 = send_update({
+        "sessionUpdate": "tool_call_content_chunk",
+        "toolCallId": "tc-1",
+        "content": {"type": "content", "content": {"type": "text", "text": "part1"}},
+    })
+    assert out_c1[0]["params"]["update"] == {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "content": [{"type": "content", "content": {"type": "text", "text": "part1"}}],
+    }
+
+    # 4. Content chunk 2 (diff) -> tool_call_update with FULL accumulated [chunk1, diff-as-text]
+    out_c2 = send_update({
+        "sessionUpdate": "tool_call_content_chunk",
+        "toolCallId": "tc-1",
+        "content": {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/a.py"}],
+            "patch": {"format": "git_patch", "text": "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y"},
+        },
+    })
+    content_c2 = out_c2[0]["params"]["update"]["content"]
+    assert len(content_c2) == 2
+    assert content_c2[0]["content"]["text"] == "part1"
+    assert "--- a/a.py" in content_c2[1]["content"]["text"]
+
+    # 5. Patch with null content/locations/status -> clears content & locations, resets status
+    out_clear = send_update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "content": None,
+        "locations": None,
+        "status": None,
+    })
+    assert out_clear[0]["params"]["update"] == {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "status": "pending",
+        "locations": [],
+        "content": [],
+    }
+
+    # 6. Cancelled status maps to failed
+    out_cancel = send_update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "status": "cancelled",
+    })
+    assert out_cancel[0]["params"]["update"] == {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "status": "failed",
+    }
+
+
+def test_agent_owned_terminal_rendered_on_referencing_tool_call() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_update(upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # Terminal announced before tool call references it -> buffered
+    assert (
+        send_update({
+            "sessionUpdate": "terminal_update",
+            "terminalId": "term-1",
+            "command": "echo hi",
+            "cwd": "/work",
+        })
+        == []
+    )
+
+    # Tool call references term-1 -> renders command as text content
+    out_tc = send_update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-exec",
+        "title": "Run echo",
+        "kind": "execute",
+        "status": "in_progress",
+        "content": [{"type": "terminal", "terminalId": "term-1"}],
+    })
+    assert out_tc[0]["params"]["update"]["sessionUpdate"] == "tool_call"
+    assert out_tc[0]["params"]["update"]["content"] == [
+        {"type": "content", "content": {"type": "text", "text": "$ echo hi"}}
+    ]
+
+    # Output chunks (including multibyte UTF-8 split across chunks!)
+    raw_bytes = "héllo\n".encode()
+    part1, part2 = raw_bytes[:2], raw_bytes[2:]
+    send_update({
+        "sessionUpdate": "terminal_output_chunk",
+        "terminalId": "term-1",
+        "data": base64.b64encode(part1).decode("ascii"),
+    })
+    out_o2 = send_update({
+        "sessionUpdate": "terminal_output_chunk",
+        "terminalId": "term-1",
+        "data": base64.b64encode(part2).decode("ascii"),
+    })
+    assert out_o2[0]["params"]["update"]["content"][0]["content"]["text"] == "$ echo hi\nhéllo\n"
+
+    # Exit status arrives -> updates tool call content with exit code
+    out_exit = send_update({
+        "sessionUpdate": "terminal_update",
+        "terminalId": "term-1",
+        "exitStatus": {"exitCode": 0},
+    })
+    assert out_exit[0]["params"]["update"]["content"][0]["content"]["text"] == (
+        "$ echo hi\nhéllo\n\n[exit code: 0]"
+    )
+
+
+def test_subagent_and_child_session_folded_into_parent_tool_call() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_update(session_id: str, upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # Parent tool call starts referencing child session
+    out_start = send_update(
+        "s1",
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-sub",
+            "title": "Subtask",
+            "status": "in_progress",
+            "content": [{"type": "session", "sessionId": "child-1"}],
+        },
+    )
+    assert out_start[0]["params"]["update"]["sessionUpdate"] == "tool_call"
+
+    # subagent_update updates the parent tool call's title and is not forwarded itself
+    out_sub = send_update(
+        "s1",
+        {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": "Research auth",
+        },
+    )
+    assert out_sub == [
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-sub",
+                    "title": "Research auth",
+                },
+            },
+        }
+    ]
+
+    # Child streamed text is folded into parent tool call's content
+    out_c1 = send_update(
+        "child-1",
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "cm-1",
+            "content": {"type": "text", "text": "Found "},
+        },
+    )
+    assert out_c1[0]["params"]["sessionId"] == "s1"
+    assert out_c1[0]["params"]["update"] == {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sub",
+        "content": [{"type": "content", "content": {"type": "text", "text": "Found "}}],
+    }
+
+    out_c2 = send_update(
+        "child-1",
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "cm-1",
+            "content": {"type": "text", "text": "3 files."},
+        },
+    )
+    assert out_c2[0]["params"]["update"]["content"] == [
+        {"type": "content", "content": {"type": "text", "text": "Found 3 files."}}
+    ]
+
+    # Non-message child updates are dropped
+    for dropped in (
+        {"sessionUpdate": "state_update", "state": "running"},
+        {"sessionUpdate": "tool_call_update", "toolCallId": "child-tc", "title": "Read"},
+        {
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "t1",
+            "content": {"type": "text", "text": "hmm"},
+        },
+        {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"},
+    ):
+        assert send_update("child-1", dropped) == []
+
+
+def test_plan_usage_session_info_and_dropped_v2_updates() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+
+    def send_update(upd: dict[str, Any]) -> list[dict[str, Any]]:
+        notif = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": upd},
+        }
+        return _decode(bridge.handle_outgoing(notif, _encode(notif)))
+
+    # plan_update (items) -> plan (cancelled -> completed)
+    out_plan = send_update({
+        "sessionUpdate": "plan_update",
+        "plan": {
+            "type": "items",
+            "planId": "main",
+            "entries": [
+                {"content": "Step 1", "priority": "high", "status": "in_progress"},
+                {"content": "Step 2", "priority": "low", "status": "cancelled"},
+            ],
+        },
+    })
+    assert out_plan[0]["params"]["update"] == {
+        "sessionUpdate": "plan",
+        "entries": [
+            {"content": "Step 1", "priority": "high", "status": "in_progress"},
+            {"content": "Step 2", "priority": "low", "status": "completed"},
+        ],
+    }
+
+    # usage_update & session_info_update pass through
+    out_usage = send_update({
+        "sessionUpdate": "usage_update",
+        "used": 100,
+        "size": 1000,
+        "cost": None,
+    })
+    assert out_usage[0]["params"]["update"] == {
+        "sessionUpdate": "usage_update",
+        "used": 100,
+        "size": 1000,
+    }
+
+    out_info = send_update({
+        "sessionUpdate": "session_info_update",
+        "title": "Chat",
+        "updatedAt": None,
+    })
+    assert out_info[0]["params"]["update"] == {
+        "sessionUpdate": "session_info_update",
+        "title": "Chat",
+    }
+
+    # Dropped v2 updates without baseline v1 equivalent
+    for dropped in (
+        {"sessionUpdate": "replay_complete"},
+        {
+            "sessionUpdate": "plan_update",
+            "plan": {"type": "markdown", "planId": "m", "content": "# Hi"},
+        },
+        {"sessionUpdate": "plan_removed", "planId": "main"},
+        {"sessionUpdate": "session_message", "messageId": "sm1"},
+        {
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "sm1",
+            "content": {"type": "text", "text": "x"},
+        },
+        {"sessionUpdate": "cursor_update", "cursorId": "c1"},
+        {"sessionUpdate": "notice", "severity": "info", "title": "FYI"},
+        {"sessionUpdate": "compaction_update", "compactionId": "cmp1", "status": "in_progress"},
+        {
+            "sessionUpdate": "compaction_summary_chunk",
+            "compactionId": "cmp1",
+            "content": {"type": "text", "text": "s"},
+        },
+        {"sessionUpdate": "prompt_suggestions_update", "suggestions": []},
+        {"sessionUpdate": "future_update_kind", "foo": 1},
+    ):
+        assert send_update(dropped) == []
+
+
+def test_agent_requests_permission_mcp_elicitation_and_dropped_client_notifications() -> None:
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge, client_caps={"elicitation": {"form": {}}})
+
+    # Permission request with subject.type == "tool_call"
+    perm_tc = {
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "title": "Allow edit?",
+            "subject": {
+                "type": "tool_call",
+                "toolCall": {"toolCallId": "tc-1", "title": "Edit main.py", "kind": "edit"},
+            },
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+        },
+    }
+    out_tc = _decode(bridge.handle_outgoing(perm_tc, _encode(perm_tc)))[0]
+    assert out_tc["params"] == {
+        "sessionId": "s1",
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+        "toolCall": {"toolCallId": "tc-1", "title": "Edit main.py", "kind": "edit"},
+    }
+
+    # Permission request with subject.type == "command" -> synthesized execute toolCall
+    perm_cmd = {
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "title": "Run command?",
+            "subject": {"type": "command", "command": "rm -rf build", "cwd": "/work"},
+            "options": [{"optionId": "ok", "name": "OK", "kind": "allow_once"}],
+        },
+    }
+    out_cmd = _decode(bridge.handle_outgoing(perm_cmd, _encode(perm_cmd)))[0]
+    tc = out_cmd["params"]["toolCall"]
+    assert tc["kind"] == "execute"
+    assert tc["title"] == "rm -rf build"
+    assert tc["content"] == [
+        {"type": "content", "content": {"type": "text", "text": "rm -rf build"}}
+    ]
+    assert tc["rawInput"] == {"command": "rm -rf build", "cwd": "/work"}
+
+    # mcp/message & elicitation/create pass through
+    for req in (
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "mcp/message",
+            "params": {"serverId": "srv-1", "requestId": "r1", "method": "tools/list"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Enter token",
+                "sessionId": "s1",
+                "requestedSchema": {"type": "object", "properties": {"token": {"type": "string"}}},
+            },
+        },
+    ):
+        raw = _encode(req)
+        assert bridge.handle_outgoing(req, raw) == [raw]
+
+    # Client notifications: session/cancel, mcp/message, $/cancel_request, _ext pass; others drop
+    for method in ("session/cancel", "mcp/message", "$/cancel_request", "_custom/ping"):
+        notif = {"jsonrpc": "2.0", "method": method, "params": {}}
+        raw = _encode(notif)
+        assert bridge.handle_incoming(notif, raw) == ([raw], [])
+
+    dropped_notif = {"jsonrpc": "2.0", "method": "v1/legacy_notification", "params": {}}
+    assert bridge.handle_incoming(dropped_notif, _encode(dropped_notif)) == ([], [])
+
+
+# --- End-to-end tests: real v1 ClientSideConnection <-> real v2 Agent ----------------
+
+
+class FullV2Agent(V2Agent):
+    """Real aclientp v2 Agent exercising streaming, tools, permissions, terminals, load, cancel."""
+
+    def __init__(self, conn: V2AgentSideConnection) -> None:
+        self.conn = conn
+        self.received_init: V2InitializeRequest | None = None
+        self.received_new: list[V2NewSessionRequest] = []
+        self.received_resumes: list[V2ResumeSessionRequest] = []
+        self.received_set_configs: list[V2SetConfigOptionRequest] = []
+        self.mode = "code"
+        self.sessions: dict[str, str] = {}
+        self.cancel_events: dict[str, asyncio.Event] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def _config_options(self) -> list[V2SelectConfigOption | V2BooleanConfigOption]:
+        return [
+            V2SelectConfigOption(
+                config_id="mode",
+                name="Mode",
+                category="mode",
+                current_value=self.mode,
+                options=[
+                    V2SelectOption(value="code", name="Code", description="Write code"),
+                    V2SelectOption(value="plan", name="Plan", description="Plan only"),
+                ],
+            ),
+            V2BooleanConfigOption(config_id="verbose", name="Verbose", current_value=False),
+        ]
+
+    async def initialize(self, params: V2InitializeRequest) -> V2InitializeResponse:
+        self.received_init = params
+        return V2InitializeResponse(
+            protocol_version=2,
+            info=V2Implementation(name="full-v2-agent", version="2.1.0"),
+            capabilities=V2AgentCapabilities(
+                session=V2SessionCapabilities(
+                    prompt=V2PromptCapabilities(image=V2PromptImageCapabilities()),
+                    mcp=V2McpCapabilities(http=V2McpHttpCapabilities(), acp=V2McpAcpCapabilities()),
+                    fork=V2SessionForkCapabilities(),
+                )
+            ),
+            auth_methods=[
+                V2AuthMethodAgent(method_id="oauth", name="OAuth"),
+                V2AuthMethodTerminal(
+                    method_id="cli",
+                    name="CLI",
+                    args=["--auth"],
+                    env=[V2EnvVariable(name="K", value="V")],
+                ),
+            ],
+        )
+
+    async def new_session(self, params: V2NewSessionRequest) -> V2NewSessionResponse:
+        self.received_new.append(params)
+        sid = f"sess-{len(self.sessions) + 1}"
+        self.sessions[sid] = params.cwd
+        return V2NewSessionResponse(
+            session_id=sid,
+            config_options=self._config_options(),
+            available_commands=[
+                V2Command(
+                    name="test",
+                    description="Run tests",
+                    input=V2TextCommandInput(hint="pattern"),
+                )
+            ],
+        )
+
+    async def resume_session(self, params: V2ResumeSessionRequest) -> V2ResumeSessionResponse:
+        self.received_resumes.append(params)
+        if isinstance(params.replay_from, V2ReplayFromStart):
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=params.session_id,
+                    update=V2UserMessage(
+                        message_id="hist-u1",
+                        content=[V2TextContent(text="earlier question")],
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=params.session_id,
+                    update=V2AgentMessageChunk(
+                        message_id="hist-a1",
+                        content=V2TextContent(text="earlier answer"),
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(session_id=params.session_id, update=V2ReplayComplete())
+            )
+        await self.conn.session_update(
+            V2UpdateNotification(session_id=params.session_id, update=V2IdleStateUpdate())
+        )
+        return V2ResumeSessionResponse(config_options=self._config_options())
+
+    async def list_sessions(self, params: V2ListSessionsRequest) -> V2ListSessionsResponse:
+        return V2ListSessionsResponse(
+            sessions=[
+                V2SessionInfo(session_id=sid, cwd=cwd, title="Demo")
+                for sid, cwd in self.sessions.items()
+            ]
+        )
+
+    async def close_session(self, params: V2CloseSessionRequest) -> V2CloseSessionResponse:
+        self.sessions.pop(params.session_id, None)
+        return V2CloseSessionResponse()
+
+    async def set_session_config_option(
+        self, params: V2SetConfigOptionRequest
+    ) -> V2SetConfigOptionResponse:
+        self.received_set_configs.append(params)
+        if isinstance(params, V2SetConfigOptionIdRequest) and params.config_id == "mode":
+            self.mode = params.value
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=params.session_id,
+                    update=V2ConfigOptionUpdate(config_options=self._config_options()),
+                )
+            )
+        return V2SetConfigOptionResponse(config_options=self._config_options())
+
+    async def prompt(self, params: V2PromptRequest) -> V2PromptResponse:
+        block = params.prompt[0]
+        assert isinstance(block, V2TextContent)
+        text = block.text
+        cancel_ev = asyncio.Event()
+        self.cancel_events[params.session_id] = cancel_ev
+
+        task = asyncio.create_task(self._run_turn(params.session_id, text, cancel_ev))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return V2PromptResponse(message_id=f"u-{text}")
+
+    async def _run_turn(self, session_id: str, text: str, cancel_ev: asyncio.Event) -> None:
+        await self.conn.session_update(
+            V2UpdateNotification(session_id=session_id, update=V2RunningStateUpdate())
+        )
+        if text == "WAIT_CANCEL":
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=session_id,
+                    update=V2AgentMessageChunk(
+                        message_id="a-cancel",
+                        content=V2TextContent(text="Starting..."),
+                    ),
+                )
+            )
+            await cancel_ev.wait()
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=session_id,
+                    update=V2IdleStateUpdate(stop_reason="cancelled"),
+                )
+            )
+            return
+
+        if text == "ELICIT":
+            resp = await self.conn.create_elicitation(
+                V2FormElicitationRequest(
+                    session_id=session_id,
+                    message="Provide token",
+                    requested_schema=V2ElicitationSchema(
+                        properties={"token": V2StringPropertySchema(title="Token")}
+                    ),
+                )
+            )
+            val = (
+                resp.content["token"]
+                if isinstance(resp, AcceptElicitationResponse) and resp.content
+                else ""
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=session_id,
+                    update=V2AgentMessageChunk(
+                        message_id="a-elicit",
+                        content=V2TextContent(text=f"token={val}"),
+                    ),
+                )
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=session_id,
+                    update=V2IdleStateUpdate(stop_reason="end_turn"),
+                )
+            )
+            return
+
+        # Full turn: tool call upsert + chunk, permission request (command & tool_call),
+        # agent-owned terminal, subagent, and streamed agent text.
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(
+                    tool_call_id="tc-read",
+                    name="read_file",
+                    title="Read README",
+                    kind="read",
+                    status="in_progress",
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallContentChunk(
+                    tool_call_id="tc-read",
+                    content=V2ToolCallContent(content=V2TextContent(text="line 1\n")),
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallContentChunk(
+                    tool_call_id="tc-read",
+                    content=V2ToolCallContent(content=V2TextContent(text="line 2\n")),
+                ),
+            )
+        )
+        perm_tc = await self.conn.request_permission(
+            V2RequestPermissionRequest(
+                session_id=session_id,
+                title="Approve read?",
+                subject=V2ToolCallPermissionSubject(
+                    tool_call=V2ToolCallUpdate(
+                        tool_call_id="tc-read", title="Read README", kind="read"
+                    )
+                ),
+                options=[V2PermissionOption(option_id="allow", name="Allow", kind="allow_once")],
+            )
+        )
+        assert isinstance(perm_tc.outcome, V2SelectedPermissionOutcome)
+        assert perm_tc.outcome.option_id == "allow"
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(tool_call_id="tc-read", status="completed"),
+            )
+        )
+
+        # Agent-owned terminal + command permission
+        perm_cmd = await self.conn.request_permission(
+            V2RequestPermissionRequest(
+                session_id=session_id,
+                title="Run pytest?",
+                subject=V2CommandPermissionSubject(command="pytest -q", cwd="/work"),
+                options=[V2PermissionOption(option_id="run", name="Run", kind="allow_once")],
+            )
+        )
+        assert isinstance(perm_cmd.outcome, V2SelectedPermissionOutcome)
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2TerminalUpdate(terminal_id="term-1", command="pytest -q", cwd="/work"),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(
+                    tool_call_id="tc-term",
+                    title="Run tests",
+                    kind="execute",
+                    status="in_progress",
+                    content=[V2TerminalContent(terminal_id="term-1")],
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2TerminalOutputChunk.from_bytes("term-1", b"2 passed\n"),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2TerminalUpdate(
+                    terminal_id="term-1",
+                    exit_status=V2TerminalExitStatus(exit_code=0),
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(tool_call_id="tc-term", status="completed"),
+            )
+        )
+
+        # Subagent folded into parent tool call
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(
+                    tool_call_id="tc-sub",
+                    title="Helper",
+                    status="in_progress",
+                    content=[V2SessionReference(session_id="child-s1")],
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2SubagentUpdate(session_id="child-s1", title="Subagent summary"),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id="child-s1",
+                update=V2AgentMessageChunk(
+                    message_id="child-m1",
+                    content=V2TextContent(text="All checks green."),
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2ToolCallSessionUpdate(tool_call_id="tc-sub", status="completed"),
+            )
+        )
+
+        # Final streamed assistant message + idle
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2AgentMessageChunk(
+                    message_id="a1",
+                    content=V2TextContent(text=f"Done: {text}"),
+                ),
+            )
+        )
+        await self.conn.session_update(
+            V2UpdateNotification(
+                session_id=session_id,
+                update=V2IdleStateUpdate(
+                    stop_reason="end_turn",
+                    usage=V2Usage(input_tokens=40, output_tokens=10, total_tokens=50),
+                ),
+            )
+        )
+
+    async def cancel(self, params: V2CancelNotification) -> None:
+        if ev := self.cancel_events.get(params.session_id):
+            ev.set()
+
+
+class RecordingV1Client(V1Client):
+    """Real aclientp v1 Client that records updates, permissions, and elicitations."""
+
+    def __init__(self) -> None:
+        self.updates: list[V1SessionNotification] = []
+        self.permissions: list[V1RequestPermissionRequest] = []
+        self.elicitations: list[V1ElicitationRequest] = []
+        self.chunk_event = asyncio.Event()
+
+    async def session_update(self, params: V1SessionNotification) -> None:
+        self.updates.append(params)
+        if isinstance(params.update, V1AgentMessageChunk):
+            self.chunk_event.set()
+
+    async def request_permission(
+        self, params: V1RequestPermissionRequest
+    ) -> V1RequestPermissionResponse:
+        self.permissions.append(params)
+        return V1RequestPermissionResponse.allowed(params.options[0].option_id)
+
+    async def elicitation(self, params: V1ElicitationRequest) -> V1ElicitationResponse:
+        self.elicitations.append(params)
+        return V1ElicitationResponse.accept({"token": "secret-123"})
+
+
+async def test_e2e_v1_client_drives_v2_only_routed_agent_connection() -> None:
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+
+    agents: list[FullV2Agent] = []
+
+    def make_agent(conn: V2AgentSideConnection) -> FullV2Agent:
+        agent = FullV2Agent(conn)
+        agents.append(agent)
+        return agent
+
+    routed = RoutedAgentConnection(to_client_writer, to_agent_reader, v2=make_agent)
+    client = RecordingV1Client()
+    client_conn = V1ClientSideConnection(client, to_agent_writer, to_client_reader)
+    try:
+        # 1. initialize
+        init = await asyncio.wait_for(
+            client_conn.initialize(
+                V1InitializeRequest(
+                    protocol_version=1,
+                    client_info=V1Implementation(name="v1-client", version="1.0.0"),
+                    client_capabilities=V1ClientCapabilities(
+                        elicitation=V1ElicitationCapabilities(form=V1ElicitationFormCapabilities())
+                    ),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert init.protocol_version == 1
+        assert init.agent_info is not None
+        assert init.agent_info.name == "full-v2-agent"
+        assert init.agent_capabilities is not None
+        assert init.agent_capabilities.load_session is True
+        assert init.agent_capabilities.prompt_capabilities is not None
+        assert init.agent_capabilities.prompt_capabilities.image is True
+        assert init.agent_capabilities.mcp_capabilities is not None
+        assert init.agent_capabilities.mcp_capabilities.http is True
+        assert init.agent_capabilities.mcp_capabilities.acp is True
+        assert init.agent_capabilities.session_capabilities is not None
+        assert init.agent_capabilities.session_capabilities.list is not None
+        assert init.agent_capabilities.session_capabilities.resume is not None
+        assert init.agent_capabilities.session_capabilities.close is not None
+        assert init.agent_capabilities.session_capabilities.fork is not None
+        assert routed.protocol_version == 1
+        assert routed.v2_side is not None
+        assert routed.v1_side is None
+
+        # 2. new_session (with synthesized modes + stdio mcpServer + available_commands_update)
+        session = await asyncio.wait_for(
+            client_conn.new_session(
+                V1NewSessionRequest(
+                    cwd="/work",
+                    mcp_servers=[
+                        V1StdioMcpServer(name="tools", command="/bin/tools", args=[], env=[])
+                    ],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert session.session_id == "sess-1"
+        assert session.modes is not None
+        assert session.modes.current_mode_id == "code"
+        assert [m.id for m in session.modes.available_modes] == ["code", "plan"]
+        assert session.config_options is not None
+        assert [o.id for o in session.config_options] == ["mode", "verbose"]
+        assert agents[0].received_new[0].mcp_servers is not None
+        assert len(agents[0].received_new[0].mcp_servers) == 1
+        assert agents[0].received_new[0].mcp_servers[0].type == "stdio"
+
+        # Wait briefly for the post-response available_commands_update notification
+        for _ in range(20):
+            if any(isinstance(u.update, V1AvailableCommandsUpdate) for u in client.updates):
+                break
+            await asyncio.sleep(0.01)
+        cmd_updates = [
+            u.update for u in client.updates if isinstance(u.update, V1AvailableCommandsUpdate)
+        ]
+        assert len(cmd_updates) == 1
+        assert cmd_updates[0].available_commands[0].name == "test"
+
+        # 3. prompt with tool calls, chunks, permissions, terminal, subagent, streamed text
+        client.updates.clear()
+        prompt_resp = await asyncio.wait_for(
+            client_conn.prompt(
+                V1PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[V1TextContentBlock(text="hello")],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert prompt_resp.stop_reason == "end_turn"
+        assert prompt_resp.usage is not None
+        assert prompt_resp.usage.input_tokens == 40
+        assert prompt_resp.usage.output_tokens == 10
+        assert prompt_resp.usage.total_tokens == 50
+
+        # Tool call lifecycle: tc-read started as tool_call, updated with accumulated chunks
+        tc_starts = [u.update for u in client.updates if isinstance(u.update, V1ToolCallStart)]
+        assert {t.tool_call_id for t in tc_starts} == {"tc-read", "tc-term", "tc-sub"}
+
+        read_updates = [
+            u.update
+            for u in client.updates
+            if isinstance(u.update, V1ToolCallProgress) and u.update.tool_call_id == "tc-read"
+        ]
+        # Second content chunk carries both lines (full accumulated content)
+        chunk_contents = [u.content for u in read_updates if u.content is not None]
+        assert len(chunk_contents) == 2
+        assert len(chunk_contents[1]) == 2
+        assert isinstance(chunk_contents[1][0], V1ContentToolCallContent)
+        assert isinstance(chunk_contents[1][1], V1ContentToolCallContent)
+        assert isinstance(chunk_contents[1][0].content, V1TextContentBlock)
+        assert isinstance(chunk_contents[1][1].content, V1TextContentBlock)
+        assert chunk_contents[1][0].content.text == "line 1\n"
+        assert chunk_contents[1][1].content.text == "line 2\n"
+
+        # Terminal updates rendered as text on tc-term
+        term_updates = [
+            u.update
+            for u in client.updates
+            if isinstance(u.update, V1ToolCallProgress)
+            and u.update.tool_call_id == "tc-term"
+            and u.update.content is not None
+        ]
+        assert term_updates
+        last_term_block = term_updates[-1].content[-1]
+        assert isinstance(last_term_block, V1ContentToolCallContent)
+        assert isinstance(last_term_block.content, V1TextContentBlock)
+        assert "$ pytest -q" in last_term_block.content.text
+        assert "2 passed" in last_term_block.content.text
+        assert "[exit code: 0]" in last_term_block.content.text
+
+        # Subagent folded into tc-sub (title + text content), no child-s1 notifications leaked
+        assert all(u.session_id == "sess-1" for u in client.updates)
+        sub_updates = [
+            u.update
+            for u in client.updates
+            if isinstance(u.update, V1ToolCallProgress) and u.update.tool_call_id == "tc-sub"
+        ]
+        assert any(u.title == "Subagent summary" for u in sub_updates)
+        assert any(
+            u.content
+            and isinstance(u.content[0], V1ContentToolCallContent)
+            and isinstance(u.content[0].content, V1TextContentBlock)
+            and u.content[0].content.text == "All checks green."
+            for u in sub_updates
+        )
+
+        # Both tool_call and command permission requests reached the v1 client
+        assert len(client.permissions) == 2
+        assert client.permissions[0].tool_call.tool_call_id == "tc-read"
+        assert client.permissions[1].tool_call.kind == "execute"
+        assert client.permissions[1].tool_call.title == "pytest -q"
+
+        # Streamed assistant text
+        agent_chunks = [
+            u.update for u in client.updates if isinstance(u.update, V1AgentMessageChunk)
+        ]
+        assert any(
+            isinstance(c.content, V1TextContentBlock) and c.content.text == "Done: hello"
+            for c in agent_chunks
+        )
+
+        # 4. Elicitation round-trip
+        client.updates.clear()
+        elicit_resp = await asyncio.wait_for(
+            client_conn.prompt(
+                V1PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[V1TextContentBlock(text="ELICIT")],
+                )
+            ),
+            TIMEOUT,
+        )
+        assert elicit_resp.stop_reason == "end_turn"
+        assert len(client.elicitations) == 1
+        assert any(
+            isinstance(u.update, V1AgentMessageChunk)
+            and isinstance(u.update.content, V1TextContentBlock)
+            and u.update.content.text == "token=secret-123"
+            for u in client.updates
+        )
+
+        # 5. set_mode -> v2 set_config_option + current_mode_update
+        client.updates.clear()
+        await asyncio.wait_for(
+            client_conn.set_session_mode(
+                V1SetSessionModeRequest(session_id=session.session_id, mode_id="plan")
+            ),
+            TIMEOUT,
+        )
+        assert agents[0].mode == "plan"
+        assert any(
+            isinstance(u.update, V1CurrentModeUpdate) and u.update.current_mode_id == "plan"
+            for u in client.updates
+        )
+        assert any(isinstance(u.update, V1ConfigOptionUpdate) for u in client.updates)
+
+        # set_session_config_option directly
+        cfg_resp = await asyncio.wait_for(
+            client_conn.set_session_config_option(
+                V1SetConfigOptionRequest(
+                    session_id=session.session_id,
+                    config_id="mode",
+                    value="code",
+                )
+            ),
+            TIMEOUT,
+        )
+        assert any(o.id == "mode" and o.current_value == "code" for o in cfg_resp.config_options)
+
+        # 6. load_session with replay
+        client.updates.clear()
+        load_resp = await asyncio.wait_for(
+            client_conn.load_session(
+                V1LoadSessionRequest(session_id=session.session_id, cwd="/work")
+            ),
+            TIMEOUT,
+        )
+        assert load_resp.modes is not None
+        assert load_resp.modes.current_mode_id == "code"
+        assert isinstance(agents[0].received_resumes[-1].replay_from, V2ReplayFromStart)
+        replayed_texts = [
+            u.update.content.text
+            for u in client.updates
+            if hasattr(u.update, "content") and isinstance(u.update.content, V1TextContentBlock)
+        ]
+        assert replayed_texts == ["earlier question", "earlier answer"]
+
+        # 7. cancel
+        client.updates.clear()
+        client.chunk_event.clear()
+        prompt_task = asyncio.create_task(
+            client_conn.prompt(
+                V1PromptRequest(
+                    session_id=session.session_id,
+                    prompt=[V1TextContentBlock(text="WAIT_CANCEL")],
+                )
+            )
+        )
+        await asyncio.wait_for(client.chunk_event.wait(), TIMEOUT)
+        await client_conn.cancel(V1CancelNotification(session_id=session.session_id))
+        cancelled_resp = await asyncio.wait_for(prompt_task, TIMEOUT)
+        assert cancelled_resp.stop_reason == "cancelled"
+
+        # 8. list_sessions & close_session
+        listed = await asyncio.wait_for(client_conn.list_sessions(V1ListSessionsRequest()), TIMEOUT)
+        assert [s.session_id for s in listed.sessions] == ["sess-1"]
+        await asyncio.wait_for(
+            client_conn.close_session(V1CloseSessionRequest(session_id=session.session_id)), TIMEOUT
+        )
+        listed_after = await asyncio.wait_for(
+            client_conn.list_sessions(V1ListSessionsRequest()), TIMEOUT
+        )
+        assert listed_after.sessions == []
+    finally:
+        await client_conn.close()
+        await routed.close()
+
+
+async def test_wrap_v1_client_direct_serves_v1_and_passes_through_v2() -> None:
+    # 1. v1 client via wrap_v1_client around V2AgentSideConnection
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+    agent_conn = V2AgentSideConnection(
+        FullV2Agent, *wrap_v1_client(to_client_writer, to_agent_reader)
+    )
+    v1_client = RecordingV1Client()
+    v1_conn = V1ClientSideConnection(v1_client, to_agent_writer, to_client_reader)
+    try:
+        init = await asyncio.wait_for(
+            v1_conn.initialize(
+                V1InitializeRequest(
+                    protocol_version=1,
+                    client_info=V1Implementation(name="direct-v1", version="1.0"),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert init.protocol_version == 1
+        assert init.agent_info is not None
+        assert init.agent_info.name == "full-v2-agent"
+    finally:
+        await v1_conn.close()
+        await agent_conn.close()
+
+    # 2. v2 client via wrap_v1_client passes straight through
+    to_agent_writer2, to_agent_reader2 = _pipe()
+    to_client_writer2, to_client_reader2 = _pipe()
+    agent_conn2 = V2AgentSideConnection(
+        FullV2Agent, *wrap_v1_client(to_client_writer2, to_agent_reader2)
+    )
+
+    class _NoopV2Client(V2Client):
+        pass
+
+    v2_conn = V2ClientSideConnection(_NoopV2Client(), to_agent_writer2, to_client_reader2)
+    try:
+        init2 = await asyncio.wait_for(
+            v2_conn.initialize(
+                V2InitializeRequest(
+                    protocol_version=2,
+                    info=V2Implementation(name="direct-v2", version="1.0"),
+                )
+            ),
+            TIMEOUT,
+        )
+        assert init2.protocol_version == 2
+        assert init2.info.name == "full-v2-agent"
+        sess2 = await asyncio.wait_for(
+            v2_conn.new_session(V2NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        assert sess2.session_id == "sess-1"
+    finally:
+        await v2_conn.close()
+        await agent_conn2.close()
+
+
+async def test_routed_with_explicit_v1_agent_keeps_v1_path_unchanged() -> None:
+    writer, reader, peer = make_streams()
+    routed = RoutedAgentConnection(writer, reader, v1=V1TestAgent(), v2=FullV2Agent)
+    try:
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}},
+        })
+        reply = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert reply["result"]["protocolVersion"] == 1
+        assert reply["result"]["agentInfo"]["name"] == "test-agent"
+        assert routed.v1_side is not None
+        assert routed.v2_side is None
+    finally:
+        await routed.close()
+
+
+async def test_wrap_v1_client_handles_split_chunks_and_eof_trailing_frame() -> None:
+    writer, reader, peer = make_streams()
+    wrapped_writer, wrapped_reader = wrap_v1_client(writer, reader)
+
+    # Send a v1 initialize split across arbitrary byte boundaries
+    init_bytes = _encode({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 1, "clientInfo": {"name": "split", "version": "1.0"}},
+    })
+    await peer.send_raw(init_bytes[:15])
+    await peer.send_raw(init_bytes[15:])
+
+    received = await asyncio.wait_for(wrapped_reader.receive(), TIMEOUT)
+    parsed = anyenv.load_json(received.decode())
+    assert parsed["params"]["protocolVersion"] == 2
+    assert parsed["params"]["info"]["name"] == "split"
+
+    # Send response split across two chunks too
+    resp_bytes = _encode({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"protocolVersion": 2, "info": {"name": "a", "version": "1"}},
+    })
+    await wrapped_writer.send(resp_bytes[:10])
+    await wrapped_writer.send(resp_bytes[10:])
+    client_reply = await asyncio.wait_for(peer.receive(), TIMEOUT)
+    assert client_reply["result"]["protocolVersion"] == 1
+
+    await wrapped_writer.aclose()
+    await wrapped_reader.aclose()
+
+
+async def test_v1_client_receives_rpc_error_from_v2_agent_prompt() -> None:
+    class FailingV2Agent(V2Agent):
+        async def initialize(self, params: V2InitializeRequest) -> V2InitializeResponse:
+            return V2InitializeResponse(
+                protocol_version=2,
+                info=V2Implementation(name="failing", version="1.0"),
+                capabilities=V2AgentCapabilities(session=V2SessionCapabilities()),
+            )
+
+        async def new_session(self, params: V2NewSessionRequest) -> V2NewSessionResponse:
+            return V2NewSessionResponse(session_id="s1")
+
+        async def prompt(self, params: V2PromptRequest) -> V2PromptResponse:
+            raise RequestError.invalid_params({"details": "bad prompt"})
+
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+    routed = RoutedAgentConnection(to_client_writer, to_agent_reader, v2=FailingV2Agent())
+    client_conn = V1ClientSideConnection(RecordingV1Client(), to_agent_writer, to_client_reader)
+    try:
+        await asyncio.wait_for(
+            client_conn.initialize(V1InitializeRequest(protocol_version=1)), TIMEOUT
+        )
+        sess = await asyncio.wait_for(
+            client_conn.new_session(V1NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        with pytest.raises(RequestError) as exc_info:
+            await asyncio.wait_for(
+                client_conn.prompt(
+                    V1PromptRequest(
+                        session_id=sess.session_id,
+                        prompt=[V1TextContentBlock(text="boom")],
+                    )
+                ),
+                TIMEOUT,
+            )
+        assert exc_info.value.code == -32602
+    finally:
+        await client_conn.close()
+        await routed.close()

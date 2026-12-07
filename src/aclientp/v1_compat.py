@@ -18,22 +18,29 @@ import contextlib
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeIs
 
-import anyenv
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
+
+from aclientp._v1_common import (
+    INTERNAL_ERROR as _INTERNAL_ERROR,
+    METHOD_NOT_FOUND as _METHOD_NOT_FOUND,
+    V1_PROTOCOL_VERSION as _V1_PROTOCOL_VERSION,
+    V2_PROTOCOL_VERSION as _V2_PROTOCOL_VERSION,
+    CompatMode as _Mode,
+    IdKey as _IdKey,
+    JsonRecord as _JsonRecord,
+    encode_frame as _encode_frame,
+    id_key as _id_key,
+    is_int as _is_int,
+    normalize_implementation as _normalize_implementation,
+    normalize_usage as _normalize_usage,
+    to_capability_marker as _to_capability_marker,
+    try_decode_dict as _try_decode_dict,
+)
 
 
 V1_MODEL_CONFIG_ID = "__v1_model__"
 V1_MODE_CONFIG_ID = "__v1_mode__"
-
-_V1_PROTOCOL_VERSION = 1
-_V2_PROTOCOL_VERSION = 2
-_INTERNAL_ERROR = -32603
-_METHOD_NOT_FOUND = -32601
-
-type _JsonRecord = dict[str, Any]
-type _IdKey = tuple[type, Any]
-type _Mode = Literal["pending", "v1", "v2"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,40 +95,6 @@ class _SessionState:
     active_prompt_key: _IdKey | None = None
     turn_seq: int = 0
     suppress_updates_count: int = 0
-
-
-def _is_int(value: object) -> TypeIs[int]:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_nonneg_int(value: object) -> TypeIs[int]:
-    return _is_int(value) and value >= 0
-
-
-def _id_key(msg_id: object) -> _IdKey | None:
-    if msg_id is None or isinstance(msg_id, str | int | float):
-        return (type(msg_id), msg_id)
-    return None
-
-
-def _encode_frame(message: _JsonRecord) -> bytes:
-    return (anyenv.dump_json(message) + "\n").encode()
-
-
-def _try_decode_dict(frame: bytes) -> _JsonRecord | None:
-    try:
-        line = frame.decode().strip()
-    except UnicodeDecodeError:
-        return None
-    if not line:
-        return None
-    try:
-        parsed = anyenv.load_json(line)
-    except anyenv.JsonLoadError:
-        return None
-    if not isinstance(parsed, dict) or not parsed:
-        return None
-    return parsed
 
 
 def format_rpc_error_detail(message: str, data: object = None) -> str:
@@ -179,19 +152,6 @@ def is_v1_initialize_result(result: object) -> TypeIs[dict[str, Any]]:
     )
 
 
-def _normalize_implementation(raw: object) -> _JsonRecord:
-    src = raw if isinstance(raw, dict) else {}
-    raw_name = src.get("name")
-    raw_version = src.get("version")
-    out: _JsonRecord = {
-        "name": raw_name if isinstance(raw_name, str) and raw_name else "agent",
-        "version": raw_version if isinstance(raw_version, str) and raw_version else "0.0.0",
-    }
-    if isinstance(title := src.get("title"), str):
-        out["title"] = title
-    return out
-
-
 def _has_antigravity_system_prompt_append(agent_capabilities: object) -> bool:
     if not isinstance(agent_capabilities, dict):
         return False
@@ -203,14 +163,6 @@ def _has_antigravity_system_prompt_append(agent_capabilities: object) -> bool:
         return False
     sp = ag.get("systemPrompt")
     return isinstance(sp, dict) and sp.get("append") is True
-
-
-def _to_capability_marker(value: object) -> _JsonRecord | None:
-    if value is True:
-        return {}
-    if isinstance(value, dict):
-        return value
-    return None
 
 
 def _normalize_prompt_capabilities(raw: object) -> _JsonRecord | None:
@@ -545,26 +497,6 @@ def _normalize_tool_call_content(content: object) -> Any:
         else:
             normalized.append(item)
     return normalized
-
-
-def _normalize_usage(raw: object) -> _JsonRecord | None:
-    if not isinstance(raw, dict):
-        return None
-    input_tokens = raw.get("inputTokens")
-    output_tokens = raw.get("outputTokens")
-    if not _is_nonneg_int(input_tokens) or not _is_nonneg_int(output_tokens):
-        return None
-    raw_total = raw.get("totalTokens")
-    total_tokens = raw_total if _is_nonneg_int(raw_total) else input_tokens + output_tokens
-    out: _JsonRecord = {
-        "inputTokens": input_tokens,
-        "outputTokens": output_tokens,
-        "totalTokens": total_tokens,
-    }
-    for key in ("thoughtTokens", "cachedReadTokens", "cachedWriteTokens"):
-        if _is_nonneg_int(val := raw.get(key)):
-            out[key] = val
-    return out
 
 
 def _extract_system_prompt_text(system_prompt: _JsonRecord) -> str:

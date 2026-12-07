@@ -103,6 +103,20 @@ async def test_acp_tck_stdio(version: int, tmp_path: Path) -> None:
     assert code == 0
 
 
+async def test_acp_tck_stdio_v1_via_v2_adapter(tmp_path: Path) -> None:
+    report_path = tmp_path / "tck-stdio-v1-via-v2.json"
+    code, report, _output = await asyncio.to_thread(
+        _run_tck, 1, [sys.executable, str(AGENT_SCRIPT), "--v2-only"], report_path
+    )
+    assert not report["verdict"]["blocked_by_auth"]
+    assert not report["verdict"]["blocked_by_version_mismatch"]
+    assert report["verdict"]["conformant"], (
+        f"acp-tck v1 via v2 adapter (stdio) non-conformant (exit {code}):\n"
+        f"{_format_failures(report)}"
+    )
+    assert code == 0
+
+
 @pytest.mark.parametrize("version", [1, 2], ids=["v1", "v2"])
 async def test_acp_tck_streamable_http(version: int, tmp_path: Path) -> None:
     port = _free_port()
