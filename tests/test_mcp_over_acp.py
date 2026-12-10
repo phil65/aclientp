@@ -217,7 +217,7 @@ async def test_binding_validates_the_inner_mcp_metadata(pair: Pair) -> None:
 async def test_unknown_server_is_unavailable(pair: Pair) -> None:
     with pytest.raises(RequestError) as info:
         await pair.caller.request(pair.agent, "nope", "tools/list")
-    assert info.value.code == McpBindingErrorCode.SERVER_UNAVAILABLE
+    assert info.value.code == McpBindingErrorCode.RESOURCE_NOT_FOUND
     assert info.value.data == {"serverId": "nope"}
 
 
@@ -265,7 +265,7 @@ async def test_a_failing_admit_check_is_a_backend_failure(pair: Pair) -> None:
     tools = pair.provider.register_server(pair.client, name="t", handler=_echo, admit=admit)
     with pytest.raises(RequestError) as info:
         await pair.caller.request(pair.agent, tools.server_id, "tools/list")
-    assert info.value.code == McpBindingErrorCode.BACKEND_FAILED
+    assert info.value.code == McpBindingErrorCode.INTERNAL_ERROR
     assert str(info.value) == "MCP server admission check failed"
     assert info.value.data == {"details": "database down"}
 
@@ -287,10 +287,10 @@ async def test_handler_failures(pair: Pair) -> None:
             await pair.caller.request(pair.agent, tools.server_id, method)
         errors[method] = info.value
     # The server's own ACP error never poses as a binding error code
-    assert errors["boom"].code == McpBindingErrorCode.BACKEND_FAILED
+    assert errors["boom"].code == McpBindingErrorCode.INTERNAL_ERROR
     assert errors["boom"].data == {"details": "auth required", "code": -32000}
     assert errors["session"].code == McpBindingErrorCode.INVALID_PARAMS
-    assert errors["invalid"].code == McpBindingErrorCode.BACKEND_FAILED
+    assert errors["invalid"].code == McpBindingErrorCode.INTERNAL_ERROR
 
 
 async def test_duplicate_ids_and_the_active_request_limit(pair: Pair) -> None:
@@ -321,7 +321,7 @@ async def test_duplicate_ids_and_the_active_request_limit(pair: Pair) -> None:
     await asyncio.wait_for(first, TIMEOUT)
 
     assert duplicate.value.code == McpBindingErrorCode.INVALID_PARAMS
-    assert limited.value.code == McpBindingErrorCode.RESOURCE_LIMIT_EXCEEDED
+    assert limited.value.code == McpBindingErrorCode.OVERLOADED
     # The slot and the ID are free again
     await pair.caller.request(pair.agent, tools.server_id, "x", request_id="r1")
 
@@ -375,7 +375,7 @@ async def test_dispose_cancels_active_requests_and_retires_the_id(pair: Pair) ->
     assert received == [McpNotification("notifications/cleanup")]
     with pytest.raises(RequestError) as gone:
         await pair.caller.request(pair.agent, "t", "x")
-    assert gone.value.code == McpBindingErrorCode.SERVER_UNAVAILABLE
+    assert gone.value.code == McpBindingErrorCode.RESOURCE_NOT_FOUND
     with pytest.raises(ValueError, match="already registered"):
         pair.provider.register_server(pair.client, name="t", handler=_echo, server_id="t")
 
@@ -580,5 +580,5 @@ async def test_a_nested_cancelled_request_is_a_handler_failure(pair: Pair) -> No
     tools = pair.provider.register_server(pair.client, name="t", handler=handler)
     with pytest.raises(RequestError) as info:
         await pair.caller.request(pair.agent, tools.server_id, "x")
-    assert info.value.code == McpBindingErrorCode.BACKEND_FAILED
+    assert info.value.code == McpBindingErrorCode.INTERNAL_ERROR
     assert info.value.data == {"details": "Request cancelled", "code": -32800}

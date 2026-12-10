@@ -18,6 +18,10 @@
     option category.
   - `v1_adapter` passes the `quota` capability to v1 clients; `v1_compat` passes `quota`
     and `auth.status` (it dropped `auth.status` before) to v2 clients.
+- MCP-over-ACP (**breaking**, upstream #3093): binding failures use general ACP codes,
+  as the TS SDK 2.14.0 does: `-33000` -> `-32004` (Overloaded), `-33001` -> `-32002`
+  (Resource not found), `-33002` -> `-32603` (Internal error). `McpBindingErrorCode`
+  members renamed to `OVERLOADED`, `RESOURCE_NOT_FOUND`, `INTERNAL_ERROR`.
 - Reference pins moved: TypeScript SDK 2.14.0 (`e05447b`), claude-agent-acp 0.116.0
   (`3c7a142`), Python SDK `3399c42` (no changes in the watched paths).
 

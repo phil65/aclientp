@@ -297,7 +297,7 @@ async def test_closed_handler_refuses_requests(setup: Setup) -> None:
     await setup.handler.aclose()
     with pytest.raises(RequestError) as info:
         await setup.request(project, "tools/list")
-    assert info.value.code == -33002
+    assert info.value.code == -32603
 
 
 async def test_lazy_start_and_shared_handler() -> None:

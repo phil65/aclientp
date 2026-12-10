@@ -155,7 +155,7 @@ class FastMCPHandler:
             await ready
 
     async def aclose(self) -> None:
-        """Stop the server; requests still waiting fail with ``-33002``."""
+        """Stop the server; requests still waiting fail with ``-32603``."""
         # A closed handler stays closed: its finished runner makes `start` refuse
         if (runner := self._runner) is None:
             return
@@ -177,7 +177,7 @@ class FastMCPHandler:
         await self.start()
         write = self._write
         if write is None or self._runner is None or self._runner.done():
-            raise RequestError(McpBindingErrorCode.BACKEND_FAILED, "FastMCP server is not running")
+            raise RequestError(McpBindingErrorCode.INTERNAL_ERROR, "FastMCP server is not running")
         # The caller's ID is the inner JSON-RPC ID (as over HTTP), unless another
         # registration served by this handler has the same one in flight.
         rpc_id: str | int = operation.request_id
@@ -197,7 +197,7 @@ class FastMCPHandler:
             while True:
                 event = await pending.events.get()
                 if isinstance(event, _Stopped):
-                    raise RequestError(McpBindingErrorCode.BACKEND_FAILED, "FastMCP server stopped")
+                    raise RequestError(McpBindingErrorCode.INTERNAL_ERROR, "FastMCP server stopped")
                 if isinstance(event, McpOutcome):
                     return event
                 params = event.params

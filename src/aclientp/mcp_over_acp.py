@@ -85,9 +85,11 @@ _SESSION_REQUIRED = (
 
 
 class McpBindingErrorCode(IntEnum):
-    """Outer ACP error codes of the binding; never inner MCP error codes.
+    """The outer ACP error codes an ``mcp/message`` request can fail with.
 
-    An inner MCP error travels inside a successful ACP response (:class:`McpOutcome`).
+    These are general ACP codes, read together with the method that failed: the
+    binding has none of its own. They are never inner MCP error codes; an inner MCP
+    error travels inside a successful ACP response (:class:`McpOutcome`).
     """
 
     INVALID_PARAMS = -32602
@@ -95,11 +97,12 @@ class McpBindingErrorCode(IntEnum):
     ``sessionId`` the provider rejects or needs and did not get."""
     REQUEST_CANCELLED = -32800
     """The ACP operation was cancelled."""
-    RESOURCE_LIMIT_EXCEEDED = -33000
-    """A binding resource limit (``max_active_requests``) was exceeded."""
-    SERVER_UNAVAILABLE = -33001
+    OVERLOADED = -32004
+    """The receiver reached a capacity limit (``max_active_requests``); a later attempt
+    can succeed."""
+    RESOURCE_NOT_FOUND = -32002
     """No registration is available for the requested server ID."""
-    BACKEND_FAILED = -33002
+    INTERNAL_ERROR = -32603
     """The backend or transport failed without a valid MCP outcome."""
 
 
@@ -386,14 +389,14 @@ class McpOperation:
 
 type McpRequestHandler = Callable[[McpOperation], Awaitable[McpOutcome]]
 """Serves one MCP request: return the outcome, or raise :class:`McpProtocolError` for an
-inner MCP error. Any other exception (a ``RequestError`` too) is answered as ``-33002``."""
+inner MCP error. Any other exception (a ``RequestError`` too) is answered as ``-32603``."""
 
 type McpAdmitCheck = Callable[[McpAdmission], Awaitable[None] | None]
 """Admits a request by returning, rejects it by raising :class:`McpSessionError`."""
 
 
 class _BindingError(Exception):
-    """A failure detected by the binding itself, answered as ``-33002``."""
+    """A failure detected by the binding itself, answered as ``-32603``."""
 
 
 class _AdmissionError(Exception):
@@ -478,8 +481,9 @@ class McpServerRegistration:
     async def dispose(self) -> None:
         """Remove the registration.
 
-        Later requests fail with ``-33001``; active ones are cancelled (``-32800``), and
-        this returns once their handlers (and pending ``admit`` checks) have settled.
+        Later requests fail with ``-32002`` (Resource not found); active ones are
+        cancelled (``-32800``), and this returns once their handlers (and pending
+        ``admit`` checks) have settled.
         """
         await self._release()
 
@@ -534,11 +538,12 @@ class McpOverAcpProvider:
                 request ID and an active slot while it runs. Raise
                 :class:`McpSessionError` (or call ``require_session`` /
                 ``reject_session``) to reject the request with ``-32602``; any other
-                exception fails the check (``-33002``). Without it, every request
+                exception fails the check (``-32603``). Without it, every request
                 reaches the handler.
             server_id: Opaque server ID; defaults to a fresh random one. An ID can be
                 registered at most once per connection, even after it was disposed.
-            max_active_requests: Concurrently active requests; more fail with ``-33000``.
+            max_active_requests: Concurrently active requests; more fail with ``-32004``
+                (Overloaded).
 
         Raises:
             ValueError: The server ID was already registered on this connection, or
@@ -590,7 +595,7 @@ class McpOverAcpProvider:
         if server is None:
             data = {"serverId": envelope.server_id}
             raise RequestError(
-                McpBindingErrorCode.SERVER_UNAVAILABLE, "MCP server registration unavailable", data
+                McpBindingErrorCode.RESOURCE_NOT_FOUND, "MCP server registration unavailable", data
             )
         if envelope.request_id in server.active:
             data = {"serverId": envelope.server_id, "requestId": envelope.request_id}
@@ -600,7 +605,7 @@ class McpOverAcpProvider:
         if len(server.active) >= server.max_active_requests:
             data = {"serverId": envelope.server_id}
             raise RequestError(
-                McpBindingErrorCode.RESOURCE_LIMIT_EXCEEDED,
+                McpBindingErrorCode.OVERLOADED,
                 "MCP-over-ACP active request limit exceeded",
                 data,
             )
@@ -712,7 +717,7 @@ def _outer_error(exc: Exception, envelope: _Envelope) -> RequestError:
             data["sessionId"] = envelope.session_id
         return RequestError(McpBindingErrorCode.INVALID_PARAMS, str(exc), data)
     if isinstance(exc, _BindingError):
-        return RequestError(McpBindingErrorCode.BACKEND_FAILED, str(exc))
+        return RequestError(McpBindingErrorCode.INTERNAL_ERROR, str(exc))
     # Never let the server's own ACP error pose as a binding error code
     if isinstance(exc, _AdmissionError):
         message, raised = str(exc), exc.raised
@@ -721,7 +726,7 @@ def _outer_error(exc: Exception, envelope: _Envelope) -> RequestError:
     data: dict[str, Any] = {"details": _describe(raised)}
     if isinstance(raised, RequestError):
         data["code"] = raised.code
-    return RequestError(McpBindingErrorCode.BACKEND_FAILED, message, data)
+    return RequestError(McpBindingErrorCode.INTERNAL_ERROR, message, data)
 
 
 def _describe(exc: BaseException) -> str:
@@ -850,7 +855,7 @@ class McpOverAcpCaller:
             ValueError: ``tool_call_id`` without ``session_id``, or ``request_id`` is
                 already active for this server.
             RequestError: An outer ACP failure: cancellation, a binding error, or an
-                invalid response carrier (``-33002``).
+                invalid response carrier (``-32603``).
             ConnectionError: The connection is closed.
         """
         if tool_call_id is not None and session_id is None:
@@ -888,7 +893,7 @@ class McpOverAcpCaller:
             routes.pop(key, None)
         if (outcome := McpOutcome.from_wire(response)) is None:
             raise RequestError(
-                McpBindingErrorCode.BACKEND_FAILED,
+                McpBindingErrorCode.INTERNAL_ERROR,
                 "Invalid MCP-over-ACP response carrier",
                 {"response": response},
             )
