@@ -32,6 +32,7 @@ from aclientp.schema.providers import (
     ListProvidersRequest,
     SetProviderRequest,
 )
+from aclientp.schema.quota import QuotaStatusRequest
 from aclientp.schema.session_state import SessionArchiveFilter  # noqa: TC001
 
 
@@ -443,6 +444,7 @@ ClientRequest = (
     | AuthenticateRequest
     | LogoutRequest
     | AuthStatusRequest
+    | QuotaStatusRequest
     | NewSessionRequest
     | LoadSessionRequest
     | ListSessionsRequest

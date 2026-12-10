@@ -72,15 +72,19 @@ class SessionInfoUpdate(AnnotatedObject):
 
 
 class UsageUpdate(AnnotatedObject):
-    """Context window and cost of the session."""
+    """Context window and cost of the session, as a patch.
+
+    Omitted fields leave the last reported values unchanged, ``None`` clears a value.
+    A ``_meta`` object patches the stored metadata by top-level key.
+    """
 
     session_update: Literal["usage_update"] = Field(default="usage_update", init=False)
 
-    used: int = Field(ge=0)
-    """Tokens currently in the context."""
+    used: int | MISSING | None = Field(default=MISSING, ge=0)
+    """Tokens currently in the context; omitted leaves it unchanged, ``None`` clears it."""
 
-    size: int = Field(ge=0)
-    """Total context window size in tokens."""
+    size: int | MISSING | None = Field(default=MISSING, ge=0)
+    """Total context window size in tokens; omitted leaves it unchanged, ``None`` clears it."""
 
     cost: DefaultOnError[Cost | MISSING | None] = MISSING
     """Cumulative session cost; omitted leaves the last cost unchanged, ``None`` clears it."""

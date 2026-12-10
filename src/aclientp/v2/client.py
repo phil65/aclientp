@@ -65,6 +65,9 @@ if TYPE_CHECKING:
         NewSessionResponse,
         PromptRequest,
         PromptResponse,
+        QuotaStatusRequest,
+        QuotaStatusResponse,
+        QuotaStatusUpdateNotification,
         RequestPermissionRequest,
         RequestPermissionResponse,
         ResumeSessionRequest,
@@ -117,6 +120,9 @@ class Client:
     async def auth_status_update(self, params: AuthStatusUpdateNotification) -> None:
         """Handle ``auth/status_update``."""
 
+    async def quota_status_update(self, params: QuotaStatusUpdateNotification) -> None:
+        """**UNSTABLE**: Handle ``quota/status_update``: the snapshot replaces the held one."""
+
     async def mcp_notification(self, params: MessageMcpNotification) -> None:
         """Handle an ``mcp/message`` notification."""
 
@@ -137,6 +143,7 @@ def _notification_handlers(client: Client) -> dict[str, Callable[[Any], Awaitabl
         "session/update": client.session_update,
         "elicitation/complete": client.complete_elicitation,
         "auth/status_update": client.auth_status_update,
+        "quota/status_update": client.quota_status_update,
         "mcp/message": client.mcp_notification,
     }
 
@@ -253,6 +260,11 @@ class ClientSideConnection:
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         """Send ``auth/status``."""
         response: AuthStatusResponse = await self._request("auth/status", params)
+        return response
+
+    async def quota_status(self, params: QuotaStatusRequest) -> QuotaStatusResponse:
+        """**UNSTABLE**: Send ``quota/status``."""
+        response: QuotaStatusResponse = await self._request("quota/status", params)
         return response
 
     async def list_providers(self, params: ListProvidersRequest) -> ListProvidersResponse:

@@ -362,7 +362,7 @@ class LogoutCapabilities(AnnotatedObject):
 
 
 class AuthStatusCapabilities(AnnotatedObject):
-    """**UNSTABLE**: Support for ``auth/status`` and ``auth/status_update``."""
+    """Support for ``auth/status`` and ``auth/status_update``."""
 
 
 class AgentAuthCapabilities(AnnotatedObject):
@@ -372,7 +372,14 @@ class AgentAuthCapabilities(AnnotatedObject):
     """Whether the agent supports the logout method."""
 
     status: DefaultOnError[AuthStatusCapabilities | None] = None
-    """**UNSTABLE**: Whether the agent supports ``auth/status``."""
+    """Whether the agent supports ``auth/status``."""
+
+
+class QuotaCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Quota capabilities supported by the agent.
+
+    ``{}`` means the agent supports ``quota/status`` and can send ``quota/status_update``.
+    """
 
 
 class ProvidersCapabilities(AnnotatedObject):
@@ -395,6 +402,9 @@ class AgentCapabilities(AnnotatedObject):
 
     providers: DefaultOnError[ProvidersCapabilities | None] = None
     """**UNSTABLE**: LLM provider configuration support."""
+
+    quota: DefaultOnError[QuotaCapabilities | None] = None
+    """**UNSTABLE**: Support for ``quota/status`` and ``quota/status_update``."""
 
     load_session: DefaultOnError[bool | None] = False
     """Whether the agent supports `session/load`."""

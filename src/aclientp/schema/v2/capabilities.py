@@ -43,7 +43,10 @@ class ClientAuthCapabilities(AnnotatedObject):
 
 
 class AuthStatusCapabilities(AnnotatedObject):
-    """**UNSTABLE**: Auth status capabilities supported by the agent."""
+    """Auth status capabilities supported by the agent.
+
+    ``{}`` means the agent supports ``auth/status`` and can send ``auth/status_update``.
+    """
 
 
 class AgentAuthCapabilities(AnnotatedObject):
@@ -51,6 +54,13 @@ class AgentAuthCapabilities(AnnotatedObject):
 
     status: DefaultOnError[AuthStatusCapabilities | MISSING | None] = MISSING
     """Whether the agent supports the ``auth/status`` method."""
+
+
+class QuotaCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Quota capabilities supported by the agent.
+
+    ``{}`` means the agent supports ``quota/status`` and can send ``quota/status_update``.
+    """
 
 
 class ElicitationFormCapabilities(AnnotatedObject):
@@ -325,3 +335,6 @@ class AgentCapabilities(AnnotatedObject):
 
     providers: DefaultOnError[ProvidersCapabilities | MISSING | None] = MISSING
     """Provider configuration capabilities supported by the agent."""
+
+    quota: DefaultOnError[QuotaCapabilities | MISSING | None] = MISSING
+    """**UNSTABLE**: Whether the agent supports ``quota/status`` and ``quota/status_update``."""

@@ -39,6 +39,8 @@ if TYPE_CHECKING:
         NewSessionResponse,
         PromptRequest,
         PromptResponse,
+        QuotaStatusRequest,
+        QuotaStatusResponse,
         ResumeSessionRequest,
         ResumeSessionResponse,
         SessionOptionsRequest,
@@ -126,6 +128,10 @@ class Agent(Protocol):
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         """**UNSTABLE**."""
         raise RequestError.method_not_found("auth/status")
+
+    async def quota_status(self, params: QuotaStatusRequest) -> QuotaStatusResponse:
+        """**UNSTABLE**: Snapshot of the quota pools (``quota/status``)."""
+        raise RequestError.method_not_found("quota/status")
 
     async def list_providers(self, params: ListProvidersRequest) -> ListProvidersResponse:
         """**UNSTABLE**."""

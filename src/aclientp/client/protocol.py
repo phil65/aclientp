@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         MessageMcpNotification,
         MessageMcpRequest,
         MessageMcpResponse,
+        QuotaStatusUpdateNotification,
         ReadTextFileRequest,
         ReadTextFileResponse,
         ReleaseTerminalRequest,
@@ -80,6 +81,10 @@ class Client(Protocol):
 
     async def auth_status_update(self, params: AuthStatusUpdateNotification) -> None:
         """**UNSTABLE**: The agent's authentication state changed."""
+        return
+
+    async def quota_status_update(self, params: QuotaStatusUpdateNotification) -> None:
+        """**UNSTABLE**: A new quota snapshot replaces the one the client holds."""
         return
 
     async def mcp_message(self, params: MessageMcpRequest) -> MessageMcpResponse:

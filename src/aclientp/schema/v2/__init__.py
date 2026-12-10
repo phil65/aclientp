@@ -83,6 +83,7 @@ from aclientp.schema.v2.capabilities import (
     SessionSystemPromptOverrideCapabilities,
     SessionTitleCapabilities,
     TerminalAuthCapabilities,
+    QuotaCapabilities,
 )
 from aclientp.schema.v2.commands import (
     AvailableCommand,
@@ -140,6 +141,11 @@ from aclientp.schema.v2.common import (
     UNSUPPORTED_PROTOCOL_VERSION,
     UnsupportedProtocolVersionErrorData,
     Usage,
+    OVERLOADED,
+    QUOTA_EXCEEDED,
+    QuotaExceededErrorData,
+    QuotaMeterId,
+    QuotaPoolId,
 )
 from aclientp.schema.v2.config_options import (
     BooleanSessionConfigOption,
@@ -327,6 +333,15 @@ from aclientp.schema.v2.providers import (
     SetProviderRequest,
     SetProviderResponse,
 )
+from aclientp.schema.v2.quota import (
+    QuotaMeter,
+    QuotaMeterStatus,
+    QuotaPool,
+    QuotaPoolState,
+    QuotaStatusRequest,
+    QuotaStatusResponse,
+    QuotaStatusUpdateNotification,
+)
 from aclientp.schema.v2.session_updates import (
     AvailableCommandsUpdate,
     CompactionStatus,
@@ -442,10 +457,12 @@ __all__ = [
     "METHOD_NOT_FOUND",
     "MISSING",
     "OTHER_TAG",
+    "OVERLOADED",
     "PARSE_ERROR",
     "PROTOCOL_NOTIFICATIONS",
     "PROXY_NOTIFICATIONS",
     "PROXY_REQUESTS",
+    "QUOTA_EXCEEDED",
     "REQUEST_CANCELLED",
     "RESOURCE_NOT_FOUND",
     "UNSUPPORTED_PROTOCOL_VERSION",
@@ -660,6 +677,17 @@ __all__ = [
     "ProxySuccessorNotification",
     "ProxySuccessorRequest",
     "ProxySuccessorResponse",
+    "QuotaCapabilities",
+    "QuotaExceededErrorData",
+    "QuotaMeter",
+    "QuotaMeterId",
+    "QuotaMeterStatus",
+    "QuotaPool",
+    "QuotaPoolId",
+    "QuotaPoolState",
+    "QuotaStatusRequest",
+    "QuotaStatusResponse",
+    "QuotaStatusUpdateNotification",
     "ReplayComplete",
     "ReplayFrom",
     "ReplayFromStart",

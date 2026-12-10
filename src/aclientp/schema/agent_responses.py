@@ -14,6 +14,7 @@ from aclientp.schema.providers import (
     ListProvidersResponse,
     SetProviderResponse,
 )
+from aclientp.schema.quota import QuotaStatusResponse
 from aclientp.schema.session_state import SessionInfo, SessionModeState, SessionStatus
 from aclientp.schema.session_updates import Usage  # noqa: TC001
 
@@ -319,6 +320,7 @@ AgentResponse = (
     | AuthenticateResponse
     | LogoutResponse
     | AuthStatusResponse
+    | QuotaStatusResponse
     | NewSessionResponse
     | LoadSessionResponse
     | ForkSessionResponse

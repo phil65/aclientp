@@ -41,6 +41,12 @@ ElicitationId = str
 AuthMethodId = str
 """Unique identifier of an authentication method."""
 
+QuotaPoolId = str
+"""**UNSTABLE**: Identifies a quota pool, unique within a snapshot."""
+
+QuotaMeterId = str
+"""**UNSTABLE**: Identifies a quota meter, unique within its pool."""
+
 ProviderId = str
 """**UNSTABLE**: Unique identifier of an LLM provider."""
 
@@ -104,6 +110,11 @@ REQUEST_CANCELLED = -32800
 AUTH_REQUIRED = -32000
 RESOURCE_NOT_FOUND = -32002
 UNSUPPORTED_PROTOCOL_VERSION = -32022
+QUOTA_EXCEEDED = -32003
+"""**UNSTABLE**: A quota limit was reached; the data is a :class:`QuotaExceededErrorData`."""
+OVERLOADED = -32004
+"""**UNSTABLE**: The receiver, or a service it depends on, is at capacity; a later attempt
+can succeed."""
 
 ERROR_CODES: dict[int, str] = {
     PARSE_ERROR: "Parse error",
@@ -115,6 +126,8 @@ ERROR_CODES: dict[int, str] = {
     AUTH_REQUIRED: "Authentication required",
     RESOURCE_NOT_FOUND: "Resource not found",
     UNSUPPORTED_PROTOCOL_VERSION: "Unsupported protocol version",
+    QUOTA_EXCEEDED: "Quota exceeded",
+    OVERLOADED: "Overloaded",
 }
 """Error codes the protocol defines, with their standard messages."""
 
@@ -136,8 +149,27 @@ class SessionNotFoundErrorData(AnnotatedObject):
     """The session ID from the request."""
 
 
+class QuotaExceededErrorData(AnnotatedObject):
+    """**UNSTABLE**: Data of the ``-32003`` (Quota exceeded) error.
+
+    ``pool_id`` and ``meter_id`` match the snapshot from ``quota/status`` or
+    ``quota/status_update``; agents that do not advertise the ``quota`` capability
+    SHOULD omit them.
+    """
+
+    pool_id: DefaultOnError[QuotaPoolId | MISSING | None] = MISSING
+    """The pool whose limit was reached."""
+
+    meter_id: DefaultOnError[QuotaMeterId | MISSING | None] = MISSING
+    """The meter whose limit was reached, in that pool."""
+
+    resets_at: DefaultOnError[str | MISSING | None] = MISSING
+    """RFC 3339 timestamp of when the limit resets (repeats the meter's ``resetsAt``)."""
+
+
 ErrorData = Annotated[
-    UnsupportedProtocolVersionErrorData | SessionNotFoundErrorData | Any, OPEN_UNION
+    UnsupportedProtocolVersionErrorData | SessionNotFoundErrorData | QuotaExceededErrorData | Any,
+    OPEN_UNION,
 ]
 """Data of an :class:`Error`: a shape ACP defines, or any other value."""
 

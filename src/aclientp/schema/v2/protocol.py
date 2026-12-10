@@ -46,6 +46,11 @@ from aclientp.schema.v2.providers import (
     SetProviderRequest,
     SetProviderResponse,
 )
+from aclientp.schema.v2.quota import (
+    QuotaStatusRequest,
+    QuotaStatusResponse,
+    QuotaStatusUpdateNotification,
+)
 from aclientp.schema.v2.session_updates import UpdateSessionNotification
 from aclientp.schema.v2.sessions import (
     ArchiveSessionRequest,
@@ -87,6 +92,7 @@ AgentMethod = Literal[
     "providers/disable",
     "providers/list",
     "providers/set",
+    "quota/status",
     "session/archive",
     "session/cancel",
     "session/close",
@@ -111,6 +117,7 @@ ClientMethod = Literal[
     "elicitation/complete",
     "elicitation/create",
     "mcp/message",
+    "quota/status_update",
     "session/request_permission",
     "session/update",
 ]
@@ -279,6 +286,7 @@ AGENT_REQUESTS: dict[str, RequestTypes] = {
     "providers/list": RequestTypes.of(ListProvidersRequest, ListProvidersResponse),
     "providers/set": RequestTypes.of(SetProviderRequest, SetProviderResponse),
     "providers/disable": RequestTypes.of(DisableProviderRequest, DisableProviderResponse),
+    "quota/status": RequestTypes.of(QuotaStatusRequest, QuotaStatusResponse),
     "session/new": RequestTypes.of(NewSessionRequest, NewSessionResponse),
     "session/resume": RequestTypes.of(ResumeSessionRequest, ResumeSessionResponse),
     "session/fork": RequestTypes.of(ForkSessionRequest, ForkSessionResponse),
@@ -319,6 +327,7 @@ CLIENT_NOTIFICATIONS: dict[str, TypeAdapter[Any]] = {
     "session/update": TypeAdapter(UpdateSessionNotification),
     "elicitation/complete": TypeAdapter(CompleteElicitationNotification),
     "auth/status_update": TypeAdapter(AuthStatusUpdateNotification),
+    "quota/status_update": TypeAdapter(QuotaStatusUpdateNotification),
     "mcp/message": TypeAdapter(MessageMcpNotification),
 }
 """Notifications the client handles."""

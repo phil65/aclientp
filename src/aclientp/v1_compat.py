@@ -250,6 +250,12 @@ def _normalize_initialize_result(
         session["systemPrompt"] = system_prompt_cap
 
     capabilities: _JsonRecord = {"session": session}
+    if isinstance(raw_auth_caps := caps.get("auth"), dict) and isinstance(
+        status_cap := raw_auth_caps.get("status"), dict
+    ):
+        capabilities["auth"] = {"status": status_cap}
+    if isinstance(quota_cap := caps.get("quota"), dict):
+        capabilities["quota"] = quota_cap
     if isinstance(caps_meta := caps.get("_meta"), dict):
         capabilities["_meta"] = caps_meta
 

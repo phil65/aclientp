@@ -65,6 +65,9 @@ if TYPE_CHECKING:
         NewSessionResponse,
         PromptRequest,
         PromptResponse,
+        QuotaStatusRequest,
+        QuotaStatusResponse,
+        QuotaStatusUpdateNotification,
         RequestPermissionRequest,
         RequestPermissionResponse,
         ResumeSessionRequest,
@@ -112,6 +115,10 @@ class Agent:
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         """Handle ``auth/status``."""
         raise RequestError.method_not_found("auth/status")
+
+    async def quota_status(self, params: QuotaStatusRequest) -> QuotaStatusResponse:
+        """**UNSTABLE**: Handle ``quota/status``."""
+        raise RequestError.method_not_found("quota/status")
 
     async def list_providers(self, params: ListProvidersRequest) -> ListProvidersResponse:
         """Handle ``providers/list``."""
@@ -216,6 +223,7 @@ def _request_handlers(agent: Agent) -> dict[str, Callable[[Any], Awaitable[BaseM
         "auth/login": agent.login,
         "auth/logout": agent.logout,
         "auth/status": agent.auth_status,
+        "quota/status": agent.quota_status,
         "providers/list": agent.list_providers,
         "providers/set": agent.set_provider,
         "providers/disable": agent.disable_provider,
@@ -424,6 +432,10 @@ class AgentSideConnection:
     async def auth_status_update(self, params: AuthStatusUpdateNotification) -> None:
         """Report a change of the authentication status (``auth/status_update``)."""
         await self._conn.send_notification("auth/status_update", to_wire(params))
+
+    async def quota_status_update(self, params: QuotaStatusUpdateNotification) -> None:
+        """**UNSTABLE**: Send a new quota snapshot (``quota/status_update``)."""
+        await self._conn.send_notification("quota/status_update", to_wire(params))
 
     async def mcp_message(self, params: MessageMcpRequest) -> MessageMcpResponse:
         """Send an ``mcp/message`` request to the client."""

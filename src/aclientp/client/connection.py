@@ -31,6 +31,8 @@ from aclientp.schema import (
     MessageMcpResponse,
     NewSessionResponse,
     PromptResponse,
+    QuotaStatusResponse,
+    QuotaStatusUpdateNotification,
     ReadTextFileRequest,
     ReleaseTerminalRequest,
     RequestPermissionRequest,
@@ -76,6 +78,7 @@ if TYPE_CHECKING:
         LogoutRequest,
         NewSessionRequest,
         PromptRequest,
+        QuotaStatusRequest,
         ResumeSessionRequest,
         SessionOptionsRequest,
         SessionStatusRequest,
@@ -169,6 +172,10 @@ class ClientSideConnection(Agent):
 
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         return await self._request("auth/status", params, AuthStatusResponse)
+
+    async def quota_status(self, params: QuotaStatusRequest) -> QuotaStatusResponse:
+        """**UNSTABLE**: Ask for a snapshot of the agent's quota pools."""
+        return await self._request("quota/status", params, QuotaStatusResponse)
 
     async def list_providers(self, params: ListProvidersRequest) -> ListProvidersResponse:
         return await self._request("providers/list", params, ListProvidersResponse)
@@ -274,6 +281,9 @@ async def _handle_client_method(  # noqa: PLR0911
             return None
         case "auth/status_update":
             await client.auth_status_update(AuthStatusUpdateNotification.model_validate(params))
+            return None
+        case "quota/status_update":
+            await client.quota_status_update(QuotaStatusUpdateNotification.model_validate(params))
             return None
         case "mcp/message" if is_notification:
             await client.mcp_notification(MessageMcpNotification.model_validate(params))

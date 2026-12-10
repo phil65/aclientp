@@ -35,6 +35,7 @@ from aclientp.schema import (
     MessageMcpResponse,
     NewSessionRequest,
     PromptRequest,
+    QuotaStatusRequest,
     ReadTextFileRequest,
     ReadTextFileResponse,
     ReleaseTerminalRequest,
@@ -73,6 +74,7 @@ if TYPE_CHECKING:
         AuthStatusUpdateNotification,
         CreateTerminalRequest,
         KillTerminalRequest,
+        QuotaStatusUpdateNotification,
         ReadTextFileRequest,
         ReleaseTerminalRequest,
         RequestPermissionRequest,
@@ -243,6 +245,11 @@ class AgentSideConnection(Client):
         dct = params.model_dump(mode="json", by_alias=True, exclude_none=True)
         await self._conn.send_notification("auth/status_update", dct)
 
+    async def quota_status_update(self, params: QuotaStatusUpdateNotification) -> None:
+        """**UNSTABLE**: Send the client a new quota snapshot (``quota/status_update``)."""
+        dct = params.model_dump(mode="json", by_alias=True, exclude_none=True)
+        await self._conn.send_notification("quota/status_update", dct)
+
     async def mcp_message(self, params: MessageMcpRequest) -> MessageMcpResponse:
         """**UNSTABLE**: Send an inner MCP request to an ``acp`` MCP server the client declared."""
         dct = params.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -304,6 +311,10 @@ async def _agent_handler(  # noqa: PLR0911
         case "auth/status":
             return await agent.auth_status(
                 AuthStatusRequest.model_validate({} if params is None else params)
+            )
+        case "quota/status":
+            return await agent.quota_status(
+                QuotaStatusRequest.model_validate({} if params is None else params)
             )
         case "providers/list":
             return await agent.list_providers(

@@ -10,6 +10,7 @@ from aclientp.schema.common import AuthAccount, AuthState  # noqa: TC001
 from aclientp.schema.elicitation import ElicitationCompleteNotification
 from aclientp.schema.lenient import DefaultOnError, SkipInvalidItems  # noqa: TC001
 from aclientp.schema.mcp import MessageMcpNotification
+from aclientp.schema.quota import QuotaStatusUpdateNotification
 from aclientp.schema.session_updates import SessionUpdate  # noqa: TC001
 
 
@@ -91,6 +92,7 @@ AgentNotification = (
     SessionNotification
     | ElicitationCompleteNotification
     | AuthStatusUpdateNotification
+    | QuotaStatusUpdateNotification
     | MessageMcpNotification
     | CancelRequestNotification
     | ExtNotification

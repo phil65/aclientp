@@ -83,6 +83,7 @@ from aclientp.schema.capabilities import (
     SessionTitleCapabilities,
     SubagentCapabilities,
     SubagentSessionCapabilities,
+    QuotaCapabilities,
 )
 from aclientp.schema.client_requests import (
     ArchiveSessionRequest,
@@ -140,6 +141,8 @@ from aclientp.schema.common import (
     Error,
     ErrorCode,
     Implementation,
+    OVERLOADED,
+    QUOTA_EXCEEDED,
 )
 from aclientp.schema.cursors import (
     AgentMessageCursorAnchor,
@@ -227,6 +230,17 @@ from aclientp.schema.notifications import (
     ClientNotification,
     ExtNotification,
     SessionNotification,
+)
+from aclientp.schema.quota import (
+    QuotaMeter,
+    QuotaMeterId,
+    QuotaMeterStatus,
+    QuotaPool,
+    QuotaPoolId,
+    QuotaPoolState,
+    QuotaStatusRequest,
+    QuotaStatusResponse,
+    QuotaStatusUpdateNotification,
 )
 from aclientp.schema.providers import (
     DisableProviderRequest,
@@ -318,8 +332,10 @@ __all__ = [
     "INVALID_PARAMS",
     "INVALID_REQUEST",
     "METHOD_NOT_FOUND",
+    "OVERLOADED",
     "PARSE_ERROR",
     "PROTOCOL_VERSION",
+    "QUOTA_EXCEEDED",
     "REQUEST_CANCELLED",
     "RESOURCE_NOT_FOUND",
     "AcpMcpServer",
@@ -487,6 +503,16 @@ __all__ = [
     "ProxyMethod",
     "ProxySuccessorNotification",
     "ProxySuccessorRequest",
+    "QuotaCapabilities",
+    "QuotaMeter",
+    "QuotaMeterId",
+    "QuotaMeterStatus",
+    "QuotaPool",
+    "QuotaPoolId",
+    "QuotaPoolState",
+    "QuotaStatusRequest",
+    "QuotaStatusResponse",
+    "QuotaStatusUpdateNotification",
     "ReadTextFileRequest",
     "ReadTextFileResponse",
     "ReleaseTerminalRequest",

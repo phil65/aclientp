@@ -142,6 +142,12 @@ INTERNAL_ERROR = -32603
 REQUEST_CANCELLED = -32800
 AUTH_REQUIRED = -32000
 RESOURCE_NOT_FOUND = -32002
+QUOTA_EXCEEDED = -32003
+"""**UNSTABLE**: A quota limit was reached; the data is a ``QuotaExceededErrorData`` object
+(``poolId``, ``meterId``, ``resetsAt``, all optional)."""
+OVERLOADED = -32004
+"""**UNSTABLE**: The receiver, or a service it depends on, is at capacity; a later attempt
+can succeed."""
 
 ErrorCode = int
 """JSON-RPC error code. See the ``*_ERROR`` / ``*_REQUIRED`` constants for predefined codes."""

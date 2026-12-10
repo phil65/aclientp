@@ -323,9 +323,44 @@ class _SessionState:
     streamed_message_ids: set[str] = field(default_factory=set)
     loads: int = 0
     """``session/load`` requests in flight: only their replay carries user messages to v1."""
+    usage: JsonRecord = field(default_factory=dict)
+    """Values of the v2 ``usage_update`` patches so far; v1 needs ``used`` and ``size`` in each."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
+
+
+def _apply_usage_patch(state: JsonRecord, update: JsonRecord) -> JsonRecord | None:
+    """Apply a v2 ``usage_update`` patch to ``state``; return the v1 update, if it can be sent.
+
+    v2 sends patches (an omitted field stays, ``null`` clears it, ``_meta`` is patched
+    by top-level key); a v1 update carries ``used`` and ``size`` every time. Without
+    both known, nothing is sent.
+    """
+    for key in ("used", "size", "cost"):
+        if key in update:
+            if update[key] is None:
+                state.pop(key, None)
+            else:
+                state[key] = update[key]
+    if "_meta" in update:
+        patch = update["_meta"]
+        if patch is None:
+            state.pop("_meta", None)
+        elif isinstance(patch, dict):
+            meta = dict(state.get("_meta") or {})
+            for k, v in patch.items():
+                if v is None:
+                    meta.pop(k, None)
+                else:
+                    meta[k] = v
+            state["_meta"] = meta
+    if not isinstance(state.get("used"), int) or not isinstance(state.get("size"), int):
+        return None
+    out: JsonRecord = {"sessionUpdate": "usage_update", **state}
+    if not out.get("_meta"):
+        out.pop("_meta", None)
+    return out
 
 
 def _marker_enabled(mapping: object, key: str) -> bool:
@@ -501,6 +536,8 @@ def _translate_initialize_response_to_v1(result: JsonRecord) -> JsonRecord:
         agent_caps["auth"] = auth_caps_v1
     if isinstance(providers_cap := caps.get("providers"), dict):
         agent_caps["providers"] = providers_cap
+    if isinstance(quota_cap := caps.get("quota"), dict):
+        agent_caps["quota"] = quota_cap
     if isinstance(c_meta := caps.get("_meta"), dict):
         agent_caps["_meta"] = c_meta
 
@@ -1932,8 +1969,8 @@ class _V1AdapterBridge:
             case "config_option_update":
                 frames = self._translate_config_option_update(session_id, session, update)
             case "usage_update":
-                v1_usage = {k: v for k, v in update.items() if v is not None}
-                frames = [self._encode_session_update(session_id, v1_usage)]
+                if (v1_usage := _apply_usage_patch(session.usage, update)) is not None:
+                    frames = [self._encode_session_update(session_id, v1_usage)]
             case "session_info_update":
                 v1_info = {k: v for k, v in update.items() if v is not None}
                 frames = [self._encode_session_update(session_id, v1_info)]

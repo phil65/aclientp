@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Schema sync to `schema-v1.37.0` and `schema-v2.0.0-beta.6`:
+  - Quota status (**unstable**, both versions): `quota/status` (agent method,
+    `quota_status` on the agent protocols, sent by both client connections),
+    `quota/status_update` (client notification, `quota_status_update` on both agent
+    connections and client protocols), `AgentCapabilities.quota`, the `QuotaPool` /
+    `QuotaMeter` models, and the error codes `QUOTA_EXCEEDED` (`-32003`) and `OVERLOADED`
+    (`-32004`). v2 `ErrorData` gains `QuotaExceededErrorData`; custom error data stays
+    whole (all of its fields are optional, so it matches any object).
+  - v2 `UsageUpdate.used` / `size` are patch fields (optional; omitted keeps the last
+    value, `None` clears it). **Breaking** for code that reads them as `int`.
+    `v1_adapter` keeps the reported usage per session and sends v1 a full update once
+    `used` and `size` are known (v1 needs both), with `cost` and a patched `_meta`.
+  - Stabilized upstream, wire unchanged: auth status, session titles, the `speed` config
+    option category.
+  - `v1_adapter` passes the `quota` capability to v1 clients; `v1_compat` passes `quota`
+    and `auth.status` (it dropped `auth.status` before) to v2 clients.
+- Reference pins moved: TypeScript SDK 2.14.0 (`e05447b`), claude-agent-acp 0.116.0
+  (`3c7a142`), Python SDK `3399c42` (no changes in the watched paths).
+
 - `v1_adapter`: a v2 agent's `user_message` / `user_message_chunk` reaches a v1 client only
   during a `session/load` replay. v2 agents echo every inserted prompt (the v2 prompt
   lifecycle, and prompt delivery below); a v1 client shows its own prompts itself, so
