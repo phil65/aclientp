@@ -42,6 +42,7 @@ from aclientp.schema.v2 import (
     AgentThoughtChunk,
     AvailableCommandsUpdate,
     BooleanSessionConfigOption,
+    CancelSessionNotification,
     CloseSessionRequest,
     Command,
     ConfigOptionUpdate,
@@ -1991,3 +1992,73 @@ async def test_session_list_fallback_and_forwarding() -> None:
     finally:
         await conn2.close()
         await mock2.close()
+
+
+async def test_session_cancel_cancels_pending_v1_permission_requests() -> None:
+    """v2: the agent cancels its permission requests on session/cancel; a v1 agent does not.
+
+    A v1 agent waits for the client's `cancelled` outcome, while a v2 client waits for
+    the agent's `$/cancel_request`: without the adapter both would wait forever.
+    """
+    writer, reader, peer = make_streams()
+    permission_answer: list[dict[str, Any]] = []
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        response = await request_client(
+            "session/request_permission",
+            {
+                "sessionId": params["sessionId"],
+                "toolCall": {"toolCallId": "tc-1", "title": "rm -rf build"},
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+            },
+        )
+        permission_answer.append(response)
+        return {"stopReason": "cancelled"}
+
+    class WaitingV2Client(RecordingV2Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.permission_asked = asyncio.Event()
+            self.permission_cancelled = asyncio.Event()
+
+        async def request_permission(
+            self, params: RequestPermissionRequest
+        ) -> RequestPermissionResponse:
+            self.permission_asked.set()
+            try:
+                await asyncio.Event().wait()  # the user never answers
+            except asyncio.CancelledError:
+                self.permission_cancelled.set()
+                raise
+            raise AssertionError
+
+    mock = MockV1Agent(peer, protocol_version=1, on_prompt=on_prompt)
+    client = WaitingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(session_id=session.session_id, prompt=[TextContent(text="Hi")])
+            ),
+            TIMEOUT,
+        )
+        await asyncio.wait_for(client.permission_asked.wait(), TIMEOUT)
+        await conn.cancel(CancelSessionNotification(session_id=session.session_id))
+        await asyncio.wait_for(client.permission_cancelled.wait(), TIMEOUT)
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        assert permission_answer[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+        idle = next(
+            n.update for n in client.updates if isinstance(n.update, IdleStateSessionUpdate)
+        )
+        assert idle.stop_reason == "cancelled"
+    finally:
+        await conn.close()
+        await mock.close()

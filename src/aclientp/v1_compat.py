@@ -24,6 +24,7 @@ from anyio.abc import ByteReceiveStream, ByteSendStream
 from aclientp._v1_common import (
     INTERNAL_ERROR as _INTERNAL_ERROR,
     METHOD_NOT_FOUND as _METHOD_NOT_FOUND,
+    REQUEST_CANCELLED as _REQUEST_CANCELLED,
     V1_PROTOCOL_VERSION as _V1_PROTOCOL_VERSION,
     V2_PROTOCOL_VERSION as _V2_PROTOCOL_VERSION,
     CompatMode as _Mode,
@@ -586,6 +587,8 @@ class _V1CompatBridge:
         self.prompt_seq = 0
         self.in_flight: dict[_IdKey, _InFlightRequest] = {}
         self.sessions: dict[str, _SessionState] = {}
+        self.pending_permissions: dict[_IdKey, tuple[Any, str]] = {}
+        """Unanswered ``session/request_permission`` requests of the agent: id, session."""
         self.to_client: deque[bytes] = deque()
         self._to_client_event: asyncio.Event | None = None
 
@@ -625,12 +628,44 @@ class _V1CompatBridge:
                 self.in_flight[key] = _InFlightInitialize()
             return msg
 
+        if method is None and key is not None and key in self.pending_permissions:
+            return self._handle_outgoing_permission_response(msg, key)
+        if method in ("session/cancel", "session/close"):
+            self._cancel_pending_permissions(msg.get("params"))
         if key is None or not isinstance(method, str):
             return msg
 
         raw_params = msg.get("params")
         params: _JsonRecord = raw_params if isinstance(raw_params, dict) else {}
         return self._handle_outgoing_v1_request(msg, key, method, params)
+
+    def _cancel_pending_permissions(self, params: object) -> None:
+        """Cancel the session's permission requests, as a v2 agent must on ``session/cancel``.
+
+        A v1 agent instead waits for the client to answer them with ``cancelled``; a v2
+        client waits for the agent's ``$/cancel_request``. The client's cancellation
+        (``-32800``) reaches the v1 agent as the ``cancelled`` outcome.
+        """
+        if not isinstance(params, dict) or not isinstance(sid := params.get("sessionId"), str):
+            return
+        for request_id, session_id in list(self.pending_permissions.values()):
+            if session_id == sid:
+                self.enqueue_message({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel_request",
+                    "params": {"requestId": request_id},
+                })
+
+    def _handle_outgoing_permission_response(self, msg: _JsonRecord, key: _IdKey) -> _JsonRecord:
+        del self.pending_permissions[key]
+        error = msg.get("error")
+        if isinstance(error, dict) and error.get("code") == _REQUEST_CANCELLED:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"outcome": {"outcome": "cancelled"}},
+            }
+        return msg
 
     def _handle_outgoing_v1_request(
         self,
@@ -1163,6 +1198,10 @@ class _V1CompatBridge:
                 v2_params["subject"] = subject
             if isinstance(meta := params.get("_meta"), dict):
                 v2_params["_meta"] = meta
+            if (key := _id_key(msg["id"])) is not None and isinstance(
+                session_id := params.get("sessionId"), str
+            ):
+                self.pending_permissions[key] = (msg["id"], session_id)
             self.enqueue_message({
                 "jsonrpc": "2.0",
                 "id": msg["id"],

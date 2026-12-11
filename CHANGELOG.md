@@ -7,6 +7,11 @@
   allows; the ack then answers it with that `idle`. A prompt the v2 agent cancels before
   insertion (`-32800` after `session/cancel`) reaches the v1 client as
   `stopReason: "cancelled"` instead of a JSON-RPC error.
+- `v1_compat`: `session/cancel` (and `session/close`) cancels the v1 agent's pending
+  `session/request_permission` requests with `$/cancel_request` to the v2 client, as a v2
+  agent must; the client's `-32800` reaches the v1 agent as the `cancelled` outcome.
+  Before, the v1 agent waited for the client's answer and the v2 client for the agent's
+  cancellation, so a cancelled turn with an open permission prompt never ended.
 - Schema sync to `schema-v1.37.0` and `schema-v2.0.0-beta.6`:
   - Quota status (**unstable**, both versions): `quota/status` (agent method,
     `quota_status` on the agent protocols, sent by both client connections),
