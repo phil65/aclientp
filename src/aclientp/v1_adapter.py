@@ -20,7 +20,11 @@ Concurrent ``session/prompt`` handling:
     v1 prompt the agent had accepted (answered the v2 prompt) by then, with its
     ``stopReason``/``usage`` (or a JSON-RPC error when ``stopReason == "error"``
     or ``error`` is present): prompts steered into a running turn and prompts
-    queued behind it alike. A prompt not accepted yet waits for the next ``idle``.
+    queued behind it alike. A prompt not accepted yet waits for the next ``idle``,
+    unless work started after it was forwarded and ended before its ack (v2 allows a
+    prompt's work to end before its response): then the ack answers it with that
+    ``idle``. A prompt the agent cancelled before insertion (``-32800``, after
+    ``session/cancel``) is answered with the ``cancelled`` stop reason, as v1 requires.
 
 Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
     - ``state_update`` (``running``, ``requires_action``, ``unknown``, custom
@@ -64,6 +68,7 @@ from anyio.abc import ByteReceiveStream, ByteSendStream
 from aclientp._v1_common import (
     INTERNAL_ERROR,
     METHOD_NOT_FOUND,
+    REQUEST_CANCELLED,
     V1_PROTOCOL_VERSION,
     V2_PROTOCOL_VERSION,
     CompatMode,
@@ -173,6 +178,13 @@ class _HeldPrompt:
     answered: bool = False
     accepted: bool = False
     """The v2 agent answered the prompt: its message is part of the session's work."""
+    work_seen: bool = False
+    """A ``running`` / ``requires_action`` state arrived after the prompt was forwarded."""
+    early_idle: JsonRecord | None = None
+    """An ``idle`` that ended work started after forwarding, seen before the ack.
+
+    v2 lets a prompt's work end (even fail) before its response is sent; such an ``idle``
+    answers the prompt once the ack arrives, unless new work starts in between."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1402,6 +1414,14 @@ def _translate_permission_options_to_v1(raw: object) -> list[JsonRecord]:
 # --- Bidirectional adapter bridge ----------------------------------------------------
 
 
+def _is_cancelled_error(error: object) -> bool:
+    return isinstance(error, dict) and error.get("code") == REQUEST_CANCELLED
+
+
+def _cancelled_prompt_answer(client_id: Any) -> bytes:
+    return encode_frame({"jsonrpc": "2.0", "id": client_id, "result": {"stopReason": "cancelled"}})
+
+
 class _V1AdapterBridge:
     """Shared protocol state and bidirectional translator for a v2 agent serving v1 clients."""
 
@@ -1748,10 +1768,22 @@ class _V1AdapterBridge:
                     if session is not None:
                         with contextlib.suppress(ValueError):
                             session.pending_prompts.remove(held)
-                    if not held.answered:
-                        held.answered = True
-                    else:
+                    if held.answered:
                         out = []
+                    else:
+                        held.answered = True
+                        if _is_cancelled_error(msg["error"]):
+                            # Not inserted because of session/cancel (or close): v1 wants
+                            # the `cancelled` stop reason for a prompt ended by a cancel.
+                            out = [_cancelled_prompt_answer(held.client_id)]
+                elif held.early_idle is not None and not held.answered:
+                    # The prompt's work already ended before the ack (allowed by v2).
+                    session = self.sessions.get(session_id)
+                    if session is not None:
+                        with contextlib.suppress(ValueError):
+                            session.pending_prompts.remove(held)
+                    held.accepted = held.answered = True
+                    out = [self._prompt_answer(held, held.early_idle)]
                 else:
                     # v2 prompt ack ({messageId}) is suppressed; v1 prompt answers on idle.
                     held.accepted = True
@@ -1841,13 +1873,7 @@ class _V1AdapterBridge:
                 pending = session.pending_prompts.popleft()
                 if not pending.answered:
                     pending.answered = True
-                    frames.append(
-                        encode_frame({
-                            "jsonrpc": "2.0",
-                            "id": pending.client_id,
-                            "result": {"stopReason": "cancelled"},
-                        })
-                    )
+                    frames.append(_cancelled_prompt_answer(pending.client_id))
         for cid, child in list(self.child_sessions.items()):
             if child.parent_session_id == session_id:
                 del self.child_sessions[cid]
@@ -2042,11 +2068,22 @@ class _V1AdapterBridge:
         session: _SessionState,
         update: JsonRecord,
     ) -> list[bytes]:
-        if update.get("state") != "idle" or not session.pending_prompts:
+        state = update.get("state")
+        if state in ("running", "requires_action"):
+            for held in session.pending_prompts:
+                if not held.accepted:
+                    held.work_seen = True
+                    held.early_idle = None
+            return []
+        if state != "idle" or not session.pending_prompts:
             return []
         # `idle` means no foreground work is left: every prompt the agent accepted
         # before it is done, whether it got a turn of its own (queued) or was folded
-        # into the running one (steered). Prompts not accepted yet stay held.
+        # into the running one (steered). Prompts not accepted yet stay held; if work
+        # started after one was forwarded, this idle may be its own (answered on the ack).
+        for held in session.pending_prompts:
+            if not held.accepted and held.work_seen:
+                held.early_idle = update
         done = [held for held in session.pending_prompts if held.accepted]
         session.pending_prompts = deque(h for h in session.pending_prompts if not h.accepted)
         frames: list[bytes] = []

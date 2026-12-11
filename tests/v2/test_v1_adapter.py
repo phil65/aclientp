@@ -3042,3 +3042,122 @@ def test_failed_load_ends_the_replay_window() -> None:
 
     live = _user_message("s1", "my prompt", "m1")
     assert bridge.handle_outgoing(live, _encode(live)) == []
+
+
+def _state(state: str, **extra: Any) -> dict[str, Any]:
+    update = {"sessionUpdate": "state_update", "state": state, **extra}
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "s1", "update": update},
+    }
+
+
+def test_turn_that_ends_before_the_prompt_ack_answers_the_v1_prompt() -> None:
+    """v2 allows a prompt's work to end before its response; the v1 prompt must not hang."""
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    p = _v1_prompt(40, "fails fast")
+    bridge.handle_incoming(p, _encode(p))
+    running = _state("running")
+    assert bridge.handle_outgoing(running, _encode(running)) == []
+    idle = _state("idle", stopReason="error", error={"code": -32603, "message": "model down"})
+    assert bridge.handle_outgoing(idle, _encode(idle)) == []  # not accepted yet
+    ack = {"jsonrpc": "2.0", "id": 40, "result": {"messageId": "m-40"}}
+    assert _decode(bridge.handle_outgoing(ack, _encode(ack))) == [
+        {"jsonrpc": "2.0", "id": 40, "error": {"code": -32603, "message": "model down"}}
+    ]
+    assert bridge.handle_outgoing(idle, _encode(idle)) == []  # answered once
+
+
+def test_running_after_an_early_idle_keeps_the_prompt_held() -> None:
+    """A queued prompt whose turn starts before its ack waits for that turn's idle."""
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    first = _v1_prompt(41, "first")
+    bridge.handle_incoming(first, _encode(first))
+    bridge.handle_outgoing({"jsonrpc": "2.0", "id": 41, "result": {"messageId": "m-41"}}, b"")
+    second = _v1_prompt(42, "queued")
+    bridge.handle_incoming(second, _encode(second))
+    for frame in (_state("requires_action"), _state("running")):
+        assert bridge.handle_outgoing(frame, _encode(frame)) == []
+    idle1 = _state("idle", stopReason="end_turn")
+    assert _decode(bridge.handle_outgoing(idle1, _encode(idle1))) == [
+        {"jsonrpc": "2.0", "id": 41, "result": {"stopReason": "end_turn"}}
+    ]
+    running = _state("running")  # the queued prompt's own turn
+    assert bridge.handle_outgoing(running, _encode(running)) == []
+    ack = {"jsonrpc": "2.0", "id": 42, "result": {"messageId": "m-42"}}
+    assert bridge.handle_outgoing(ack, _encode(ack)) == []
+    idle2 = _state("idle", stopReason="max_tokens")
+    assert _decode(bridge.handle_outgoing(idle2, _encode(idle2))) == [
+        {"jsonrpc": "2.0", "id": 42, "result": {"stopReason": "max_tokens"}}
+    ]
+
+
+def test_prompt_cancelled_before_insertion_answers_v1_with_cancelled() -> None:
+    """v2 answers an uninserted prompt cancelled by session/cancel with -32800.
+
+    v1 requires the `cancelled` stop reason for a prompt ended by `session/cancel`.
+    """
+    bridge = _V1AdapterBridge()
+    _init_v1_bridge(bridge)
+    p = _v1_prompt(43, "held")
+    bridge.handle_incoming(p, _encode(p))
+    cancel = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}}
+    assert bridge.handle_incoming(cancel, _encode(cancel)) == ([_encode(cancel)], [])
+    err = {"jsonrpc": "2.0", "id": 43, "error": {"code": -32800, "message": "Request cancelled"}}
+    assert _decode(bridge.handle_outgoing(err, _encode(err))) == [
+        {"jsonrpc": "2.0", "id": 43, "result": {"stopReason": "cancelled"}}
+    ]
+
+
+async def test_v1_prompt_answered_when_v2_turn_fails_before_the_prompt_response() -> None:
+    class FastFailV2Agent(V2Agent):
+        def __init__(self, conn: V2AgentSideConnection) -> None:
+            self.conn = conn
+
+        async def initialize(self, params: V2InitializeRequest) -> V2InitializeResponse:
+            return V2InitializeResponse(
+                protocol_version=2,
+                info=V2Implementation(name="fast-fail", version="1.0"),
+                capabilities=V2AgentCapabilities(session=V2SessionCapabilities()),
+            )
+
+        async def new_session(self, params: V2NewSessionRequest) -> V2NewSessionResponse:
+            return V2NewSessionResponse(session_id="s1")
+
+        async def prompt(self, params: V2PromptRequest) -> V2PromptResponse:
+            # Inserted, then the work fails before the response is sent (allowed by v2).
+            sid = params.session_id
+            await self.conn.session_update(
+                V2UpdateNotification(session_id=sid, update=V2RunningStateUpdate())
+            )
+            await self.conn.session_update(
+                V2UpdateNotification(
+                    session_id=sid, update=V2IdleStateUpdate(stop_reason="end_turn")
+                )
+            )
+            return V2PromptResponse(message_id="u1")
+
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+    routed = RoutedAgentConnection(to_client_writer, to_agent_reader, v2=FastFailV2Agent)
+    client_conn = V1ClientSideConnection(RecordingV1Client(), to_agent_writer, to_client_reader)
+    try:
+        await asyncio.wait_for(
+            client_conn.initialize(V1InitializeRequest(protocol_version=1)), TIMEOUT
+        )
+        sess = await asyncio.wait_for(
+            client_conn.new_session(V1NewSessionRequest(cwd="/work")), TIMEOUT
+        )
+        resp = await asyncio.wait_for(
+            client_conn.prompt(
+                V1PromptRequest(session_id=sess.session_id, prompt=[V1TextContentBlock(text="hi")])
+            ),
+            TIMEOUT,
+        )
+        assert resp.stop_reason == "end_turn"
+    finally:
+        await client_conn.close()
+        await routed.close()

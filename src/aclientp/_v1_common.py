@@ -10,6 +10,7 @@ V2_PROTOCOL_VERSION = 2
 INTERNAL_ERROR = -32603
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+REQUEST_CANCELLED = -32800
 
 type JsonRecord = dict[str, Any]
 type IdKey = tuple[type, Any]

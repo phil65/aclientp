@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `v1_adapter` fixes: a v1 `session/prompt` no longer hangs when the v2 agent ends the
+  prompt's work (`running` then `idle`) before its `session/prompt` response, which v2
+  allows; the ack then answers it with that `idle`. A prompt the v2 agent cancels before
+  insertion (`-32800` after `session/cancel`) reaches the v1 client as
+  `stopReason: "cancelled"` instead of a JSON-RPC error.
 - Schema sync to `schema-v1.37.0` and `schema-v2.0.0-beta.6`:
   - Quota status (**unstable**, both versions): `quota/status` (agent method,
     `quota_status` on the agent protocols, sent by both client connections),
