@@ -31,7 +31,7 @@ dependencies = [
   "httpx2>=2.16",
   "platformdirs>=4.0",
   "pydantic>=2.14",
-  "stdiorpc>=0.1.0",
+  "stdiorpc>=0.1.1",
   "structlog>=25.0",
   "upathtools>=1.20",
 ]
