@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Registry: an npx distribution's command names the runner by its full path. On Windows,
+  npm's `npx` is `npx.cmd`, which CreateProcess doesn't find by the bare name `npx`, so
+  registry agents run through npx failed to spawn; the lookup there searches only
+  absolute PATH entries (not the working directory).
 - `v1_adapter` fixes: a v1 `session/prompt` no longer hangs when the v2 agent ends the
   prompt's work (`running` then `idle`) before its `session/prompt` response, which v2
   allows; the ack then answers it with that `idle`. A prompt the v2 agent cancels before

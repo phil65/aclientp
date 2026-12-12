@@ -7,9 +7,11 @@ For binary distributions the archive is downloaded and extracted if needed.
 import asyncio
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -56,20 +58,38 @@ def _remove_other_releases(release_dir: Path) -> None:
             shutil.rmtree(sibling, ignore_errors=True)
 
 
-def _find_program(*candidates: str) -> str | None:
-    """Return the first candidate that is found on PATH, or ``None``."""
+def _which(name: str) -> str | None:
+    """The full path of program *name* on PATH, or ``None``.
+
+    On Windows only absolute PATH entries are searched (``shutil.which`` would look in
+    the working directory first), with PATHEXT: npm's ``npx`` is ``npx.cmd``, which
+    CreateProcess doesn't find by the bare name, so callers spawn the returned path.
+    """
+    if sys.platform != "win32":
+        return shutil.which(name)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry)
+        # With a directory part, which() looks only there (PATHEXT applied)
+        if entry and directory.is_absolute() and (found := shutil.which(directory / name)):
+            return found
+    return None
+
+
+def _find_program(*candidates: str) -> tuple[str, str] | None:
+    """The first candidate found on PATH: its name and its full path; else ``None``."""
     for name in candidates:
-        if shutil.which(name):
-            return name
+        if path := _which(name):
+            return name, path
     return None
 
 
 def prepare_npx(dist: NpxDistribution, extra_args: list[str]) -> list[str]:
-    """Build command list for an npx/bunx distribution."""
-    runner = _find_program("bunx", "npx")
-    if runner is None:
+    """Build command list for an npx/bunx distribution (the runner by its full path)."""
+    found = _find_program("bunx", "npx")
+    if found is None:
         raise RuntimeError("Neither bunx nor npx found on PATH. Install bun or node.")
-    base = [runner]
+    runner, path = found
+    base = [path]
     if runner == "npx":
         base.append("-y")
     return [*base, dist.package, *dist.args, *extra_args]

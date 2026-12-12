@@ -1,19 +1,18 @@
 """Tests for registry binary preparation and archive extraction."""
 
 import io
+import os
 from pathlib import Path
+import sys
 import tempfile
-from typing import TYPE_CHECKING, Any
+from typing import Any
 import zipfile
 
 import httpx2
+import pytest
 
 from aclientp.registry.model import BinaryDistribution
 from aclientp.registry.prepare import prepare_binary
-
-
-if TYPE_CHECKING:
-    import pytest
 
 
 async def test_prepare_binary_closes_temp_file_before_extraction(
@@ -199,3 +198,65 @@ def test_cache_dir_keeps_registry_values_inside_the_root(tmp_path: Path) -> None
         release = binary_cache_dir(agent_id, version, "https://example.test/a", tmp_path)
         assert release.resolve().is_relative_to(tmp_path.resolve())
         assert release.parent.parent == tmp_path
+
+
+def _which_finding(found: dict[str, str]) -> Any:
+    """A ``shutil.which`` that finds the full paths in ``found`` (keyed by the looked-up path)."""
+
+    def which(cmd: Any, *_args: Any, **_kwargs: Any) -> str | None:
+        return found.get(str(cmd))
+
+    return which
+
+
+def test_prepare_npx_spawns_the_cmd_shim_by_its_path_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CreateProcess doesn't find npm's npx.cmd by the bare name ``npx`` (#82 in agentpool)."""
+    import shutil
+    import sys
+
+    from aclientp.registry.model import NpxDistribution
+    from aclientp.registry.prepare import prepare_npx
+
+    shim = str(tmp_path / "npx.cmd")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("PATH", os.pathsep.join(["relative", str(tmp_path)]))
+    found = {str(tmp_path / "npx"): shim, str(Path("relative/bunx")): "relative\\bunx.exe"}
+    monkeypatch.setattr(shutil, "which", _which_finding(found))
+    cmd = prepare_npx(NpxDistribution(package="some-agent@1.0", args=["--acp"]), ["-v"])
+    # bunx in a relative PATH entry (the working directory) is not used
+    assert cmd == [shim, "-y", "some-agent@1.0", "--acp", "-v"]
+
+
+def test_prepare_npx_uses_the_runner_found_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import sys
+
+    from aclientp.registry.model import NpxDistribution
+    from aclientp.registry.prepare import prepare_npx
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", _which_finding({"bunx": "/opt/bun/bin/bunx"}))
+    cmd = prepare_npx(NpxDistribution(package="some-agent"), [])
+    assert cmd == ["/opt/bun/bin/bunx", "some-agent"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateProcess and .cmd shims: Windows")
+def test_prepare_npx_command_runs_a_cmd_shim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """For real: the prepared command spawns an npx.cmd that is the only runner on PATH."""
+    import subprocess
+
+    from aclientp.registry.model import NpxDistribution
+    from aclientp.registry.prepare import prepare_npx
+
+    (tmp_path / "npx.cmd").write_text("@echo npx %*\r\n")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    cmd = prepare_npx(NpxDistribution(package="some-agent"), [])
+    assert Path(cmd[0]).name.lower() == "npx.cmd"
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "npx -y some-agent"
