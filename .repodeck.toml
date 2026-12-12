@@ -1,0 +1,103 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "ACP v1"
+type = "github-release"
+repo = "agentclientprotocol/agent-client-protocol"
+prefix = "schema-v1."
+pin_file = "schema/v1/VERSION"
+code = ["src/aclientp/schema/", "src/aclientp/agent/", "src/aclientp/client/"]
+playbook = "README.md#staying-in-sync-with-upstream"
+
+[[watch]]
+name = "ACP v2 (draft)"
+type = "github-release"
+repo = "agentclientprotocol/agent-client-protocol"
+prefix = "schema-v2."
+include_prereleases = true
+pin_file = "schema/v2/VERSION"
+code = ["src/aclientp/schema/v2/", "src/aclientp/v2/", "src/aclientp/router.py"]
+playbook = "README.md#staying-in-sync-with-upstream"
+
+[[watch]]
+name = "ACP TypeScript SDK"
+type = "github-commits"
+repo = "agentclientprotocol/typescript-sdk"
+branch = "main"
+paths = [
+  "src/protocol-router.ts",
+  "src/v2",
+  "src/core/jsonrpc.ts",
+  "src/v1",
+  "src/mcp/core.ts",
+  "src/mcp/mcp-server.ts",
+]
+pin_toml = "schema/references.toml#typescript-sdk.commit"
+code = ["src/aclientp/router.py", "src/aclientp/v2/", "src/aclientp/mcp_over_acp.py", "src/aclientp/mcp_fastmcp.py"]
+
+[[watch]]
+name = "ACP Python SDK (upstream)"
+type = "github-commits"
+repo = "agentclientprotocol/python-sdk"
+branch = "main"
+paths = [
+  "src/acp/connection.py",
+  "src/acp/task",
+  "src/acp/stdio.py",
+  "src/acp/transports.py",
+  "src/acp/_deserialize.py",
+  "src/acp/http",
+  "src/acp/ws",
+  "src/acp/contrib",
+  "src/acp/experimental",
+]
+pin_toml = "schema/references.toml#python-sdk.commit"
+code = ["src/aclientp/connection.py", "src/aclientp/task/", "src/aclientp/stdio.py"]
+
+[[watch]]
+name = "Claude Agent ACP"
+type = "github-commits"
+repo = "agentclientprotocol/claude-agent-acp"
+branch = "main"
+paths = ["src/v2", "src/v1/acp-agent.ts"]
+pin_toml = "schema/references.toml#claude-agent-acp.commit"
+code = ["src/aclientp/v2/"]
+
+[[watch]]
+name = "ACP TCK"
+type = "github-tag"
+repo = "agentclientprotocol/acp-tck"
+prefix = "v"
+pin = "v0.5.0"
+code = ["tests/test_acp_tck.py", "tests/tck_agent.py"]
+
+[[tasks]]
+id = "check-schemas"
+name = "Check ACP schema & reference pins"
+kind = "check"
+cmd = "uv run python -m aclientp.schema_reference latest && uv run python -m aclientp.schema_reference --protocol 2 latest && uv run python -m aclientp.schema_reference refs"
+
+[[tasks]]
+id = "tck"
+name = "Run ACP TCK conformance suite"
+kind = "verify"
+watch = "ACP TCK"
+cmd = "ACP_TCK=1 uv run pytest tests/test_acp_tck.py -v"
+cadence = "14d"
+
+[[tasks]]
+id = "sync-acp-v1"
+name = "Sync aclientp to latest ACP v1 schema"
+kind = "sync"
+watch = "ACP v1"
+playbook = "README.md#staying-in-sync-with-upstream"
+prompt = "Update aclientp to the latest ACP v1 schema release following README.md, regenerate models, run pytest + TCK, and update AGENTS.md."
+
+[[tasks]]
+id = "sync-acp-v2"
+name = "Sync aclientp to latest ACP v2 schema"
+kind = "sync"
+watch = "ACP v2 (draft)"
+playbook = "README.md#staying-in-sync-with-upstream"
+prompt = "Update aclientp to the latest ACP v2 draft schema release following README.md, regenerate models, run pytest + TCK, and update AGENTS.md."
