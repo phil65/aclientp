@@ -387,3 +387,48 @@ def test_v1_compat_passes_a_v1_agents_token_usage_on() -> None:
     assert total.cumulative_usage is not MISSING
     assert total.cumulative_usage is not None
     assert total.cumulative_usage.total_tokens == 53000
+
+
+def _v1_bridge() -> _V1CompatBridge:
+    """A compat bridge that has found its agent to speak v1."""
+    bridge = _V1CompatBridge()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2}}
+    bridge.handle_outgoing(init)
+    result = {"protocolVersion": 1, "agentCapabilities": {}}
+    response = {"jsonrpc": "2.0", "id": 1, "result": result}
+    bridge.handle_incoming(response, _encode(response))
+    assert bridge.mode == "v1"
+    bridge.to_client.clear()
+    return bridge
+
+
+def _v1_turn(bridge: _V1CompatBridge, request_id: int, *, token_usage: bool) -> Any:
+    """Run a turn of a v1 agent that answers with ``usage``; returns the idle state update."""
+    params = {"sessionId": "s_1", "prompt": [{"type": "text", "text": "hi"}]}
+    prompt = {"jsonrpc": "2.0", "id": request_id, "method": "session/prompt", "params": params}
+    assert bridge.handle_outgoing(prompt) is not None
+    usage = {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+    if token_usage:
+        update = {"sessionUpdate": "token_usage", "usage": usage}
+        note_params = {"sessionId": "s_1", "update": update}
+        note = {"jsonrpc": "2.0", "method": "session/update", "params": note_params}
+        bridge.handle_incoming(note, _encode(note))
+    result = {"stopReason": "end_turn", "usage": usage}
+    response = {"jsonrpc": "2.0", "id": request_id, "result": result}
+    bridge.handle_incoming(response, _encode(response))
+    updates = [f["params"]["update"] for f in _decode(list(bridge.to_client)) if "params" in f]
+    bridge.to_client.clear()
+    assert [u["sessionUpdate"] for u in updates if u["sessionUpdate"] == "token_usage"] == (
+        ["token_usage"] if token_usage else []
+    )
+    return next(u for u in updates if u.get("state") == "idle")
+
+
+def test_v1_compat_does_not_report_a_turns_tokens_twice() -> None:
+    """A v1 agent in transition sends ``token_usage`` and ``usage`` on the prompt response."""
+    bridge = _v1_bridge()
+    assert "usage" not in _v1_turn(bridge, 2, token_usage=True)
+    # A turn without token_usage still reports through the idle state, as before.
+    idle = _v1_turn(bridge, 3, token_usage=False)
+    assert idle["usage"] == {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+    assert "usage" not in _v1_turn(bridge, 4, token_usage=True)

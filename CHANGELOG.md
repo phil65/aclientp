@@ -37,7 +37,12 @@
     (`null` when cleared). An agent in transition sends `token_usage` and the removed
     idle `usage`: a v1 client that got `token_usage` in a turn gets no `usage` on that
     turn's `session/prompt` response, so it does not count the tokens twice.
-    `wrap_v1_compat` passes both through from a v1 agent.
+  - `wrap_v1_compat`: passes a v1 agent's `token_usage` on, and does the same the other
+    way round: a turn that had `token_usage` gets no `usage` on the idle state made from
+    the v1 `session/prompt` response.
+  - A typed v1 agent cannot send `cumulativeUsage: null` (v1 models are sent without
+    `None` fields); a v1 client tells an omitted total from a cleared one by
+    `"cumulative_usage" in update.model_fields_set`.
 - Fixed (`wrap_v1_compat`): a v1 agent never saw the client's capabilities or name,
   because the v2-shaped `initialize` request went out unchanged. It now also carries v1's
   `clientCapabilities` and `clientInfo`: the client's `auth.terminal`, `elicitation` and
@@ -45,7 +50,10 @@
   `session.notices`, `session.configOptions.boolean` and `plan` (so a v1 agent sends
   `token_usage`, `notice` and ID-addressed `plan_update` / `plan_removed`); `fs` and
   `terminal` are `false`. An agent that refuses the extra fields (`-32602` / `-32600`) is
-  asked again with the request as the client wrote it.
+  asked again with the request as the client wrote it. The repeated request waits for a
+  write of the client that is under way (one `send()` at a time on the agent's stream),
+  and a refusal that is the agent's last output before it exits reaches the client as
+  the error it is.
 - Fixed (`AcpHttpServer`): a client that went away before the headers of an SSE `GET`
   were sent left its stream marked as having a receiver, so every later `GET` of that
   stream was refused with 409. The response gives the slot back however it ends (after

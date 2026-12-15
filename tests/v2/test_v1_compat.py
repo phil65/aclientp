@@ -2273,6 +2273,80 @@ async def test_initialize_asks_again_without_v1_fields_when_a_strict_agent_refus
     assert v1_compat_info(init) is None
 
 
+async def test_a_refusal_as_the_agents_last_words_reaches_the_client() -> None:
+    """Refused without a line end, then EOF: nobody to ask again, the client gets the error."""
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        pending = asyncio.create_task(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO))
+        )
+        first = await peer.receive()
+        refusal = {"code": -32602, "message": "Unknown field clientInfo"}
+        answer = {"jsonrpc": "2.0", "id": first["id"], "error": refusal}
+        await peer.send_raw(anyenv.dump_json(answer).encode())  # no newline
+        await peer.from_peer.aclose()
+        with pytest.raises(RequestError) as refused:
+            await asyncio.wait_for(pending, TIMEOUT)
+    finally:
+        await conn.close()
+    assert refused.value.code == -32602
+    assert str(refused.value) == "Unknown field clientInfo"
+
+
+class _OneAtATime(MemoryWriter):
+    """A byte stream that, like a socket, takes one ``send()`` at a time."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self.sending = False
+        self.release = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def send(self, item: bytes) -> None:
+        if self.sending:
+            raise anyio.BusyResourceError("sending to")
+        self.sending = True
+        self.entered.set()
+        try:
+            await self.release.wait()
+            await super().send(item)
+        finally:
+            self.sending = False
+
+
+async def test_the_repeated_initialize_waits_for_a_write_in_progress() -> None:
+    """The reader repeats a refused ``initialize`` on the stream the writer uses."""
+    writer, reader, peer = make_streams()
+    slow = _OneAtATime(writer._stream)
+    slow.release.set()
+    compat_writer, compat_reader = wrap_v1_compat(slow, reader)
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2}}
+    await compat_writer.send((anyenv.dump_json(init) + "\n").encode())
+    first = await peer.receive()
+    # The client writes again (its write is under way) while the refusal comes in.
+    slow.release.clear()
+    slow.entered.clear()
+    note = {"jsonrpc": "2.0", "method": "_ext/hello", "params": {}}
+    writing = asyncio.create_task(compat_writer.send((anyenv.dump_json(note) + "\n").encode()))
+    await asyncio.wait_for(slow.entered.wait(), TIMEOUT)
+    refusal = {"code": -32602, "message": "Unknown field clientInfo"}
+    await peer.send({"jsonrpc": "2.0", "id": first["id"], "error": refusal})
+    reading = asyncio.create_task(compat_reader.receive())
+    await asyncio.sleep(0.05)  # the reader has the refusal and wants to write
+    slow.release.set()
+    await asyncio.wait_for(writing, TIMEOUT)
+    # Both arrive whole, in order: the client's message, then the repeated initialize.
+    assert (await peer.receive())["method"] == "_ext/hello"
+    again = await peer.receive()
+    assert (again["method"], again["id"]) == ("initialize", 1)
+    assert "clientCapabilities" not in again["params"]
+    await peer.send({"jsonrpc": "2.0", "id": 1, "result": V2_RESULT})
+    answer = anyenv.load_json((await asyncio.wait_for(reading, TIMEOUT)).decode())
+    assert answer["result"]["info"]["name"] == "v2"  # not the refusal
+    await compat_reader.aclose()
+
+
 @pytest.mark.parametrize("codes", [(-32000,), (-32602, -32602)])
 async def test_initialize_errors_reach_the_client(codes: tuple[int, ...]) -> None:
     """Another error is not retried; a second refusal is the answer."""

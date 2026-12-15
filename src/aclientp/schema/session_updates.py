@@ -516,7 +516,9 @@ class UsageUpdate(AnnotatedObject):
 
     cumulative_usage: DefaultOnError[CumulativeUsage | None] = None
     """**UNSTABLE**: Running total of tokens for the session and its subagents (upstream
-    #3129). A value replaces the last reported total as a whole."""
+    #3129). A value replaces the last reported total as a whole. A patch field: omitted
+    keeps the last total, ``null`` clears it; here both read as ``None``, told apart by
+    ``"cumulative_usage" in update.model_fields_set``."""
 
 
 class SessionInfoUpdate(AnnotatedObject):
