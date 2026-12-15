@@ -39,6 +39,17 @@ ToolKind = "ToolCallKind"
 "extra-field:CompactionCapabilities._meta" = "harmless: every AnnotatedObject accepts _meta"
 "extra-field:NoticeCapabilities._meta" = "harmless: every AnnotatedObject accepts _meta"
 "extra-field:SessionCursorsCapabilities._meta" = "harmless: every AnnotatedObject accepts _meta"
+"extra-field:SessionRewindCapabilities._meta" = "harmless: every AnnotatedObject accepts _meta"
+
+# Upcoming upstream #3129 (token_usage update, cumulativeUsage, optional Usage counts): merged
+# after schema-v1.38.0. The removed `usage` of the prompt response and the idle state is kept.
+"extra-field:ClientSessionCapabilities.tokenUsage" = "upcoming upstream #3129 (token usage), unstable"
+"extra-field:SessionUpdate[sessionUpdate=usage_update].cumulativeUsage" = "upcoming upstream #3129 (token usage), unstable"
+"extra-field:UsageUpdate.cumulativeUsage" = "upcoming upstream #3129 (token usage), unstable"
+"omittable-field:Usage.inputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"deserialize:Usage.inputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"omittable-field:Usage.outputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"deserialize:Usage.outputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
 
 # Found by the `not` / `if`-`then` probes (behaviour, not fields).
 "accepts-excluded:CreateElicitationRequest[mode=form]" = "flattened loose model: mode-specific fields are optional, a form request without requestedSchema is accepted"

@@ -91,6 +91,13 @@ class QuotaPool(AnnotatedObject):
     state: DefaultOnError[QuotaPoolState | MISSING | None] = MISSING
     """Whether the pool can be used now; not reported means the agent does not know."""
 
+    url: DefaultOnError[str | MISSING | None] = MISSING
+    """Absolute URL of a page where the user can see the pool's usage or manage its
+    limits, for example the provider's usage settings.
+
+    A link from the agent: clients follow the rules for rendering agent content (open
+    it only on a user action, safe schemes only)."""
+
     meters: DefaultOnError[SkipInvalidItems[Sequence[QuotaMeter]]]
     """The measurements of this pool, in display order. Can be empty."""
 

@@ -72,6 +72,8 @@ if TYPE_CHECKING:
         RequestPermissionResponse,
         ResumeSessionRequest,
         ResumeSessionResponse,
+        RewindSessionRequest,
+        RewindSessionResponse,
         SessionOptionsRequest,
         SessionOptionsResponse,
         SessionStatusRequest,
@@ -176,6 +178,10 @@ class Agent:
         """Handle ``session/set_title``."""
         raise RequestError.method_not_found("session/set_title")
 
+    async def rewind_session(self, params: RewindSessionRequest) -> RewindSessionResponse:
+        """Handle ``session/rewind``."""
+        raise RequestError.method_not_found("session/rewind")
+
     async def set_session_config_option(
         self, params: SetSessionConfigOptionRequest
     ) -> SetSessionConfigOptionResponse:
@@ -238,6 +244,7 @@ def _request_handlers(agent: Agent) -> dict[str, Callable[[Any], Awaitable[BaseM
         "session/status": agent.session_status,
         "session/options": agent.session_options,
         "session/set_title": agent.set_session_title,
+        "session/rewind": agent.rewind_session,
         "session/set_config_option": agent.set_session_config_option,
         "session/prompt": agent.prompt,
         "tool_call/cancel": agent.cancel_tool_call,

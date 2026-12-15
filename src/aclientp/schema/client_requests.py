@@ -238,6 +238,29 @@ class SetSessionTitleRequest(Request):
     """The new title for the session."""
 
 
+class RewindSessionRequest(Request):
+    """**UNSTABLE**: Request parameters for rewinding a session to a session cursor.
+
+    The Agent removes the session's history after the cursor's position; the session
+    keeps its ID and the history before it. A rewind starts no work and does not restore
+    files. A pending ``session/prompt`` is cancelled first, as by ``session/cancel``. The
+    Agent sends a ``session_rewound`` update before it responds.
+
+    The method has no Agent capability: an Agent that supports it advertises
+    ``capabilities.rewind`` on the cursors it can rewind to.
+    """
+
+    session_id: str
+    """The ID of the session to rewind."""
+
+    cursor_id: str
+    """The session cursor to rewind to.
+
+    Only the ID of a cursor announced on this session that currently advertises
+    ``capabilities.rewind``; the Agent rejects any other ID with ``-32602``.
+    """
+
+
 class SetSessionModeRequest(Request):
     """Request parameters for setting a session mode."""
 
@@ -454,6 +477,7 @@ ClientRequest = (
     | SessionStatusRequest
     | SessionOptionsRequest
     | SetSessionTitleRequest
+    | RewindSessionRequest
     | ForkSessionRequest
     | ResumeSessionRequest
     | CloseSessionRequest

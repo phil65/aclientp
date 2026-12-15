@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+- Schema sync to `schema-v1.38.0` and `schema-v2.0.0-beta.7`:
+  - Session rewind (unstable, v1 and v2): `session/rewind` as `rewind_session()` on all
+    four connections (`RewindSessionRequest` / `RewindSessionResponse`; an agent that does
+    not implement it answers `-32601`), the `session_rewound` update (`SessionRewound`),
+    the client capability `session.rewind` (`SessionRewindCapabilities`) and `rewind` on a
+    cursor's capabilities (`CursorRewindCapabilities`). An agent sends `session_rewound`
+    and advertises `rewind` on cursors only to a client that advertised `session.rewind`
+    (on v1 together with `session.cursors`). `wrap_v1_adapter` drops `session_rewound`
+    like `cursor_update`: a v1 client behind it gets no cursors.
+  - `QuotaPool.url` (unstable, v1 and v2): the page where the user can see or manage the
+    pool's usage. A link from the agent: open it only on a user action, safe schemes only.
+- Token usage ahead of its schema release (unstable, v1 and v2; upstream #3129, merged
+  after `schema-v1.38.0` / `schema-v2.0.0-beta.7`, listed as known differences in
+  `schema/v*/conformance.toml`):
+  - New `token_usage` update (`TokenUsage`: `usage`, optional `model`): new usage, usually
+    of one completed model call, sent before the turn ends and not replayed. Clients add
+    the updates up for a turn or a subagent. A v1 agent sends it only to a client that
+    advertised `clientCapabilities.session.tokenUsage` (`TokenUsageCapabilities`); v2 has
+    no capability for it.
+  - `UsageUpdate.cumulative_usage` (`CumulativeUsage`: the `Usage` counts plus `models`, a
+    `ModelUsage` per model): the agent's running total for the session and its subagents.
+    A patch field in both versions; each value replaces the last, clients do not add them
+    up.
+  - **Breaking** for typed code: `Usage.input_tokens` / `Usage.output_tokens` are optional
+    (v1 `None`, v2 `MISSING` when not reported); only `total_tokens` is required.
+  - Upstream removed the unstable `usage` of the v1 `session/prompt` response and of the
+    idle state (v2 `state_update`, and the idle work state of a `subagent_update`).
+    `PromptResponse.usage` and `IdleStateUpdate.usage` stay readable and writable here for
+    agents and clients that still use them; new agents report `token_usage` instead.
+  - `wrap_v1_adapter`: passes `token_usage` on only to a v1 client that advertised
+    `session.tokenUsage` (a subagent session's on its parent session, the closest one a
+    v1 client can see), and carries `cumulativeUsage` on its full v1 `usage_update`s
+    (`null` when cleared). An agent in transition sends `token_usage` and the removed
+    idle `usage`: a v1 client that got `token_usage` in a turn gets no `usage` on that
+    turn's `session/prompt` response, so it does not count the tokens twice.
+  - `wrap_v1_compat`: passes a v1 agent's `token_usage` on, and does the same the other
+    way round: a turn that had `token_usage` gets no `usage` on the idle state made from
+    the v1 `session/prompt` response.
+  - A typed v1 agent cannot send `cumulativeUsage: null` (v1 models are sent without
+    `None` fields); a v1 client tells an omitted total from a cleared one by
+    `"cumulative_usage" in update.model_fields_set`.
+- Fixed (`wrap_v1_compat`): a v1 agent never saw the client's capabilities or name,
+  because the v2-shaped `initialize` request went out unchanged. It now also carries v1's
+  `clientCapabilities` and `clientInfo`: the client's `auth.terminal`, `elicitation` and
+  `session.promptSuggestions`, plus what a v2 client always handles: `session.tokenUsage`,
+  `session.notices`, `session.configOptions.boolean` and `plan` (so a v1 agent sends
+  `token_usage`, `notice` and ID-addressed `plan_update` / `plan_removed`); `fs` and
+  `terminal` are `false`. An agent that refuses the extra fields (`-32602` / `-32600`) is
+  asked again with the request as the client wrote it. The repeated request waits for a
+  write of the client that is under way (one `send()` at a time on the agent's stream),
+  and a refusal that is the agent's last output before it exits reaches the client as
+  the error it is.
+- Fixed (`AcpHttpServer`): a client that went away before the headers of an SSE `GET`
+  were sent left its stream marked as having a receiver, so every later `GET` of that
+  stream was refused with 409. The response gives the slot back however it ends (after
+  the same fix in the official Python SDK, #229).
+- Reference pins moved: TypeScript SDK 2.15.0, claude-agent-acp 0.117.1 (now with
+  `session/rewind`), Python SDK reviewed up to `cd8df6c` (2026-12-15).
 - `wrap_v1_compat`: the translated `initialize` response of a v1 agent carries the agent's
   real session support in `_meta["aclientp/v1Compat"]` (`aclientp.v1_compat.V1_COMPAT_META_KEY`):
   `protocolVersion`, its v1 `agentCapabilities` as sent, and the booleans `load`, `resume`,

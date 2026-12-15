@@ -436,25 +436,68 @@ class Cost(AnnotatedObject):
 
 
 class Usage(AnnotatedObject):
-    """**UNSTABLE**: Token usage information for a prompt turn."""
+    """**UNSTABLE**: Token counts: of model calls (``token_usage``) or of a running total.
+
+    Only ``total_tokens`` is required (upstream #3129); a count that is ``None`` is not
+    reported. Each other count is part of a larger one, so they must not be added up.
+    """
 
     total_tokens: int = Field(ge=0)
-    """Sum of all token types across session."""
+    """All tokens processed: input plus output."""
 
-    input_tokens: int = Field(ge=0)
-    """Total input tokens across all turns."""
+    input_tokens: DefaultOnError[int | None] = Field(default=None, ge=0)
+    """All input tokens, including cached input. Part of ``total_tokens``."""
 
-    output_tokens: int = Field(ge=0)
-    """Total output tokens across all turns."""
+    output_tokens: DefaultOnError[int | None] = Field(default=None, ge=0)
+    """All generated tokens, including reasoning. Part of ``total_tokens``."""
 
     thought_tokens: DefaultOnError[int | None] = Field(default=None, ge=0)
-    """Total thought/reasoning tokens."""
+    """Output tokens spent on thoughts or reasoning. Part of ``output_tokens``."""
 
     cached_read_tokens: DefaultOnError[int | None] = Field(default=None, ge=0)
-    """Total cache read tokens."""
+    """Input tokens read from the prompt cache. Part of ``input_tokens``."""
 
     cached_write_tokens: DefaultOnError[int | None] = Field(default=None, ge=0)
-    """Total cache write tokens."""
+    """Input tokens written to the prompt cache. Part of ``input_tokens``."""
+
+
+class ModelUsage(AnnotatedObject):
+    """**UNSTABLE**: One model's part of a cumulative token total."""
+
+    model: str
+    """The model that processed these tokens: the identifier used for the calls (such as
+    the provider's model ID), not a display name or an alias."""
+
+    usage: Usage
+    """This model's part of the total."""
+
+
+class CumulativeUsage(Usage):
+    """**UNSTABLE**: Running total of tokens for a session and its subagents."""
+
+    models: DefaultOnError[Sequence[ModelUsage] | None] = None
+    """The total, split by model: one entry per model, no tokens counted twice. The
+    entries add up to the total, or to less when the model of some tokens is unknown."""
+
+
+class TokenUsage(AnnotatedObject):
+    """**UNSTABLE**: New token usage, usually of one completed model call (upstream #3129).
+
+    No tokens are reported twice, so a client adds the updates up. Measured values only.
+    Sent once, when the call completes (also between turns), on the session that made the
+    call; not replayed by ``session/load``: the total after a load is in
+    ``UsageUpdate.cumulative_usage``. Only sent if the client advertised
+    ``session.tokenUsage``.
+    """
+
+    session_update: Literal["token_usage"] = Field(default="token_usage", init=False)
+
+    usage: Usage
+    """The token counts that this update reports."""
+
+    model: DefaultOnError[str | None] = None
+    """The model that processed these tokens (the identifier used for the call); the
+    update then covers calls to that model only. ``None``: not reported."""
 
 
 class UsageUpdate(AnnotatedObject):
@@ -470,6 +513,12 @@ class UsageUpdate(AnnotatedObject):
 
     cost: DefaultOnError[Cost | None] = None
     """Cumulative session cost (optional)."""
+
+    cumulative_usage: DefaultOnError[CumulativeUsage | None] = None
+    """**UNSTABLE**: Running total of tokens for the session and its subagents (upstream
+    #3129). A value replaces the last reported total as a whole. A patch field: omitted
+    keeps the last total, ``null`` clears it; here both read as ``None``, told apart by
+    ``"cumulative_usage" in update.model_fields_set``."""
 
 
 class SessionInfoUpdate(AnnotatedObject):
@@ -628,7 +677,10 @@ class IdleStateUpdate(AnnotatedObject):
     """For ``stop_reason: "error"``: the failure, as a JSON-RPC error object."""
 
     usage: DefaultOnError[Usage | None] = None
-    """Token usage for completed foreground work."""
+    """Token usage for completed foreground work.
+
+    Removed upstream by #3129 (after ``schema-v1.38.0``): a subagent reports usage with
+    ``token_usage`` updates on its own session. Still read here for agents that send it."""
 
 
 class RequiresActionStateUpdate(AnnotatedObject):
@@ -760,6 +812,25 @@ class CursorUpdate(AnnotatedObject):
     """The methods that currently accept this cursor; a new cursor starts with none."""
 
 
+class SessionRewound(AnnotatedObject):
+    """**UNSTABLE**: The Agent rewound the session to a session cursor.
+
+    Sent for every rewind (requested with ``session/rewind``, where it precedes the
+    response, or started by the Agent), and only if the client advertised
+    ``session.rewind``. The client removes every entity after the cursor's position from
+    its copy of the session, and its own copy of every prompt after it. The rewind
+    invalidates the named cursor and every cursor after that position.
+    """
+
+    session_update: Literal["session_rewound"] = Field(default="session_rewound", init=False)
+
+    cursor_id: CursorId
+    """The cursor that names the rewind point: the history after its position is gone.
+
+    It need not advertise ``capabilities.rewind`` when the Agent started the rewind.
+    """
+
+
 SessionUpdate = Annotated[
     (
         UserMessageChunk
@@ -783,6 +854,8 @@ SessionUpdate = Annotated[
         | SessionMessage
         | SessionMessageChunk
         | CursorUpdate
+        | SessionRewound
+        | TokenUsage
     ),
     Field(discriminator="session_update"),
 ]

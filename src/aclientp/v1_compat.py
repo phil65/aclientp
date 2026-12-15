@@ -15,6 +15,12 @@ v2 has no capability markers for ``session/list`` and ``session/resume`` (every 
 agent has them), so the translated ``initialize`` response carries what the v1 agent
 really supports in ``_meta`` under :data:`V1_COMPAT_META_KEY`; :func:`v1_compat_info`
 reads it.
+
+The agent's version is unknown until it answers, so the ``initialize`` request carries
+v1's ``clientCapabilities`` and ``clientInfo`` next to v2's ``capabilities`` and
+``info`` (a v1 agent would otherwise see a client without capabilities and withhold what
+a client must opt in to, such as ``token_usage`` updates). An agent that refuses the
+extra fields (``-32602`` / ``-32600``) is asked again with the request as written.
 """
 
 import asyncio
@@ -145,7 +151,8 @@ def v1_compat_info(init: InitializeResponse | Mapping[str, Any]) -> V1CompatInfo
 
 @dataclass(frozen=True, slots=True)
 class _InFlightInitialize:
-    pass
+    without_v1_fields: _JsonRecord | None = None
+    """The request as the client wrote it, to ask again if the agent refuses the v1 fields."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +202,9 @@ class _SessionState:
     active_prompt_key: _IdKey | None = None
     turn_seq: int = 0
     suppress_updates_count: int = 0
+    token_usage_seen: bool = False
+    """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
+    reported, so the prompt response's ``usage`` (the same tokens) is not passed on."""
 
 
 def format_rpc_error_detail(message: str, data: object = None) -> str:
@@ -275,6 +285,80 @@ def _normalize_prompt_capabilities(raw: object) -> _JsonRecord | None:
     if isinstance(meta := raw.get("_meta"), dict):
         out["_meta"] = meta
     return out or None
+
+
+def _capability_markers(raw: object, keys: tuple[str, ...]) -> _JsonRecord | None:
+    """A capability object of the same shape in v1 and v2, with the markers of ``keys``."""
+    if not isinstance(raw, dict):
+        return None
+    out: _JsonRecord = {}
+    for key in keys:
+        if (marker := _to_capability_marker(raw.get(key))) is not None:
+            out[key] = marker
+    if isinstance(meta := raw.get("_meta"), dict):
+        out["_meta"] = meta
+    return out
+
+
+def _to_v1_client_capabilities(capabilities: object) -> _JsonRecord:
+    """Map a v2 client's ``initialize`` ``capabilities`` to v1 ``clientCapabilities``.
+
+    - ``elicitation`` (``form``, ``url``) and ``session.promptSuggestions`` have the same
+      shape in v1; v2's ``auth.terminal`` marker is v1's ``auth.terminal: true``.
+    - What v2 has without a capability, and what reaches a v2 client in v2's shape, is
+      always advertised: ``session.tokenUsage`` (``token_usage``), ``session.notices``
+      (``notice``), ``session.configOptions.boolean`` and ``plan`` (``plan_update`` /
+      ``plan_removed``).
+    - ``fs`` and ``terminal`` (the client's file system and terminal methods) do not
+      exist in v2: always ``false``.
+    - Left out: ``session.commands`` (no v1 counterpart), and v1's ``session.cursors``,
+      ``session.rewind``, ``session.compaction`` and ``subagents`` (not translated).
+    """
+    caps = capabilities if isinstance(capabilities, dict) else {}
+    out: _JsonRecord = {
+        "fs": {"readTextFile": False, "writeTextFile": False},
+        "terminal": False,
+        "plan": {},
+    }
+    if isinstance(auth := caps.get("auth"), dict):
+        v1_auth: _JsonRecord = {"terminal": _to_capability_marker(auth.get("terminal")) is not None}
+        if isinstance(auth_meta := auth.get("_meta"), dict):
+            v1_auth["_meta"] = auth_meta
+        out["auth"] = v1_auth
+    if (elicitation := _capability_markers(caps.get("elicitation"), ("form", "url"))) is not None:
+        out["elicitation"] = elicitation
+    session: _JsonRecord = {
+        "tokenUsage": {},
+        "notices": {},
+        "configOptions": {"boolean": {}},
+    }
+    if isinstance(raw_session := caps.get("session"), dict):
+        suggestions = _capability_markers(
+            raw_session.get("promptSuggestions"), ("image", "audio", "embeddedContext")
+        )
+        if suggestions is not None:
+            session["promptSuggestions"] = suggestions
+        if isinstance(session_meta := raw_session.get("_meta"), dict):
+            session["_meta"] = session_meta
+    out["session"] = session
+    if isinstance(meta := caps.get("_meta"), dict):
+        out["_meta"] = meta
+    return out
+
+
+def _with_v1_initialize_params(params: _JsonRecord) -> _JsonRecord:
+    """``initialize`` params that both versions understand.
+
+    The agent's version is unknown until it answers, so v1's ``clientCapabilities`` and
+    ``clientInfo`` go along with v2's ``capabilities`` and ``info``: a v2 agent ignores
+    fields it does not know, a v1 agent reads only its own.
+    """
+    out = dict(params)
+    if "clientCapabilities" not in params:
+        out["clientCapabilities"] = _to_v1_client_capabilities(params.get("capabilities"))
+    if "clientInfo" not in params and isinstance(info := params.get("info"), dict):
+        out["clientInfo"] = info
+    return out
 
 
 def _normalize_mcp_capabilities(raw: object) -> _JsonRecord | None:
@@ -689,6 +773,9 @@ class _V1CompatBridge:
         self.pending_permissions: dict[_IdKey, tuple[Any, str]] = {}
         """Unanswered ``session/request_permission`` requests of the agent: id, session."""
         self.to_client: deque[bytes] = deque()
+        self.to_agent: deque[tuple[bytes, _IdKey, bytes]] = deque()
+        """Requests the bridge itself sends to the agent (the reader sends them): the
+        frame, its request id, and the frame the client gets if it cannot be sent."""
         self._to_client_event: asyncio.Event | None = None
 
     def ensure_event(self) -> asyncio.Event:
@@ -724,6 +811,9 @@ class _V1CompatBridge:
 
         if self.mode == "pending":
             if key is not None and method == "initialize":
+                if isinstance(params := msg.get("params"), dict):
+                    self.in_flight[key] = _InFlightInitialize(without_v1_fields=msg)
+                    return {**msg, "params": _with_v1_initialize_params(params)}
                 self.in_flight[key] = _InFlightInitialize()
             return msg
 
@@ -1011,7 +1101,7 @@ class _V1CompatBridge:
 
         match req:
             case _InFlightInitialize():
-                self._handle_initialize_response(msg, raw_frame)
+                self._handle_initialize_response(msg, raw_frame, key, req)
             case _InFlightPrompt():
                 self._handle_prompt_response(msg, key, req)
             case _ if "error" in msg and msg["error"] is not None:
@@ -1021,8 +1111,22 @@ class _V1CompatBridge:
             case _InFlightSetConfigOption():
                 self._handle_set_config_option_response(msg, req)
 
-    def _handle_initialize_response(self, msg: _JsonRecord, raw_frame: bytes) -> None:
+    def _handle_initialize_response(
+        self,
+        msg: _JsonRecord,
+        raw_frame: bytes,
+        key: _IdKey | None,
+        req: _InFlightInitialize,
+    ) -> None:
         if "error" in msg and msg["error"] is not None:
+            error = msg["error"]
+            code = error.get("code") if isinstance(error, dict) else None
+            retry = req.without_v1_fields
+            if retry is not None and key is not None and code in _REFUSED_PARAMS_CODES:
+                # A strict v2 agent refusing the v1 fields: ask again as the client wrote it.
+                self.in_flight[key] = _InFlightInitialize()
+                self.to_agent.append((_encode_frame(retry), key, raw_frame))
+                return
             self.enqueue_bytes(raw_frame)
             return
         if "result" in msg and is_v1_initialize_result(raw_result := msg["result"]):
@@ -1085,6 +1189,7 @@ class _V1CompatBridge:
         session = self._get_session(req.session_id)
         if session.active_prompt_key == key:
             session.active_prompt_key = None
+        token_usage_seen, session.token_usage_seen = session.token_usage_seen, False
 
         if isinstance(raw_err := msg.get("error"), dict):
             raw_code = raw_err.get("code")
@@ -1116,7 +1221,9 @@ class _V1CompatBridge:
         result: _JsonRecord = raw_result if isinstance(raw_result, dict) else {}
         raw_stop = result.get("stopReason")
         stop_reason = raw_stop if isinstance(raw_stop, str) else "end_turn"
-        usage = _normalize_usage(result.get("usage"))
+        # An agent in transition sends `token_usage` and the removed `usage`: the client
+        # must not get the turn's tokens twice.
+        usage = None if token_usage_seen else _normalize_usage(result.get("usage"))
         update: _JsonRecord = {
             "sessionUpdate": "state_update",
             "state": "idle",
@@ -1218,6 +1325,8 @@ class _V1CompatBridge:
             return True
         kind = update.get("sessionUpdate")
         v2_update: _JsonRecord | None = None
+        if kind == "token_usage":  # passed on as it is
+            session.token_usage_seen = True
 
         if kind in ("agent_message_chunk", "agent_thought_chunk", "user_message_chunk"):
             raw_mid = update.get("messageId")
@@ -1321,17 +1430,30 @@ class _V1CompatBridge:
         self.enqueue_bytes(raw_frame)
 
 
+_REFUSED_PARAMS_CODES = (-32602, -32600)
+"""Invalid params / invalid request: how a strict agent refuses fields it does not know."""
+
+
 class _V1CompatWriter(ByteSendStream):
     """Wraps a ``ByteSendStream`` to translate outgoing v2 frames for a v1 agent."""
 
-    def __init__(self, inner: ByteSendStream, bridge: _V1CompatBridge) -> None:
+    def __init__(
+        self, inner: ByteSendStream, bridge: _V1CompatBridge, lock: asyncio.Lock | None = None
+    ) -> None:
         self._inner = inner
         self._bridge = bridge
         self._pending: list[bytes] = []
+        self._lock = lock or asyncio.Lock()
+        """Held for each write to the agent: the reader writes there too (it repeats a
+        refused ``initialize``), and a byte stream takes one ``send()`` at a time."""
+
+    async def _write(self, data: bytes) -> None:
+        async with self._lock:
+            await self._inner.send(data)
 
     async def send(self, item: bytes) -> None:
         if self._bridge.mode == "v2" and not self._pending:
-            await self._inner.send(item)
+            await self._write(item)
             return
         if b"\n" not in item:
             self._pending.append(item)
@@ -1346,16 +1468,16 @@ class _V1CompatWriter(ByteSendStream):
     async def _send_frame(self, frame: bytes) -> None:
         raw_line = frame + b"\n"
         if self._bridge.mode == "v2":
-            await self._inner.send(raw_line)
+            await self._write(raw_line)
             return
         msg = _try_decode_dict(frame)
         if msg is None:
-            await self._inner.send(raw_line)
+            await self._write(raw_line)
             return
         forwarded = self._bridge.handle_outgoing(msg)
         if forwarded is None:
             return
-        await self._inner.send(raw_line if forwarded is msg else _encode_frame(forwarded))
+        await self._write(raw_line if forwarded is msg else _encode_frame(forwarded))
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -1364,9 +1486,18 @@ class _V1CompatWriter(ByteSendStream):
 class _V1CompatReader(ByteReceiveStream):
     """Wraps a ``ByteReceiveStream`` to translate incoming v1 frames for a v2 client."""
 
-    def __init__(self, inner: ByteReceiveStream, bridge: _V1CompatBridge) -> None:
+    def __init__(
+        self,
+        inner: ByteReceiveStream,
+        bridge: _V1CompatBridge,
+        agent: ByteSendStream | None = None,
+        agent_lock: asyncio.Lock | None = None,
+    ) -> None:
         self._inner = inner
         self._bridge = bridge
+        self._agent = agent
+        self._agent_lock = agent_lock or asyncio.Lock()
+        """The writer's lock (see :class:`_V1CompatWriter`)."""
         self._in_pending: list[bytes] = []
         self._read_task: asyncio.Task[bytes] | None = None
         self._eof = False
@@ -1380,6 +1511,27 @@ class _V1CompatReader(ByteReceiveStream):
         if not self._bridge.to_client and self._bridge._to_client_event is not None:
             self._bridge._to_client_event.clear()
         return data
+
+    async def _flush_to_agent(self) -> None:
+        """Send the bridge's own requests to the agent (the repeated ``initialize``)."""
+        while self._bridge.to_agent:
+            frame, key, fallback = self._bridge.to_agent.popleft()
+            try:
+                if self._agent is None:
+                    raise anyio.ClosedResourceError  # noqa: TRY301
+                async with self._agent_lock:
+                    await self._agent.send(frame)
+            except Exception:  # noqa: BLE001
+                # Cannot ask again: the client gets the agent's answer to the first try.
+                self._bridge.in_flight.pop(key, None)
+                self._bridge.enqueue_bytes(fallback)
+
+    def _give_up_asking_again(self) -> None:
+        """The agent is gone: the client gets its answers to the first tries."""
+        while self._bridge.to_agent:
+            _frame, key, fallback = self._bridge.to_agent.popleft()
+            self._bridge.in_flight.pop(key, None)
+            self._bridge.enqueue_bytes(fallback)
 
     def _process_incoming_frame(self, frame: bytes, *, newline: bool) -> None:
         raw_frame = frame + (b"\n" if newline else b"")
@@ -1441,6 +1593,8 @@ class _V1CompatReader(ByteReceiveStream):
                     trailing = b"".join(self._in_pending)
                     self._in_pending.clear()
                     self._process_incoming_frame(trailing, newline=False)
+                    # A refusal as the agent's last words: nobody is left to ask again.
+                    self._give_up_asking_again()
                     if self._bridge.to_client:
                         return self._pop_to_client(max_bytes)
                 raise anyio.EndOfStream
@@ -1491,6 +1645,7 @@ class _V1CompatReader(ByteReceiveStream):
                     self._eof = True
                     continue
                 self._feed_chunk(chunk)
+                await self._flush_to_agent()
 
     async def aclose(self) -> None:
         self._closed = True
@@ -1531,7 +1686,8 @@ def wrap_v1_compat(
         Wrapped ``(writer, reader)`` byte streams.
     """
     bridge = _V1CompatBridge()
-    return _V1CompatWriter(writer, bridge), _V1CompatReader(reader, bridge)
+    lock = asyncio.Lock()  # the reader repeats a refused `initialize` on the writer's stream
+    return _V1CompatWriter(writer, bridge, lock), _V1CompatReader(reader, bridge, writer, lock)
 
 
 __all__ = [

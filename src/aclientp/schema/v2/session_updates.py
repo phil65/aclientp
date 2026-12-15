@@ -8,10 +8,16 @@ from pydantic import MISSING, Discriminator, Field, Tag
 from aclientp.schema.lenient import DefaultOnError, SkipInvalidItems  # noqa: TC001
 from aclientp.schema.v2.base import OTHER_TAG, AnnotatedObject, Unknown, open_discriminator
 from aclientp.schema.v2.commands import AvailableCommand  # noqa: TC001
-from aclientp.schema.v2.common import CompactionId, Cost, SessionId  # noqa: TC001
+from aclientp.schema.v2.common import (  # noqa: TC001
+    CompactionId,
+    Cost,
+    CumulativeUsage,
+    SessionId,
+    Usage,
+)
 from aclientp.schema.v2.config_options import SessionConfigOption  # noqa: TC001
 from aclientp.schema.v2.content import ContentBlock  # noqa: TC001
-from aclientp.schema.v2.cursors import CursorUpdate
+from aclientp.schema.v2.cursors import CursorUpdate, SessionRewound
 from aclientp.schema.v2.messages import (
     AgentMessage,
     AgentMessageChunk,
@@ -88,6 +94,30 @@ class UsageUpdate(AnnotatedObject):
 
     cost: DefaultOnError[Cost | MISSING | None] = MISSING
     """Cumulative session cost; omitted leaves the last cost unchanged, ``None`` clears it."""
+
+    cumulative_usage: DefaultOnError[CumulativeUsage | MISSING | None] = MISSING
+    """**UNSTABLE**: Running total of tokens for the session and its subagents (upstream
+    #3129); omitted leaves the last total unchanged, ``None`` clears it, a value replaces
+    it as a whole."""
+
+
+class TokenUsage(AnnotatedObject):
+    """**UNSTABLE**: New token usage, usually of one completed model call (upstream #3129).
+
+    No tokens are reported twice, so a client adds the updates up. Measured values only.
+    Sent once, when the call completes (also between turns, and before the turn ends),
+    on the session that made the call; not part of the history, so a replay does not
+    repeat it: the total after a resume is in ``UsageUpdate.cumulative_usage``.
+    """
+
+    session_update: Literal["token_usage"] = Field(default="token_usage", init=False)
+
+    usage: Usage
+    """The token counts that this update reports."""
+
+    model: DefaultOnError[str | MISSING | None] = MISSING
+    """The model that processed these tokens (the identifier used for the call); the
+    update then covers calls to that model only. Omitted or ``None``: not reported."""
 
 
 NoticeSeverity = Literal["info", "warning", "error"] | str
@@ -272,6 +302,8 @@ _SESSION_UPDATES = frozenset({
     "replay_complete",
     "prompt_suggestions_update",
     "cursor_update",
+    "session_rewound",
+    "token_usage",
     "subagent_update",
     "session_message",
     "session_message_chunk",
@@ -301,6 +333,8 @@ SessionUpdate = Annotated[
     | Annotated[ReplayComplete, Tag("replay_complete")]
     | Annotated[PromptSuggestionsUpdate, Tag("prompt_suggestions_update")]
     | Annotated[CursorUpdate, Tag("cursor_update")]
+    | Annotated[SessionRewound, Tag("session_rewound")]
+    | Annotated[TokenUsage, Tag("token_usage")]
     | Annotated[SubagentUpdate, Tag("subagent_update")]
     | Annotated[SessionMessage, Tag("session_message")]
     | Annotated[SessionMessageChunk, Tag("session_message_chunk")]

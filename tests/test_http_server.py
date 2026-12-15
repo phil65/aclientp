@@ -10,6 +10,7 @@ import uuid
 import anyenv
 import httpx2
 import pytest
+from starlette.requests import ClientDisconnect
 
 from aclientp.agent.protocol import Agent
 from aclientp.client.connection import ClientSideConnection
@@ -584,6 +585,70 @@ async def test_messages_for_an_ended_agent_fail_instead_of_blocking() -> None:
 
     with pytest.raises(ConnectionError):
         await asyncio.wait_for(flood(), TIMEOUT)
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_stream_can_be_opened_again_after_a_client_that_left_before_the_headers(
+    spec_version: str,
+) -> None:
+    """The receiver slot is given back even when the response body never starts.
+
+    ``send`` fails on the response start (the client is gone, ASGI 2.4), so the body
+    generator never runs; the next GET of the stream must not be refused with 409.
+    """
+
+    async def agent(reader: Any, writer: Any) -> None:
+        async for line in reader:
+            request = anyenv.load_json(line.decode())
+            result = {"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}
+            await writer.send((anyenv.dump_json(result) + "\n").encode())
+
+    server = AcpHttpServer(agent)
+    app = server.app()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    connection_id = (await server._initialize(init, "anonymous")).headers["acp-connection-id"]
+    stream = server.connections[connection_id].connection_stream
+
+    async def get(*, client_gone: bool) -> list[int]:
+        statuses: list[int] = []
+        first_chunk = asyncio.Event()
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/acp",
+            "query_string": b"",
+            "headers": [
+                (b"accept", b"text/event-stream"),
+                (b"acp-connection-id", connection_id.encode()),
+            ],
+            "asgi": {"version": "3.0", "spec_version": spec_version},
+        }
+
+        async def receive() -> dict[str, Any]:
+            await first_chunk.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+                if client_gone:
+                    raise OSError("client gone")
+            else:
+                first_chunk.set()
+                if spec_version == "2.4":  # where a disconnect shows as a failing send
+                    raise OSError("client gone")
+
+        with contextlib.suppress(OSError, ClientDisconnect):
+            await asyncio.wait_for(app(scope, receive, send), TIMEOUT)
+        return statuses
+
+    try:
+        assert await get(client_gone=True) == [200]
+        assert stream.has_receiver is False
+        assert await get(client_gone=False) == [200]
+        assert stream.has_receiver is False
+    finally:
+        await server.close()
 
 
 def test_cors_gets_origins_in_the_form_browsers_send() -> None:

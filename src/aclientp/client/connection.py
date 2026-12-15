@@ -37,6 +37,7 @@ from aclientp.schema import (
     ReleaseTerminalRequest,
     RequestPermissionRequest,
     ResumeSessionResponse,
+    RewindSessionResponse,
     SessionNotification,
     SessionOptionsResponse,
     SessionStatusResponse,
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
         PromptRequest,
         QuotaStatusRequest,
         ResumeSessionRequest,
+        RewindSessionRequest,
         SessionOptionsRequest,
         SessionStatusRequest,
         SetProviderRequest,
@@ -169,6 +171,9 @@ class ClientSideConnection(Agent):
 
     async def set_session_title(self, params: SetSessionTitleRequest) -> SetSessionTitleResponse:
         return await self._request("session/set_title", params, SetSessionTitleResponse)
+
+    async def rewind_session(self, params: RewindSessionRequest) -> RewindSessionResponse:
+        return await self._request("session/rewind", params, RewindSessionResponse)
 
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         return await self._request("auth/status", params, AuthStatusResponse)

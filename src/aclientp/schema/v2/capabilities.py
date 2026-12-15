@@ -119,6 +119,16 @@ class PromptSuggestionsCapabilities(AnnotatedObject):
     """Whether prompt suggestions may include ``resource`` content blocks."""
 
 
+class SessionRewindCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Client support for ``session_rewound`` session updates.
+
+    ``{}`` means the client removes the rewound history when it receives the update.
+    Agents only send ``session_rewound``, and only advertise ``rewind`` on a cursor, to
+    a client that advertised it. See the
+    [Session Rewind RFD](https://agentclientprotocol.com/rfds/session-rewind).
+    """
+
+
 class ClientSessionCapabilities(AnnotatedObject):
     """**UNSTABLE**: Session-related capabilities supported by the client."""
 
@@ -127,6 +137,9 @@ class ClientSessionCapabilities(AnnotatedObject):
 
     commands: DefaultOnError[CommandsCapabilities | MISSING | None] = MISSING
     """Command types the client understands in addition to ``command``."""
+
+    rewind: DefaultOnError[SessionRewindCapabilities | MISSING | None] = MISSING
+    """Support for ``session_rewound`` session updates."""
 
 
 class ClientCapabilities(AnnotatedObject):

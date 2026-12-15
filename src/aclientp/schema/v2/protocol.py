@@ -68,6 +68,8 @@ from aclientp.schema.v2.sessions import (
     NewSessionResponse,
     ResumeSessionRequest,
     ResumeSessionResponse,
+    RewindSessionRequest,
+    RewindSessionResponse,
     SessionOptionsRequest,
     SessionOptionsResponse,
     SessionStatusRequest,
@@ -103,6 +105,7 @@ AgentMethod = Literal[
     "session/options",
     "session/prompt",
     "session/resume",
+    "session/rewind",
     "session/set_config_option",
     "session/set_title",
     "session/status",
@@ -298,6 +301,7 @@ AGENT_REQUESTS: dict[str, RequestTypes] = {
     "session/status": RequestTypes.of(SessionStatusRequest, SessionStatusResponse),
     "session/options": RequestTypes.of(SessionOptionsRequest, SessionOptionsResponse),
     "session/set_title": RequestTypes.of(SetSessionTitleRequest, SetSessionTitleResponse),
+    "session/rewind": RequestTypes.of(RewindSessionRequest, RewindSessionResponse),
     "session/set_config_option": RequestTypes.of(
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse
     ),

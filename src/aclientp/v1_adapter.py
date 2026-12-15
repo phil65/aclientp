@@ -41,11 +41,16 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
       the parent tool call, or into the parent session as
       ``agent_message_chunk`` text when no parent tool call references the child)
     - ``session_message`` and ``session_message_chunk``
-    - ``cursor_update``
+    - ``cursor_update`` and ``session_rewound`` (a v1 client gets no cursors here, so
+      its ``session.cursors`` / ``session.rewind`` capabilities are not passed on and
+      it has nothing to rewind to)
     - ``compaction_summary_chunk`` (``compaction_update`` lifecycle transitions
       and ``notice`` updates are rendered as ``agent_message_chunk`` text)
     - ``prompt_suggestions_update`` (dropped unless the v1 client advertised
       ``clientCapabilities.session.promptSuggestions``)
+    - ``token_usage`` (dropped unless the v1 client advertised
+      ``clientCapabilities.session.tokenUsage``; v2 has no capability for it). A child
+      session's ``token_usage`` is reported on its parent session.
     - Unknown / future ``sessionUpdate`` types
 
 Dropped v1 client notifications (not in v2):
@@ -337,6 +342,9 @@ class _SessionState:
     """``session/load`` requests in flight: only their replay carries user messages to v1."""
     usage: JsonRecord = field(default_factory=dict)
     """Values of the v2 ``usage_update`` patches so far; v1 needs ``used`` and ``size`` in each."""
+    token_usage_sent: bool = False
+    """The client got ``token_usage`` since the last idle state: the removed ``usage`` of
+    the prompt response would report the same tokens again and is left out."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -347,7 +355,8 @@ def _apply_usage_patch(state: JsonRecord, update: JsonRecord) -> JsonRecord | No
 
     v2 sends patches (an omitted field stays, ``null`` clears it, ``_meta`` is patched
     by top-level key); a v1 update carries ``used`` and ``size`` every time. Without
-    both known, nothing is sent.
+    both known, nothing is sent. ``cumulativeUsage`` is a patch field in v1 too, so a
+    cleared total stays in ``state`` as ``None`` and is sent as ``null``.
     """
     for key in ("used", "size", "cost"):
         if key in update:
@@ -355,6 +364,8 @@ def _apply_usage_patch(state: JsonRecord, update: JsonRecord) -> JsonRecord | No
                 state.pop(key, None)
             else:
                 state[key] = update[key]
+    if "cumulativeUsage" in update:
+        state["cumulativeUsage"] = update["cumulativeUsage"]
     if "_meta" in update:
         patch = update["_meta"]
         if patch is None:
@@ -380,6 +391,13 @@ def _marker_enabled(mapping: object, key: str) -> bool:
         return False
     val = mapping.get(key)
     return val is True or isinstance(val, dict)
+
+
+def _client_supports_token_usage(params: JsonRecord) -> bool:
+    """Whether a v1 ``initialize`` request advertises ``session.tokenUsage`` (``{}``)."""
+    caps = params.get("clientCapabilities")
+    session = caps.get("session") if isinstance(caps, dict) else None
+    return isinstance(session, dict) and isinstance(session.get("tokenUsage"), dict)
 
 
 def _translate_initialize_request_to_v2(params: JsonRecord) -> tuple[JsonRecord, bool]:
@@ -1428,6 +1446,7 @@ class _V1AdapterBridge:
     def __init__(self) -> None:
         self.mode: CompatMode = "pending"
         self.client_supports_prompt_suggestions = False
+        self.client_supports_token_usage = False
         self.in_flight: dict[IdKey, _InFlightRequest] = {}
         self.sessions: dict[str, _SessionState] = {}
         self.child_sessions: dict[str, _ChildSessionState] = {}
@@ -1574,6 +1593,7 @@ class _V1AdapterBridge:
             return [raw_frame]
         v2_params, supports_ps = _translate_initialize_request_to_v2(raw_params)
         self.client_supports_prompt_suggestions = supports_ps
+        self.client_supports_token_usage = _client_supports_token_usage(raw_params)
         self.in_flight[key] = _InFlightInitialize(is_v1=True)
         return [encode_frame({**msg, "params": v2_params})]
 
@@ -2006,10 +2026,14 @@ class _V1AdapterBridge:
                 frames = self._translate_compaction_update(session_id, session, update)
             case "prompt_suggestions_update" if self.client_supports_prompt_suggestions:
                 frames = [self._encode_session_update(session_id, update)]
+            case "token_usage" if self.client_supports_token_usage:
+                # Same shape in both versions; v1 agents must not send it unasked.
+                session.token_usage_sent = True
+                frames = [self._encode_session_update(session_id, update)]
             case _:
                 # replay_complete, plan_removed, session_message, session_message_chunk,
-                # cursor_update, compaction_summary_chunk, unadvertised
-                # prompt_suggestions_update, and unknown updates are dropped.
+                # cursor_update, session_rewound, compaction_summary_chunk, unadvertised
+                # prompt_suggestions_update and token_usage, and unknown updates are dropped.
                 pass
 
         return frames
@@ -2075,6 +2099,10 @@ class _V1AdapterBridge:
                     held.work_seen = True
                     held.early_idle = None
             return []
+        if state == "idle" and session.token_usage_sent:
+            # An agent in transition sends both; the client must not count them twice.
+            session.token_usage_sent = False
+            update = {k: v for k, v in update.items() if k != "usage"}
         if state != "idle" or not session.pending_prompts:
             return []
         # `idle` means no foreground work is left: every prompt the agent accepted
@@ -2360,12 +2388,36 @@ class _V1AdapterBridge:
                 return [self._encode_session_update(child.parent_session_id, v1_upd)]
         return []
 
+    def _translate_child_token_usage(
+        self,
+        child: _ChildSessionState,
+        update: JsonRecord,
+    ) -> list[bytes]:
+        """Report a child session's ``token_usage`` on the session the v1 client sees.
+
+        The client has no session for the child, so its model calls go to the closest
+        ancestor session that the client can see (Token Usage RFD).
+        """
+        if not self.client_supports_token_usage:
+            return []
+        parent_id = child.parent_session_id
+        seen = {child.child_session_id}
+        while parent_id not in seen and (parent := self.child_sessions.get(parent_id)):
+            seen.add(parent_id)
+            parent_id = parent.parent_session_id
+        if parent_id in seen:  # a cycle: no session to report on
+            return []
+        self._get_session(parent_id).token_usage_sent = True
+        return [self._encode_session_update(parent_id, update)]
+
     def _translate_child_session_update(
         self,
         child: _ChildSessionState,
         update: JsonRecord,
     ) -> list[bytes]:
         kind = update.get("sessionUpdate")
+        if kind == "token_usage":
+            return self._translate_child_token_usage(child, update)
         delta = ""
         if kind == "agent_message_chunk":
             content = update.get("content")

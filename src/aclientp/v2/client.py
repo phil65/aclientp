@@ -72,6 +72,8 @@ if TYPE_CHECKING:
         RequestPermissionResponse,
         ResumeSessionRequest,
         ResumeSessionResponse,
+        RewindSessionRequest,
+        RewindSessionResponse,
         SessionOptionsRequest,
         SessionOptionsResponse,
         SessionStatusRequest,
@@ -335,6 +337,11 @@ class ClientSideConnection:
     async def set_session_title(self, params: SetSessionTitleRequest) -> SetSessionTitleResponse:
         """Send ``session/set_title``."""
         response: SetSessionTitleResponse = await self._request("session/set_title", params)
+        return response
+
+    async def rewind_session(self, params: RewindSessionRequest) -> RewindSessionResponse:
+        """Send ``session/rewind``."""
+        response: RewindSessionResponse = await self._request("session/rewind", params)
         return response
 
     async def set_session_config_option(

@@ -49,6 +49,7 @@ from aclientp.schema.v2 import (
     AvailableCommandsUpdate,
     BooleanSessionConfigOption,
     CancelSessionNotification,
+    ClientCapabilities,
     CloseSessionRequest,
     Command,
     ConfigOptionUpdate,
@@ -96,6 +97,7 @@ from aclientp.v1_compat import (
     V1_MODE_CONFIG_ID,
     V1_MODEL_CONFIG_ID,
     V1CompatInfo,
+    _to_v1_client_capabilities,
     format_rpc_error_detail,
 )
 from aclientp.v2.agent import Agent as V2Agent, AgentSideConnection as V2AgentSideConnection
@@ -2180,3 +2182,187 @@ def test_v1_compat_info_lenient_parsing() -> None:
         supports_list=False,
         supports_close=False,
     )
+
+
+# --- initialize: the client's capabilities for a v1 agent ----------------------------
+
+V1_BASE_CLIENT_CAPS: dict[str, Any] = {
+    "fs": {"readTextFile": False, "writeTextFile": False},
+    "terminal": False,
+    "plan": {},
+    "session": {"tokenUsage": {}, "notices": {}, "configOptions": {"boolean": {}}},
+}
+V1_RESULT = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "v1"}}
+V2_RESULT = {"protocolVersion": 2, "info": {"name": "v2", "version": "2"}, "capabilities": {}}
+
+
+def test_to_v1_client_capabilities() -> None:
+    assert _to_v1_client_capabilities(None) == V1_BASE_CLIENT_CAPS
+    assert _to_v1_client_capabilities({}) == V1_BASE_CLIENT_CAPS
+    mapped = _to_v1_client_capabilities({
+        "auth": {"terminal": {}, "_meta": {"a": 1}},
+        "elicitation": {"form": {}, "url": {}},
+        "session": {
+            "promptSuggestions": {"image": {}, "embeddedContext": {}},
+            "commands": {},  # no v1 counterpart
+            "rewind": {},  # cursors are not translated
+            "_meta": {"s": 1},
+        },
+        "_meta": {"c": 1},
+    })
+    assert mapped == {
+        **V1_BASE_CLIENT_CAPS,
+        "auth": {"terminal": True, "_meta": {"a": 1}},
+        "elicitation": {"form": {}, "url": {}},
+        "session": {
+            **V1_BASE_CLIENT_CAPS["session"],
+            "promptSuggestions": {"image": {}, "embeddedContext": {}},
+            "_meta": {"s": 1},
+        },
+        "_meta": {"c": 1},
+    }
+    assert _to_v1_client_capabilities({"auth": {}})["auth"] == {"terminal": False}
+
+
+async def test_initialize_tells_a_v1_agent_the_clients_capabilities_and_info() -> None:
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    capabilities = ClientCapabilities.model_validate({"elicitation": {"form": {}}})
+    request = InitializeRequest(protocol_version=2, info=INFO, capabilities=capabilities)
+    try:
+        pending = asyncio.create_task(conn.initialize(request))
+        seen = await peer.receive()
+        await peer.send({"jsonrpc": "2.0", "id": seen["id"], "result": V1_RESULT})
+        init = await asyncio.wait_for(pending, TIMEOUT)
+    finally:
+        await conn.close()
+
+    params = seen["params"]
+    # v2's own fields stay: the same request serves a v2 agent.
+    assert params["protocolVersion"] == 2
+    assert params["info"] == {"name": "v2-test-client", "version": "1.0.0"}
+    assert params["capabilities"] == {"elicitation": {"form": {}}}
+    assert params["clientInfo"] == params["info"]
+    assert params["clientCapabilities"] == {**V1_BASE_CLIENT_CAPS, "elicitation": {"form": {}}}
+    assert v1_compat_info(init) is not None
+
+
+async def test_initialize_asks_again_without_v1_fields_when_a_strict_agent_refuses_them() -> None:
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        pending = asyncio.create_task(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO))
+        )
+        first = await peer.receive()
+        refusal = {"code": -32602, "message": "Unknown field clientInfo"}
+        await peer.send({"jsonrpc": "2.0", "id": first["id"], "error": refusal})
+        second = await peer.receive()
+        await peer.send({"jsonrpc": "2.0", "id": second["id"], "result": V2_RESULT})
+        init = await asyncio.wait_for(pending, TIMEOUT)
+    finally:
+        await conn.close()
+
+    assert "clientCapabilities" in first["params"]
+    assert second["id"] == first["id"]
+    assert second["params"] == {
+        "protocolVersion": 2,
+        "info": {"name": "v2-test-client", "version": "1.0.0"},
+    }
+    assert init.info.name == "v2"
+    assert v1_compat_info(init) is None
+
+
+async def test_a_refusal_as_the_agents_last_words_reaches_the_client() -> None:
+    """Refused without a line end, then EOF: nobody to ask again, the client gets the error."""
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        pending = asyncio.create_task(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO))
+        )
+        first = await peer.receive()
+        refusal = {"code": -32602, "message": "Unknown field clientInfo"}
+        answer = {"jsonrpc": "2.0", "id": first["id"], "error": refusal}
+        await peer.send_raw(anyenv.dump_json(answer).encode())  # no newline
+        await peer.from_peer.aclose()
+        with pytest.raises(RequestError) as refused:
+            await asyncio.wait_for(pending, TIMEOUT)
+    finally:
+        await conn.close()
+    assert refused.value.code == -32602
+    assert str(refused.value) == "Unknown field clientInfo"
+
+
+class _OneAtATime(MemoryWriter):
+    """A byte stream that, like a socket, takes one ``send()`` at a time."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self.sending = False
+        self.release = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def send(self, item: bytes) -> None:
+        if self.sending:
+            raise anyio.BusyResourceError("sending to")
+        self.sending = True
+        self.entered.set()
+        try:
+            await self.release.wait()
+            await super().send(item)
+        finally:
+            self.sending = False
+
+
+async def test_the_repeated_initialize_waits_for_a_write_in_progress() -> None:
+    """The reader repeats a refused ``initialize`` on the stream the writer uses."""
+    writer, reader, peer = make_streams()
+    slow = _OneAtATime(writer._stream)
+    slow.release.set()
+    compat_writer, compat_reader = wrap_v1_compat(slow, reader)
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2}}
+    await compat_writer.send((anyenv.dump_json(init) + "\n").encode())
+    first = await peer.receive()
+    # The client writes again (its write is under way) while the refusal comes in.
+    slow.release.clear()
+    slow.entered.clear()
+    note = {"jsonrpc": "2.0", "method": "_ext/hello", "params": {}}
+    writing = asyncio.create_task(compat_writer.send((anyenv.dump_json(note) + "\n").encode()))
+    await asyncio.wait_for(slow.entered.wait(), TIMEOUT)
+    refusal = {"code": -32602, "message": "Unknown field clientInfo"}
+    await peer.send({"jsonrpc": "2.0", "id": first["id"], "error": refusal})
+    reading = asyncio.create_task(compat_reader.receive())
+    await asyncio.sleep(0.05)  # the reader has the refusal and wants to write
+    slow.release.set()
+    await asyncio.wait_for(writing, TIMEOUT)
+    # Both arrive whole, in order: the client's message, then the repeated initialize.
+    assert (await peer.receive())["method"] == "_ext/hello"
+    again = await peer.receive()
+    assert (again["method"], again["id"]) == ("initialize", 1)
+    assert "clientCapabilities" not in again["params"]
+    await peer.send({"jsonrpc": "2.0", "id": 1, "result": V2_RESULT})
+    answer = anyenv.load_json((await asyncio.wait_for(reading, TIMEOUT)).decode())
+    assert answer["result"]["info"]["name"] == "v2"  # not the refusal
+    await compat_reader.aclose()
+
+
+@pytest.mark.parametrize("codes", [(-32000,), (-32602, -32602)])
+async def test_initialize_errors_reach_the_client(codes: tuple[int, ...]) -> None:
+    """Another error is not retried; a second refusal is the answer."""
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        pending = asyncio.create_task(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO))
+        )
+        for attempt, code in enumerate(codes):
+            seen = await peer.receive()
+            error = {"code": code, "message": f"refused {attempt}"}
+            await peer.send({"jsonrpc": "2.0", "id": seen["id"], "error": error})
+        with pytest.raises(RequestError) as refused:
+            await asyncio.wait_for(pending, TIMEOUT)
+    finally:
+        await conn.close()
+    assert refused.value.code == codes[-1]
+    assert str(refused.value) == f"refused {len(codes) - 1}"

@@ -26,6 +26,17 @@ check_constraints = true
 "extra-field:PromptCapabilities.delivery" = "upcoming upstream #1261 (steer / queue prompts while the agent works), unstable"
 "extra-field:PromptRequest.delivery" = "upcoming upstream #1261 (steer / queue prompts while the agent works), unstable"
 
+# Upcoming upstream #3129 (token_usage update, cumulativeUsage, optional Usage counts): merged
+# after schema-v2.0.0-beta.7. The removed `usage` of the idle state is kept.
+"extra-field:SessionUpdate[sessionUpdate=usage_update].cumulativeUsage" = "upcoming upstream #3129 (token usage), unstable"
+"extra-field:UsageUpdate.cumulativeUsage" = "upcoming upstream #3129 (token usage), unstable"
+"omittable-field:Usage.inputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"deserialize:Usage.inputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"sends-null:Usage.inputTokens" = "upcoming upstream #3129 (token usage), unstable: optional and nullable"
+"omittable-field:Usage.outputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"deserialize:Usage.outputTokens" = "upcoming upstream #3129 (token usage), unstable: only totalTokens stays required"
+"sends-null:Usage.outputTokens" = "upcoming upstream #3129 (token usage), unstable: optional and nullable"
+
 # Found by the `not` / `if`-`then` probes (behaviour, not fields).
 "conditional:Error.code->data" = "Error is also read from peers: a -32022 without data stays readable instead of failing the whole message"
 "constraint:InitializeProxyRequest.protocolVersion" = "ProtocolVersion stays an unbounded int, so initialize can answer an out-of-range version with its own"

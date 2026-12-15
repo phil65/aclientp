@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from starlette.applications import Starlette
     from starlette.requests import HTTPConnection, Request
     from starlette.responses import Response
+    from starlette.types import Receive, Scope, Send
     from starlette.websockets import WebSocket
 
 
@@ -349,6 +350,29 @@ def _text(body: str, status: int) -> Response:
     from starlette.responses import PlainTextResponse
 
     return PlainTextResponse(body, status_code=status)
+
+
+def _event_stream(stream: _Mailbox) -> Response:
+    """The SSE response of an outbound stream whose receiver slot the caller has taken."""
+    from starlette.responses import StreamingResponse
+
+    async def events() -> AsyncIterator[bytes]:
+        yield b":\n\n"
+        while (text := await stream.receive(KEEPALIVE_SECONDS)) is not None:
+            yield f"data: {text}\n\n".encode() if text else b":\n\n"
+
+    class EventStream(StreamingResponse):
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            # The response gives the slot back, however it ends: for a client that is
+            # gone before the first chunk ``events`` never starts and could not do it,
+            # and every later GET of the stream would be refused (409).
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                stream.has_receiver = False
+
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    return EventStream(events(), media_type=EVENT_STREAM_MIME_TYPE, headers=headers)
 
 
 async def _deny(websocket: WebSocket, reason: str, status: int) -> None:
@@ -648,8 +672,6 @@ class AcpHttpServer:
                     await self._remove(connection)
 
     def _get(self, request: Request, owner: str) -> Response:
-        from starlette.responses import StreamingResponse
-
         if EVENT_STREAM_MIME_TYPE not in request.headers.get("accept", "").lower():
             return _text("Not Acceptable", 406)
         connection_id = request.headers.get(HEADER_CONNECTION_ID)
@@ -669,17 +691,7 @@ class AcpHttpServer:
         if stream.has_receiver:
             return _text("Outbound stream already has an active receiver", 409)
         stream.has_receiver = True
-
-        async def events() -> AsyncIterator[bytes]:
-            try:
-                yield b":\n\n"
-                while (text := await stream.receive(KEEPALIVE_SECONDS)) is not None:
-                    yield f"data: {text}\n\n".encode() if text else b":\n\n"
-            finally:
-                stream.has_receiver = False
-
-        headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
-        return StreamingResponse(events(), media_type=EVENT_STREAM_MIME_TYPE, headers=headers)
+        return _event_stream(stream)
 
     # --- WebSocket --------------------------------------------------------------------
 

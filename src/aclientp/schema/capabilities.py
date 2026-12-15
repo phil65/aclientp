@@ -41,6 +41,26 @@ class SessionCursorsCapabilities(AnnotatedObject):
     """
 
 
+class SessionRewindCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Client support for ``session_rewound`` session updates.
+
+    ``{}`` means the client removes the rewound history when it receives the update.
+    Agents only send ``session_rewound``, and only advertise ``rewind`` on a cursor, to
+    a client that advertised it. A client that advertises it also advertises
+    ``session.cursors``. See the
+    [Session Rewind RFD](https://agentclientprotocol.com/rfds/session-rewind).
+    """
+
+
+class TokenUsageCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Client support for ``token_usage`` session updates (upstream #3129).
+
+    ``{}`` advertises support. Agents do not send ``token_usage`` to a v1 client that
+    did not advertise it. See the
+    [Token Usage RFD](https://agentclientprotocol.com/rfds/token-usage).
+    """
+
+
 class CompactionCapabilities(AnnotatedObject):
     """Client support for ID-addressed context compaction updates.
 
@@ -108,6 +128,12 @@ class ClientSessionCapabilities(AnnotatedObject):
 
     cursors: DefaultOnError[SessionCursorsCapabilities | None] = None
     """**UNSTABLE**: Support for ``cursor_update`` session updates."""
+
+    rewind: DefaultOnError[SessionRewindCapabilities | None] = None
+    """**UNSTABLE**: Support for ``session_rewound`` session updates."""
+
+    token_usage: DefaultOnError[TokenUsageCapabilities | None] = None
+    """**UNSTABLE**: Support for ``token_usage`` session updates (upstream #3129)."""
 
 
 class SubagentCapabilities(AnnotatedObject):
