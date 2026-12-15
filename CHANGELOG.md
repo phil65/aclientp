@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed (`AcpHttpServer`): a client that went away before the headers of an SSE `GET`
+  were sent left its stream marked as having a receiver, so every later `GET` of that
+  stream was refused with 409. The response gives the slot back however it ends (after
+  the same fix in the official Python SDK, #229).
 - `wrap_v1_compat`: the translated `initialize` response of a v1 agent carries the agent's
   real session support in `_meta["aclientp/v1Compat"]` (`aclientp.v1_compat.V1_COMPAT_META_KEY`):
   `protocolVersion`, its v1 `agentCapabilities` as sent, and the booleans `load`, `resume`,
