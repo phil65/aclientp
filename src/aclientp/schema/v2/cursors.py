@@ -117,11 +117,21 @@ class CursorForkCapabilities(AnnotatedObject):
     """**UNSTABLE**: The cursor can be passed to ``session/fork`` as ``cursorId``."""
 
 
+class CursorRewindCapabilities(AnnotatedObject):
+    """**UNSTABLE**: The cursor can be passed to ``session/rewind`` as ``cursorId``.
+
+    Agents only advertise it to a client that advertised ``session.rewind``.
+    """
+
+
 class CursorCapabilities(AnnotatedObject):
     """**UNSTABLE**: The methods that currently accept a cursor."""
 
     fork: DefaultOnError[CursorForkCapabilities | MISSING | None] = MISSING
     """``session/fork`` accepts this cursor."""
+
+    rewind: DefaultOnError[CursorRewindCapabilities | MISSING | None] = MISSING
+    """``session/rewind`` accepts this cursor."""
 
 
 class CursorUpdate(AnnotatedObject):
@@ -142,3 +152,22 @@ class CursorUpdate(AnnotatedObject):
 
     anchor: CursorAnchor | MISSING | None = MISSING
     """Where the cursor is; required on the first update for a cursor."""
+
+
+class SessionRewound(AnnotatedObject):
+    """**UNSTABLE**: The agent rewound the session to a session cursor.
+
+    Sent for every rewind (requested with ``session/rewind``, where it precedes the
+    response, or started by the agent), and only if the client advertised
+    ``session.rewind``. The client removes every entity after the cursor's position from
+    its copy of the session. The rewind invalidates the named cursor and every cursor
+    after that position.
+    """
+
+    session_update: Literal["session_rewound"] = Field(default="session_rewound", init=False)
+
+    cursor_id: CursorId
+    """The cursor that names the rewind point: the history after its position is gone.
+
+    It need not advertise ``capabilities.rewind`` when the agent started the rewind.
+    """

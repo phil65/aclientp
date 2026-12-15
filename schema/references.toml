@@ -8,21 +8,21 @@
 
 [typescript-sdk]
 repo = "agentclientprotocol/typescript-sdk"
-commit = "e05447b31a3352822abc3761debee215375ba5e6"
-schema = ["schema-v1.37.0", "schema-v2.0.0-beta.6"]
+commit = "5c9bcafe3dae0f9671c12ece9d928506e15b02dc"
+schema = ["schema-v1.38.0", "schema-v2.0.0-beta.7"]
 paths = ["src/protocol-router.ts", "src/v2", "src/core/jsonrpc.ts", "src/v1", "src/mcp/core.ts", "src/mcp/mcp-server.ts"]
-description = "Official TypeScript SDK (2.14.0): version router, v1/v2 agent and client bindings"
+description = "Official TypeScript SDK (2.15.0): version router, v1/v2 agent and client bindings"
 
 [claude-agent-acp]
 repo = "agentclientprotocol/claude-agent-acp"
-commit = "3c7a142793731741f773868fdc7f7dfa11501a0f"
-schema = ["schema-v1.36.1", "schema-v2.0.0-beta.5"]
+commit = "9aa5619b94537667ec7499b93d25c61b9a077cfa"
+schema = ["schema-v1.38.0", "schema-v2.0.0-beta.7"]
 paths = ["src/v2", "src/v1/acp-agent.ts"]
-description = "Claude Code ACP adapter (v0.116.0, SDK 2.13.2): a production agent serving v1 and v2"
+description = "Claude Code ACP adapter (v0.117.1, SDK 2.15.0): a production agent serving v1 and v2, with session/rewind"
 
 [python-sdk]
 repo = "agentclientprotocol/python-sdk"
-commit = "3399c42769bdd37985928c1f466e5d2194d6b4bc"
+commit = "cd8df6cfb4fbe217a54410e3972d98fa8ca5265f"
 schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
 paths = [
   "src/acp/connection.py",
@@ -35,4 +35,4 @@ paths = [
   "src/acp/contrib",
   "src/acp/experimental",
 ]
-description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-10"
+description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-15"

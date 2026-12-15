@@ -43,6 +43,7 @@ from aclientp.schema import (
     RequestPermissionRequest,
     RequestPermissionResponse,
     ResumeSessionRequest,
+    RewindSessionRequest,
     SessionNotification,
     SessionOptionsRequest,
     SessionStatusRequest,
@@ -308,6 +309,8 @@ async def _agent_handler(  # noqa: PLR0911
             return await agent.session_options(SessionOptionsRequest.model_validate(params))
         case "session/set_title":
             return await agent.set_session_title(SetSessionTitleRequest.model_validate(params))
+        case "session/rewind":
+            return await agent.rewind_session(RewindSessionRequest.model_validate(params))
         case "auth/status":
             return await agent.auth_status(
                 AuthStatusRequest.model_validate({} if params is None else params)

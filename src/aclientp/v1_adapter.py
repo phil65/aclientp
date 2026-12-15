@@ -41,7 +41,9 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
       the parent tool call, or into the parent session as
       ``agent_message_chunk`` text when no parent tool call references the child)
     - ``session_message`` and ``session_message_chunk``
-    - ``cursor_update``
+    - ``cursor_update`` and ``session_rewound`` (a v1 client gets no cursors here, so
+      its ``session.cursors`` / ``session.rewind`` capabilities are not passed on and
+      it has nothing to rewind to)
     - ``compaction_summary_chunk`` (``compaction_update`` lifecycle transitions
       and ``notice`` updates are rendered as ``agent_message_chunk`` text)
     - ``prompt_suggestions_update`` (dropped unless the v1 client advertised
@@ -2008,7 +2010,7 @@ class _V1AdapterBridge:
                 frames = [self._encode_session_update(session_id, update)]
             case _:
                 # replay_complete, plan_removed, session_message, session_message_chunk,
-                # cursor_update, compaction_summary_chunk, unadvertised
+                # cursor_update, session_rewound, compaction_summary_chunk, unadvertised
                 # prompt_suggestions_update, and unknown updates are dropped.
                 pass
 

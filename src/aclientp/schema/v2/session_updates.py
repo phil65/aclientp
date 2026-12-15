@@ -11,7 +11,7 @@ from aclientp.schema.v2.commands import AvailableCommand  # noqa: TC001
 from aclientp.schema.v2.common import CompactionId, Cost, SessionId  # noqa: TC001
 from aclientp.schema.v2.config_options import SessionConfigOption  # noqa: TC001
 from aclientp.schema.v2.content import ContentBlock  # noqa: TC001
-from aclientp.schema.v2.cursors import CursorUpdate
+from aclientp.schema.v2.cursors import CursorUpdate, SessionRewound
 from aclientp.schema.v2.messages import (
     AgentMessage,
     AgentMessageChunk,
@@ -272,6 +272,7 @@ _SESSION_UPDATES = frozenset({
     "replay_complete",
     "prompt_suggestions_update",
     "cursor_update",
+    "session_rewound",
     "subagent_update",
     "session_message",
     "session_message_chunk",
@@ -301,6 +302,7 @@ SessionUpdate = Annotated[
     | Annotated[ReplayComplete, Tag("replay_complete")]
     | Annotated[PromptSuggestionsUpdate, Tag("prompt_suggestions_update")]
     | Annotated[CursorUpdate, Tag("cursor_update")]
+    | Annotated[SessionRewound, Tag("session_rewound")]
     | Annotated[SubagentUpdate, Tag("subagent_update")]
     | Annotated[SessionMessage, Tag("session_message")]
     | Annotated[SessionMessageChunk, Tag("session_message_chunk")]

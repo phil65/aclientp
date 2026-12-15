@@ -200,6 +200,10 @@ class SetSessionTitleResponse(Response):
     """The title the Agent stored."""
 
 
+class RewindSessionResponse(Response):
+    """**UNSTABLE**: Response to ``session/rewind``."""
+
+
 class AuthenticateResponse(Response):
     """Response to authenticate method."""
 
@@ -333,6 +337,7 @@ AgentResponse = (
     | SessionStatusResponse
     | SessionOptionsResponse
     | SetSessionTitleResponse
+    | RewindSessionResponse
     | SetSessionModeResponse
     | SetSessionConfigOptionResponse
     | PromptResponse
