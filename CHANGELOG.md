@@ -2,19 +2,25 @@
 
 ## Unreleased
 
-- New `aclientp.environment.agent_environment()`: the environment for a local agent process
-  (the user's environment plus the agent's own variables), for clients that start agents
-  for a user (`spawn_stdio_transport` alone passes a trimmed environment). Empty credential
-  variables (`ANTHROPIC_API_KEY=` ...) are always left out, so an agent uses its login
-  instead of an empty key; `use_login=True` leaves out every credential variable (login
-  tokens such as `CLAUDE_CODE_OAUTH_TOKEN` are kept, and endpoint overrides `*_BASE_URL` /
-  `*_API_BASE` are left out too); `drop=` names variables never passed; `extra` and `drop`
-  ignore case on Windows. The rule: `is_credential_var()` (`*_API_KEY`, `*_AUTH_TOKEN`,
+- New `aclientp.environment.agent_environment()`: the complete environment for a local agent
+  process (the user's environment plus the agent's own variables), for clients that start
+  agents for a user (`spawn_stdio_transport` alone passes a trimmed environment). Empty
+  credential and login-token variables (`ANTHROPIC_API_KEY=` ...) are always left out, so an
+  agent uses its login instead of an empty key; `use_login=True` leaves out every credential
+  variable, provider endpoint override (`ANTHROPIC_BASE_URL`, `AZURE_OPENAI_ENDPOINT`, ...;
+  not `PLAYWRIGHT_BASE_URL`) and provider switch (`CLAUDE_CODE_USE_BEDROCK`, ...), so the
+  agent uses its own login with its vendor (login tokens such as `CLAUDE_CODE_OAUTH_TOKEN`
+  are kept); `drop=` names variables never passed. The rules apply to the agent's own
+  variables (`extra`) too. On Windows names compare case-insensitively and the result has
+  each name once. Rules: `is_credential_var()` (`*_API_KEY`, `*_AUTH_TOKEN`,
   `*_ACCESS_TOKEN`, `*_SECRET_KEY`, `*_SECRET_ACCESS_KEY`, `*_ACCESS_KEY_ID`,
-  `*_SESSION_TOKEN`, `API_KEY`; package-registry tokens like `NODE_AUTH_TOKEN` are not).
+  `*_SESSION_TOKEN`, `API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`; package-registry tokens like
+  `NODE_AUTH_TOKEN` are not), `is_endpoint_var()`, `is_provider_switch_var()`.
 - `spawn_stdio_transport(..., inherit_defaults=False)` and `StdioRpcConnection.spawn(...,
   inherit_defaults=False)`: `env` is the complete environment, without
-  `default_environment()` underneath (so a name `agent_environment()` left out stays out).
+  `default_environment()` underneath (so a name `agent_environment()` left out stays out);
+  `env` is then required. On Windows the merge with the defaults compares names
+  case-insensitively (`Path` replaces the default `PATH`).
 - Registry: `RegistryAgent.prepare_launch()` returns an `AgentLaunch` with the command and
   the distribution's `env` (which `prepare()` leaves out). uvx agents are no longer pinned
   to `--python 3.13` (also not in `UvxDistribution.format_args()`): uv picks an interpreter

@@ -548,16 +548,26 @@ def _merge_environment(
 ) -> dict[str, str]:
     """Merge caller ``env`` over ``default_environment()``, dropping ``None`` entries.
 
-    ``inherit_defaults=False``: ``env`` is the complete environment (no defaults).
+    ``inherit_defaults=False``: ``env`` is the complete environment (no defaults); it must
+    be given. On Windows names are compared case-insensitively, as the OS does (``Path``
+    replaces the default ``PATH``, ``{"path": None}`` removes it).
     """
-    merged = default_environment() if inherit_defaults else {}
+    if not inherit_defaults and env is None:
+        msg = "inherit_defaults=False needs env: the complete environment of the process"
+        raise ValueError(msg)
+    fold = os.name == "nt"
+
+    def key(name: str) -> str:
+        return name.upper() if fold else name
+
+    merged = {key(k): (k, v) for k, v in default_environment().items()} if inherit_defaults else {}
     if env:
-        for key, value in env.items():
+        for name, value in env.items():
             if value is None:
-                merged.pop(key, None)
+                merged.pop(key(name), None)
             else:
-                merged[key] = value
-    return merged
+                merged[key(name)] = (name, value)
+    return dict(merged.values())
 
 
 def _make_stderr_callback(

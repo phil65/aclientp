@@ -137,9 +137,10 @@ client that starts agents for a user usually wants the user's environment: pass
 `env=agent_environment(extra)` (`aclientp.environment`) with `inherit_defaults=False` (it
 is the complete environment). It leaves out empty credential variables (an empty
 `ANTHROPIC_API_KEY` would beat the user's login), and with `use_login=True` every API-key
-style variable and endpoint override (`ANTHROPIC_BASE_URL` ...), so the agent uses its own
-login with its vendor; package-registry tokens (`NODE_AUTH_TOKEN` ...) and login tokens
-(`CLAUDE_CODE_OAUTH_TOKEN`) stay:
+style variable, provider endpoint override (`ANTHROPIC_BASE_URL` ...) and provider switch
+(`CLAUDE_CODE_USE_BEDROCK` ...), so the agent uses its own login with its vendor;
+package-registry tokens (`NODE_AUTH_TOKEN` ...) and login tokens (`CLAUDE_CODE_OAUTH_TOKEN`)
+stay. The rules apply to the agent's own variables (`extra`) too:
 
 ```python
 from aclientp.environment import agent_environment

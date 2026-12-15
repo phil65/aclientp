@@ -3,28 +3,31 @@
 `spawn_stdio_transport` starts agents with a trimmed environment (`default_environment()`:
 PATH, HOME, ...), as the MCP reference does. Agents usually need more of the user's
 environment (API keys, proxy settings, their own config variables), so clients that start
-agents for a user pass `agent_environment()` as `env`.
+agents for a user pass `agent_environment()` as `env`, with `inherit_defaults=False`: the
+result is a complete environment, and a name left out (`drop=["HOME"]`) must not come back
+from `default_environment()`.
 
 Credential variables get special care, because an agent picks the first credential it finds
 and a stray one wins over the user's login:
 
-- an **empty** credential variable is never passed (`ANTHROPIC_API_KEY=` makes Claude's agent
-  try an empty key instead of the subscription login);
-- with `use_login=True` no credential variable is passed, so the agent uses its own login
-  (subscription, OAuth). Login tokens (`LOGIN_TOKEN_VARS`, names ending in `_OAUTH_TOKEN`)
-  are the login itself and are kept. Endpoint overrides (`*_BASE_URL`, `*_API_BASE`, e.g.
-  `ANTHROPIC_BASE_URL` of a gateway) are left out too: with a login the agent talks to its
-  vendor, and the login token must not go to another host.
+- an **empty** credential or login-token variable is never passed (`ANTHROPIC_API_KEY=`
+  makes Claude's agent try an empty key instead of the subscription login);
+- with `use_login=True` the agent uses its own login (subscription, OAuth) with its vendor:
+  no credential variable, no provider endpoint override (`ANTHROPIC_BASE_URL` of a gateway:
+  the login token must not go to another host) and no provider switch
+  (`CLAUDE_CODE_USE_BEDROCK` ...) is passed. Login tokens (`LOGIN_TOKEN_VARS`, names ending
+  in `_OAUTH_TOKEN`) are the login itself and are kept.
 
-A credential variable is one whose name ends in one of `CREDENTIAL_SUFFIXES`
-(`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, ...) or is in
-`CREDENTIAL_NAMES`, and that is neither a login token nor a package-registry token
-(`TOOLING_TOKEN_VARS`: `NODE_AUTH_TOKEN`, `NPM_AUTH_TOKEN`, ...; npx needs them for private
-registries).
+The rules (names compared upper-case):
 
-Pass the result with `spawn_stdio_transport(..., env=env, inherit_defaults=False)`: it is a
-complete environment, and a name left out (`drop=["HOME"]`) must not come back from
-`default_environment()`.
+- credential: ends in one of `CREDENTIAL_SUFFIXES` (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `AWS_SECRET_ACCESS_KEY`, ...) or is in `CREDENTIAL_NAMES`; not a login token and not a
+  package-registry / tooling token (`TOOLING_TOKEN_VARS`: `NODE_AUTH_TOKEN`, ...; npx needs
+  them for private registries; `GITHUB_TOKEN` / `GH_TOKEN` are not credentials either);
+- provider endpoint: starts with one of `PROVIDER_PREFIXES` and ends in one of
+  `ENDPOINT_SUFFIXES` (`ANTHROPIC_BASE_URL`, `OPENAI_API_BASE`, `AZURE_OPENAI_ENDPOINT`), or
+  starts with `AWS_ENDPOINT_URL`; other `*_BASE_URL` variables (`PLAYWRIGHT_BASE_URL`) stay;
+- provider switch: in `PROVIDER_SWITCH_VARS`.
 """
 
 import os
@@ -40,11 +43,14 @@ __all__ = [
     "CREDENTIAL_SUFFIXES",
     "ENDPOINT_SUFFIXES",
     "LOGIN_TOKEN_VARS",
+    "PROVIDER_PREFIXES",
+    "PROVIDER_SWITCH_VARS",
     "TOOLING_TOKEN_VARS",
     "agent_environment",
     "is_credential_var",
     "is_endpoint_var",
     "is_login_token_var",
+    "is_provider_switch_var",
 ]
 
 CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
@@ -56,10 +62,14 @@ CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "_SECRET_ACCESS_KEY",
     "_ACCESS_KEY_ID",
     "_SESSION_TOKEN",
+    "_BEARER_TOKEN_BEDROCK",
 )
-"""Name endings of credential variables (compared upper-case)."""
+"""Name endings of credential variables."""
 
-CREDENTIAL_NAMES: Final[frozenset[str]] = frozenset({"API_KEY"})
+CREDENTIAL_NAMES: Final[frozenset[str]] = frozenset({
+    "API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+})
 """Credential variables without one of the suffixes."""
 
 LOGIN_TOKEN_VARS: Final[frozenset[str]] = frozenset({"CLAUDE_CODE_OAUTH_TOKEN"})
@@ -67,7 +77,6 @@ LOGIN_TOKEN_VARS: Final[frozenset[str]] = frozenset({"CLAUDE_CODE_OAUTH_TOKEN"})
 
 Names ending in `_OAUTH_TOKEN` count as login tokens too.
 """
-
 
 TOOLING_TOKEN_VARS: Final[frozenset[str]] = frozenset({
     "NODE_AUTH_TOKEN",
@@ -78,13 +87,41 @@ TOOLING_TOKEN_VARS: Final[frozenset[str]] = frozenset({
 })
 """Package-registry tokens (for npx / bunx installs of an agent), not model credentials."""
 
-ENDPOINT_SUFFIXES: Final[tuple[str, ...]] = ("_BASE_URL", "_API_BASE")
-"""Name endings of API endpoint overrides, left out with `use_login=True`."""
+PROVIDER_PREFIXES: Final[tuple[str, ...]] = (
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OPENAI_",
+    "AZURE_OPENAI_",
+    "CODEX_",
+    "GEMINI_",
+    "GOOGLE_GEMINI_",
+    "GOOGLE_GENAI_",
+    "VERTEX_",
+    "MISTRAL_",
+    "OPENROUTER_",
+    "GROQ_",
+    "XAI_",
+    "DEEPSEEK_",
+    "BEDROCK_",
+)
+"""Name beginnings of model-provider variables (for the endpoint rule)."""
 
+ENDPOINT_SUFFIXES: Final[tuple[str, ...]] = (
+    "_BASE_URL",
+    "_API_BASE",
+    "_API_URL",
+    "_ENDPOINT",
+    "_ENDPOINT_URL",
+)
+"""Name endings of provider endpoint overrides."""
 
-def is_endpoint_var(name: str) -> bool:
-    """Whether `name` overrides an API endpoint (`ANTHROPIC_BASE_URL`, `OPENAI_API_BASE`)."""
-    return name.upper().endswith(ENDPOINT_SUFFIXES)
+PROVIDER_SWITCH_VARS: Final[frozenset[str]] = frozenset({
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+})
+"""Variables that move an agent from its vendor's login to another provider."""
 
 
 def is_login_token_var(name: str) -> bool:
@@ -101,6 +138,30 @@ def is_credential_var(name: str) -> bool:
     return upper in CREDENTIAL_NAMES or upper.endswith(CREDENTIAL_SUFFIXES)
 
 
+def is_endpoint_var(name: str) -> bool:
+    """Whether `name` overrides a model provider's endpoint (`ANTHROPIC_BASE_URL`)."""
+    upper = name.upper()
+    if upper.startswith("AWS_ENDPOINT_URL"):
+        return True
+    return upper.startswith(PROVIDER_PREFIXES) and upper.endswith(ENDPOINT_SUFFIXES)
+
+
+def is_provider_switch_var(name: str) -> bool:
+    """Whether `name` moves an agent to another provider (`CLAUDE_CODE_USE_BEDROCK`)."""
+    return name.upper() in PROVIDER_SWITCH_VARS
+
+
+def _passed(name: str, value: str, *, use_login: bool) -> bool:
+    secret = is_credential_var(name) or is_login_token_var(name)
+    if secret and not value.strip():
+        return False
+    if use_login:
+        return not (
+            is_credential_var(name) or is_endpoint_var(name) or is_provider_switch_var(name)
+        )
+    return True
+
+
 def agent_environment(
     extra: Mapping[str, str] | None = None,
     *,
@@ -114,15 +175,15 @@ def agent_environment(
 
     Args:
         extra: The agent's own variables (e.g. a registry distribution's `env` or a
-            user-configured agent's); they are applied last and always win (on Windows
-            regardless of case: an inherited `OPENAI_API_KEY` gives way to `openai_api_key`).
+            user-configured agent's). They replace `base`'s variables of the same name, and
+            the same rules apply to them (empty secrets, `use_login`, `drop`).
         base: The environment to start from (default: `os.environ`).
-        use_login: Pass no credential variable and no endpoint override, so the agent uses
-            its own login with its vendor. Login tokens are kept.
-        drop: Names that are never passed from `base` (case-sensitive on POSIX,
-            case-insensitive on Windows).
+        use_login: Let the agent use its own login with its vendor: pass no credential,
+            provider endpoint or provider switch variable. Login tokens are kept.
+        drop: Names that are never passed.
 
-    Empty (or whitespace-only) credential variables of `base` are always left out.
+    On Windows names are compared case-insensitively (as the OS does), and the result has
+    each name once (the later one wins: `extra` over `base`).
     """
     source = os.environ if base is None else base
     fold = os.name == "nt"
@@ -131,17 +192,12 @@ def agent_environment(
         return name.upper() if fold else name
 
     dropped = {key(name) for name in drop}
-    if extra:
-        dropped |= {key(name) for name in extra}  # replaced below, in their spelling
-    env: dict[str, str] = {}
-    for name, value in source.items():
-        if key(name) in dropped:
-            continue
-        if is_credential_var(name) and (use_login or not value.strip()):
-            continue
-        if use_login and is_endpoint_var(name):
-            continue
-        env[name] = value
-    if extra:
-        env.update(extra)
-    return env
+    merged: dict[str, tuple[str, str]] = {}
+    for layer in (source, extra or {}):
+        for name, value in layer.items():
+            merged[key(name)] = (name, value)
+    return {
+        name: value
+        for folded, (name, value) in merged.items()
+        if folded not in dropped and _passed(name, value, use_login=use_login)
+    }
