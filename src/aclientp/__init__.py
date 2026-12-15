@@ -164,7 +164,12 @@ if TYPE_CHECKING:
     from aclientp.exceptions import ProtocolVersionError, RequestError
     from aclientp.agent import acp_requests, notifications
     from aclientp.v1_adapter import wrap_v1_client
-    from aclientp.v1_compat import is_v1_initialize_result, wrap_v1_compat
+    from aclientp.v1_compat import (
+        V1CompatInfo,
+        is_v1_initialize_result,
+        v1_compat_info,
+        wrap_v1_compat,
+    )
 
 
 def _version() -> str:
@@ -341,7 +346,9 @@ if not TYPE_CHECKING:
             ),
             "aclientp.v1_adapter": ("wrap_v1_client",),
             "aclientp.v1_compat": (
+                "V1CompatInfo",
                 "is_v1_initialize_result",
+                "v1_compat_info",
                 "wrap_v1_compat",
             ),
         },
@@ -510,7 +517,9 @@ __all__ = [  # noqa: RUF022
     "StreamTransport",
     "Transport",
     # v1<->v2 compatibility
+    "V1CompatInfo",
     "is_v1_initialize_result",
+    "v1_compat_info",
     "wrap_v1_client",
     "wrap_v1_compat",
 ]

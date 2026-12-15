@@ -8,7 +8,13 @@ import anyenv
 import anyio
 import pytest
 
-from aclientp import Agent, AgentSideConnection, is_v1_initialize_result, wrap_v1_compat
+from aclientp import (
+    Agent,
+    AgentSideConnection,
+    is_v1_initialize_result,
+    v1_compat_info,
+    wrap_v1_compat,
+)
 from aclientp.exceptions import RequestError
 from aclientp.schema import (
     AgentCapabilities as V1AgentCapabilities,
@@ -86,8 +92,10 @@ from aclientp.schema.v2 import (
     supports,
 )
 from aclientp.v1_compat import (
+    V1_COMPAT_META_KEY,
     V1_MODE_CONFIG_ID,
     V1_MODEL_CONFIG_ID,
+    V1CompatInfo,
     format_rpc_error_detail,
 )
 from aclientp.v2.agent import Agent as V2Agent, AgentSideConnection as V2AgentSideConnection
@@ -202,8 +210,10 @@ class MockV1Agent:
         native_config_options: bool = False,
         on_prompt: OnPromptFn | None = None,
         on_load: OnLoadFn | None = None,
+        init_meta: dict[str, Any] | None = None,
     ) -> None:
         self.peer = peer
+        self.init_meta = init_meta
         self.protocol_version = protocol_version
         self.load_session = load_session
         self.supports_resume = supports_resume
@@ -348,6 +358,7 @@ class MockV1Agent:
                     "authMethods": [
                         {"id": "oauth-personal", "name": "Google", "description": "OAuth"}
                     ],
+                    **({"_meta": self.init_meta} if self.init_meta is not None else {}),
                 },
             })
         elif method == "session/new":
@@ -1130,6 +1141,7 @@ async def test_real_v2_agent_passes_through_untouched() -> None:
             conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
         )
         assert init.info.name == "real-v2"
+        assert v1_compat_info(init) is None
 
         # v2 `type: "id"` is NOT stripped when speaking to a real v2 agent.
         await asyncio.wait_for(
@@ -1340,9 +1352,21 @@ async def test_e2e_v2_client_drives_real_v1_agent() -> None:
         assert supports(init.capabilities, "session.prompt.image")
         assert supports(init.capabilities, "session.mcp.http")
 
-        # Agent does not advertise sessionCapabilities.list -> local empty fallback.
-        listed = await asyncio.wait_for(client_conn.list_sessions(ListSessionsRequest()), TIMEOUT)
-        assert listed.sessions == []
+        # The v1 agent's real session support, in `_meta`.
+        compat = v1_compat_info(init)
+        assert compat is not None
+        assert compat.protocol_version == 1
+        assert compat.supports_load
+        assert compat.can_resume
+        assert not compat.supports_resume
+        assert not compat.supports_list
+        assert not compat.supports_close
+        assert compat.agent_capabilities["loadSession"] is True
+
+        # Agent does not advertise sessionCapabilities.list -> method not found.
+        with pytest.raises(RequestError) as list_error:
+            await asyncio.wait_for(client_conn.list_sessions(ListSessionsRequest()), TIMEOUT)
+        assert list_error.value.code == -32601
 
         session = await asyncio.wait_for(
             client_conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT
@@ -1961,8 +1985,9 @@ async def test_resume_returns_method_not_found_when_neither_load_nor_resume_supp
         await mock.close()
 
 
-async def test_session_list_fallback_and_forwarding() -> None:
-    # Without sessionCapabilities.list -> answered locally with {"sessions": []}.
+async def test_session_list_unsupported_and_forwarding() -> None:
+    # Without sessionCapabilities.list -> answered locally with method not found, so a
+    # client can tell "no list" from "no sessions".
     writer, reader, peer = make_streams()
     mock = MockV1Agent(peer, protocol_version=1, supports_list=False)
     conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
@@ -1970,8 +1995,10 @@ async def test_session_list_fallback_and_forwarding() -> None:
         await asyncio.wait_for(
             conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
         )
-        listed = await asyncio.wait_for(conn.list_sessions(ListSessionsRequest()), TIMEOUT)
-        assert listed.sessions == []
+        with pytest.raises(RequestError) as exc_info:
+            await asyncio.wait_for(conn.list_sessions(ListSessionsRequest()), TIMEOUT)
+        assert exc_info.value.code == -32601
+        assert str(exc_info.value) == "session/list is not supported by this ACP v1 agent"
         assert mock.log.lists == []
     finally:
         await conn.close()
@@ -2062,3 +2089,94 @@ async def test_session_cancel_cancels_pending_v1_permission_requests() -> None:
     finally:
         await conn.close()
         await mock.close()
+
+
+# --- The v1 agent's real capabilities (`_meta`, `v1_compat_info`) ----------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"load_session": True},
+            {"load": True, "resume": False, "list": False, "close": False},
+        ),
+        (
+            {"load_session": False, "supports_resume": True, "supports_list": True},
+            {"load": False, "resume": True, "list": True, "close": False},
+        ),
+        (
+            {"load_session": False, "supports_close": True},
+            {"load": False, "resume": False, "list": False, "close": True},
+        ),
+    ],
+)
+async def test_initialize_meta_carries_v1_session_support(
+    kwargs: dict[str, Any], expected: dict[str, bool]
+) -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(peer, protocol_version=1, **kwargs)
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert isinstance(init.field_meta, dict)
+        meta = init.field_meta[V1_COMPAT_META_KEY]
+        assert {k: meta[k] for k in expected} == expected
+        assert meta["protocolVersion"] == 1
+        assert meta["agentCapabilities"]["loadSession"] is kwargs["load_session"]
+        assert "sessionCapabilities" in meta["agentCapabilities"]
+
+        info = v1_compat_info(init)
+        assert info is not None
+        assert info.supports_load is expected["load"]
+        assert info.supports_resume is expected["resume"]
+        assert info.supports_list is expected["list"]
+        assert info.supports_close is expected["close"]
+        assert info.can_resume is (expected["load"] or expected["resume"])
+        assert info.to_meta() == meta
+        # The raw JSON result works too.
+        assert v1_compat_info({"_meta": {V1_COMPAT_META_KEY: meta}}) == info
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_initialize_meta_keeps_agent_meta_and_v1_shaped_version() -> None:
+    writer, reader, peer = make_streams()
+    mock = MockV1Agent(peer, protocol_version=2, load_session=True, init_meta={"vendor": 1})
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    try:
+        init = await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        assert isinstance(init.field_meta, dict)
+        assert init.field_meta["vendor"] == 1
+        info = v1_compat_info(init)
+        assert info is not None
+        assert info.protocol_version == 2
+        assert info.supports_load
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+def test_v1_compat_info_lenient_parsing() -> None:
+    assert v1_compat_info({}) is None
+    assert v1_compat_info({"_meta": None}) is None
+    assert v1_compat_info({"_meta": {V1_COMPAT_META_KEY: "nope"}}) is None
+    assert (
+        v1_compat_info(
+            InitializeResponse(protocol_version=2, info=Implementation(name="a", version="1"))
+        )
+        is None
+    )
+    assert v1_compat_info({"_meta": {V1_COMPAT_META_KEY: {"list": 1}}}) == V1CompatInfo(
+        protocol_version=1,
+        agent_capabilities={},
+        supports_load=False,
+        supports_resume=False,
+        supports_list=False,
+        supports_close=False,
+    )
