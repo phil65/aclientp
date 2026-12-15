@@ -134,9 +134,12 @@ otherwise they are discarded. To read stderr yourself, pass another `stderr=`.
 
 `spawn_stdio_transport` passes a trimmed environment (PATH, HOME, ...; MCP practice). A
 client that starts agents for a user usually wants the user's environment: pass
-`env=agent_environment(extra)` (`aclientp.environment`). It leaves out empty credential
-variables (an empty `ANTHROPIC_API_KEY` would beat the user's login), and with
-`use_login=True` every API-key style variable, so the agent uses its own login:
+`env=agent_environment(extra)` (`aclientp.environment`) with `inherit_defaults=False` (it
+is the complete environment). It leaves out empty credential variables (an empty
+`ANTHROPIC_API_KEY` would beat the user's login), and with `use_login=True` every API-key
+style variable and endpoint override (`ANTHROPIC_BASE_URL` ...), so the agent uses its own
+login with its vendor; package-registry tokens (`NODE_AUTH_TOKEN` ...) and login tokens
+(`CLAUDE_CODE_OAUTH_TOKEN`) stay:
 
 ```python
 from aclientp.environment import agent_environment
@@ -145,7 +148,11 @@ from aclientp.registry import fetch_agent
 agent = await fetch_agent("claude-acp")
 launch = await agent.prepare_launch()  # command + the registry entry's env
 env = agent_environment(launch.env, use_login=True)
-async with spawn_stdio_transport(*launch.command, env=env) as (reader, writer, _proc):
+async with spawn_stdio_transport(*launch.command, env=env, inherit_defaults=False) as (
+    reader,
+    writer,
+    _proc,
+):
     ...
 ```
 

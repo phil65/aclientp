@@ -12,11 +12,19 @@ and a stray one wins over the user's login:
   try an empty key instead of the subscription login);
 - with `use_login=True` no credential variable is passed, so the agent uses its own login
   (subscription, OAuth). Login tokens (`LOGIN_TOKEN_VARS`, names ending in `_OAUTH_TOKEN`)
-  are the login itself and are kept.
+  are the login itself and are kept. Endpoint overrides (`*_BASE_URL`, `*_API_BASE`, e.g.
+  `ANTHROPIC_BASE_URL` of a gateway) are left out too: with a login the agent talks to its
+  vendor, and the login token must not go to another host.
 
 A credential variable is one whose name ends in one of `CREDENTIAL_SUFFIXES`
 (`OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, ...) or is in
-`CREDENTIAL_NAMES`, and that is not a login token.
+`CREDENTIAL_NAMES`, and that is neither a login token nor a package-registry token
+(`TOOLING_TOKEN_VARS`: `NODE_AUTH_TOKEN`, `NPM_AUTH_TOKEN`, ...; npx needs them for private
+registries).
+
+Pass the result with `spawn_stdio_transport(..., env=env, inherit_defaults=False)`: it is a
+complete environment, and a name left out (`drop=["HOME"]`) must not come back from
+`default_environment()`.
 """
 
 import os
@@ -30,9 +38,12 @@ if TYPE_CHECKING:
 __all__ = [
     "CREDENTIAL_NAMES",
     "CREDENTIAL_SUFFIXES",
+    "ENDPOINT_SUFFIXES",
     "LOGIN_TOKEN_VARS",
+    "TOOLING_TOKEN_VARS",
     "agent_environment",
     "is_credential_var",
+    "is_endpoint_var",
     "is_login_token_var",
 ]
 
@@ -58,6 +69,24 @@ Names ending in `_OAUTH_TOKEN` count as login tokens too.
 """
 
 
+TOOLING_TOKEN_VARS: Final[frozenset[str]] = frozenset({
+    "NODE_AUTH_TOKEN",
+    "NPM_AUTH_TOKEN",
+    "NPM_TOKEN",
+    "YARN_NPM_AUTH_TOKEN",
+    "BUN_AUTH_TOKEN",
+})
+"""Package-registry tokens (for npx / bunx installs of an agent), not model credentials."""
+
+ENDPOINT_SUFFIXES: Final[tuple[str, ...]] = ("_BASE_URL", "_API_BASE")
+"""Name endings of API endpoint overrides, left out with `use_login=True`."""
+
+
+def is_endpoint_var(name: str) -> bool:
+    """Whether `name` overrides an API endpoint (`ANTHROPIC_BASE_URL`, `OPENAI_API_BASE`)."""
+    return name.upper().endswith(ENDPOINT_SUFFIXES)
+
+
 def is_login_token_var(name: str) -> bool:
     """Whether `name` carries a login (OAuth / subscription) token."""
     upper = name.upper()
@@ -67,7 +96,7 @@ def is_login_token_var(name: str) -> bool:
 def is_credential_var(name: str) -> bool:
     """Whether `name` is an API-key style credential variable (login tokens are not)."""
     upper = name.upper()
-    if is_login_token_var(upper):
+    if is_login_token_var(upper) or upper in TOOLING_TOKEN_VARS:
         return False
     return upper in CREDENTIAL_NAMES or upper.endswith(CREDENTIAL_SUFFIXES)
 
@@ -79,28 +108,38 @@ def agent_environment(
     use_login: bool = False,
     drop: Iterable[str] = (),
 ) -> dict[str, str]:
-    """The full environment for a local agent process (pass it as `env` when spawning).
+    """The complete environment for a local agent process.
+
+    Pass it as ``spawn_stdio_transport(..., env=env, inherit_defaults=False)``.
 
     Args:
         extra: The agent's own variables (e.g. a registry distribution's `env` or a
-            user-configured agent's); they are applied last and always win.
+            user-configured agent's); they are applied last and always win (on Windows
+            regardless of case: an inherited `OPENAI_API_KEY` gives way to `openai_api_key`).
         base: The environment to start from (default: `os.environ`).
-        use_login: Pass no credential variable, so the agent uses its own login. Login
-            tokens are kept.
-        drop: Names that are never passed from `base` (case-sensitive, as on POSIX; on
-            Windows compared case-insensitively).
+        use_login: Pass no credential variable and no endpoint override, so the agent uses
+            its own login with its vendor. Login tokens are kept.
+        drop: Names that are never passed from `base` (case-sensitive on POSIX,
+            case-insensitive on Windows).
 
     Empty (or whitespace-only) credential variables of `base` are always left out.
     """
     source = os.environ if base is None else base
     fold = os.name == "nt"
-    dropped = {name.upper() if fold else name for name in drop}
+
+    def key(name: str) -> str:
+        return name.upper() if fold else name
+
+    dropped = {key(name) for name in drop}
+    if extra:
+        dropped |= {key(name) for name in extra}  # replaced below, in their spelling
     env: dict[str, str] = {}
     for name, value in source.items():
-        key = name.upper() if fold else name
-        if key in dropped:
+        if key(name) in dropped:
             continue
         if is_credential_var(name) and (use_login or not value.strip()):
+            continue
+        if use_login and is_endpoint_var(name):
             continue
         env[name] = value
     if extra:

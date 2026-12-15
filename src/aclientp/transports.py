@@ -543,9 +543,14 @@ def default_environment() -> dict[str, str]:
     return env
 
 
-def _merge_environment(env: Mapping[str, str | None] | None) -> dict[str, str]:
-    """Merge caller ``env`` over ``default_environment()``, dropping ``None`` entries."""
-    merged = default_environment()
+def _merge_environment(
+    env: Mapping[str, str | None] | None, *, inherit_defaults: bool = True
+) -> dict[str, str]:
+    """Merge caller ``env`` over ``default_environment()``, dropping ``None`` entries.
+
+    ``inherit_defaults=False``: ``env`` is the complete environment (no defaults).
+    """
+    merged = default_environment() if inherit_defaults else {}
     if env:
         for key, value in env.items():
             if value is None:
@@ -703,6 +708,7 @@ async def spawn_stdio_transport(
     log_stderr: bool = False,
     stderr_log_level: int = logging.WARNING,
     on_stderr: Callable[[str], object] | None = None,
+    inherit_defaults: bool = True,
 ) -> AsyncGenerator[tuple[ByteReceiveStream, ByteSendStream, Process]]:
     """Launch a subprocess and expose its stdio streams as anyio streams.
 
@@ -714,6 +720,9 @@ async def spawn_stdio_transport(
         command: The command to execute.
         *args: Arguments for the command.
         env: Environment variables merged with defaults (``None`` removes an inherited var).
+        inherit_defaults: Start from ``default_environment()`` (PATH, HOME, ...). Pass
+            ``False`` when ``env`` is a complete environment, e.g.
+            :func:`aclientp.environment.agent_environment`.
         cwd: Working directory for the subprocess.
         stderr: How to handle stderr (default: ``subprocess.PIPE``).
         shutdown_timeout: Timeout for graceful shutdown.
@@ -727,7 +736,7 @@ async def spawn_stdio_transport(
     ``on_stderr`` and / or the log, and are discarded otherwise. To read
     ``process.stderr`` yourself, pass another ``stderr`` (e.g. a file) instead.
     """
-    merged_env = _merge_environment(env)
+    merged_env = _merge_environment(env, inherit_defaults=inherit_defaults)
 
     if stderr == subprocess.PIPE:
         stderr_cb = _make_stderr_callback(

@@ -275,9 +275,14 @@ class StdioRpcConnection:
         reject_batches: bool = False,
         strict_request_ids: bool = False,
         max_frame_bytes: int = 16 * 1024 * 1024,
+        inherit_defaults: bool = True,
     ) -> StdioRpcConnection:
-        """Spawn a subprocess and speak JSON-RPC 2.0 directly over ``stdiorpc.JsonRpcChannel``."""
-        merged_env = _merge_environment(env)
+        """Spawn a subprocess and speak JSON-RPC 2.0 directly over ``stdiorpc.JsonRpcChannel``.
+
+        ``env`` is merged over ``default_environment()`` unless ``inherit_defaults=False``
+        (``env`` is then the complete environment, e.g. ``agent_environment()``).
+        """
+        merged_env = _merge_environment(env, inherit_defaults=inherit_defaults)
         stderr_cb = _make_stderr_callback(
             command, log=log_stderr, log_level=stderr_log_level, on_stderr=on_stderr
         )

@@ -89,3 +89,33 @@ def test_default_base_is_os_environ(monkeypatch: pytest.MonkeyPatch) -> None:
     assert env["ACLIENTP_TEST_VAR"] == "1"
     assert "ACLIENTP_TEST_API_KEY" not in env
     assert env.get("PATH") == os.environ.get("PATH")
+
+
+def test_use_login_leaves_out_endpoint_overrides() -> None:
+    base = {"ANTHROPIC_BASE_URL": "https://gateway", "OPENAI_API_BASE": "x", "NODE_AUTH_TOKEN": "n"}
+    assert agent_environment(base=base) == base
+    assert agent_environment(base=base, use_login=True) == {"NODE_AUTH_TOKEN": "n"}
+
+
+def test_extra_and_drop_ignore_case_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("aclientp.environment.os.name", "nt")
+    env = agent_environment(
+        {"openai_api_key": "sk-agent"},
+        base={"OPENAI_API_KEY": "sk-user", "Path": "p"},
+        drop=["PATH"],
+    )
+    assert env == {"openai_api_key": "sk-agent"}
+
+
+def test_extra_replaces_same_name_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("aclientp.environment.os.name", "posix")
+    env = agent_environment({"openai_api_key": "a"}, base={"OPENAI_API_KEY": "b"})
+    assert env == {"OPENAI_API_KEY": "b", "openai_api_key": "a"}
+
+
+def test_merge_without_defaults_keeps_dropped_names_out() -> None:
+    from aclientp.transports import _merge_environment
+
+    env = agent_environment(base={"HOME": "/h", "X": "1"}, drop=["HOME"])
+    assert "HOME" not in _merge_environment(env, inherit_defaults=False)
+    assert _merge_environment(env, inherit_defaults=False) == {"X": "1"}
