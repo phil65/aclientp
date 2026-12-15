@@ -308,6 +308,39 @@ def test_v1_adapter_reports_a_subagents_token_usage_on_the_session_the_client_se
     assert silent.handle_outgoing(note, _encode(note)) == []
 
 
+def _turn(bridge: _V1AdapterBridge, request_id: int, updates: list[dict[str, Any]]) -> Any:
+    """Run one v1 prompt turn; returns the ``session/prompt`` result the client gets."""
+    params = {"sessionId": "s_1", "prompt": [{"type": "text", "text": "hi"}]}
+    prompt = {"jsonrpc": "2.0", "id": request_id, "method": "session/prompt", "params": params}
+    bridge.handle_incoming(prompt, _encode(prompt))
+    ack = {"jsonrpc": "2.0", "id": request_id, "result": {"messageId": f"m{request_id}"}}
+    assert bridge.handle_outgoing(ack, _encode(ack)) == []
+    frames: list[dict[str, Any]] = []
+    for update in updates:
+        note_params = {"sessionId": "s_1", "update": update}
+        note = {"jsonrpc": "2.0", "method": "session/update", "params": note_params}
+        frames += _decode(bridge.handle_outgoing(note, _encode(note)))
+    return next(f["result"] for f in frames if f.get("id") == request_id)
+
+
+def test_v1_adapter_does_not_report_a_turns_tokens_twice() -> None:
+    """An agent in transition sends ``token_usage`` and the removed idle ``usage``."""
+    legacy = {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+    call = {"sessionUpdate": "token_usage", "usage": legacy}
+    idle = {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}
+    both = [call, {**idle, "usage": legacy}]
+
+    new_client = _adapter({"tokenUsage": {}})
+    assert _turn(new_client, 10, both) == {"stopReason": "end_turn"}
+    # A turn without token_usage (an older agent) still reports through the response.
+    assert _turn(new_client, 11, [{**idle, "usage": legacy}]) == {
+        "stopReason": "end_turn",
+        "usage": legacy,
+    }
+    old_client = _adapter(None)
+    assert _turn(old_client, 10, both) == {"stopReason": "end_turn", "usage": legacy}
+
+
 def test_v1_adapter_carries_cumulative_usage_on_full_v1_updates() -> None:
     bridge = _adapter(None)
     base = {"sessionUpdate": "usage_update"}

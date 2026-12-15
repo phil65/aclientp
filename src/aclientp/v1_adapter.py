@@ -342,6 +342,9 @@ class _SessionState:
     """``session/load`` requests in flight: only their replay carries user messages to v1."""
     usage: JsonRecord = field(default_factory=dict)
     """Values of the v2 ``usage_update`` patches so far; v1 needs ``used`` and ``size`` in each."""
+    token_usage_sent: bool = False
+    """The client got ``token_usage`` since the last idle state: the removed ``usage`` of
+    the prompt response would report the same tokens again and is left out."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -2025,6 +2028,7 @@ class _V1AdapterBridge:
                 frames = [self._encode_session_update(session_id, update)]
             case "token_usage" if self.client_supports_token_usage:
                 # Same shape in both versions; v1 agents must not send it unasked.
+                session.token_usage_sent = True
                 frames = [self._encode_session_update(session_id, update)]
             case _:
                 # replay_complete, plan_removed, session_message, session_message_chunk,
@@ -2095,6 +2099,10 @@ class _V1AdapterBridge:
                     held.work_seen = True
                     held.early_idle = None
             return []
+        if state == "idle" and session.token_usage_sent:
+            # An agent in transition sends both; the client must not count them twice.
+            session.token_usage_sent = False
+            update = {k: v for k, v in update.items() if k != "usage"}
         if state != "idle" or not session.pending_prompts:
             return []
         # `idle` means no foreground work is left: every prompt the agent accepted
@@ -2399,6 +2407,7 @@ class _V1AdapterBridge:
             parent_id = parent.parent_session_id
         if parent_id in seen:  # a cycle: no session to report on
             return []
+        self._get_session(parent_id).token_usage_sent = True
         return [self._encode_session_update(parent_id, update)]
 
     def _translate_child_session_update(

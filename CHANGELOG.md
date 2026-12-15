@@ -34,7 +34,10 @@
   - `wrap_v1_adapter`: passes `token_usage` on only to a v1 client that advertised
     `session.tokenUsage` (a subagent session's on its parent session, the closest one a
     v1 client can see), and carries `cumulativeUsage` on its full v1 `usage_update`s
-    (`null` when cleared). `wrap_v1_compat` passes both through from a v1 agent.
+    (`null` when cleared). An agent in transition sends `token_usage` and the removed
+    idle `usage`: a v1 client that got `token_usage` in a turn gets no `usage` on that
+    turn's `session/prompt` response, so it does not count the tokens twice.
+    `wrap_v1_compat` passes both through from a v1 agent.
 - Fixed (`wrap_v1_compat`): a v1 agent never saw the client's capabilities or name,
   because the v2-shaped `initialize` request went out unchanged. It now also carries v1's
   `clientCapabilities` and `clientInfo`: the client's `auth.terminal`, `elicitation` and
