@@ -260,3 +260,47 @@ def test_prepare_npx_command_runs_a_cmd_shim(
     assert Path(cmd[0]).name.lower() == "npx.cmd"
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "npx -y some-agent"
+
+
+def test_prepare_uvx_does_not_pin_python_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aclientp.registry.model import UvxDistribution
+    from aclientp.registry.prepare import prepare_uvx
+
+    monkeypatch.setattr("aclientp.registry.prepare.shutil.which", lambda name: f"/bin/{name}")
+    dist = UvxDistribution(package="some-agent==1.0", args=["acp"])
+    assert prepare_uvx(dist, ["-v"]) == ["uvx", "some-agent==1.0", "acp", "-v"]
+    assert prepare_uvx(dist, [], python="3.14") == [
+        "uvx",
+        "--python",
+        "3.14",
+        "some-agent==1.0",
+        "acp",
+    ]
+    assert dist.format_args() == ("some-agent==1.0", "acp")
+
+
+async def test_prepare_launch_returns_the_distribution_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aclientp.registry.model import (
+        AgentLaunch,
+        DistributionUnion,
+        RegistryAgent,
+        UvxDistribution,
+    )
+
+    monkeypatch.setattr("aclientp.registry.prepare.shutil.which", lambda name: f"/bin/{name}")
+    agent = RegistryAgent(
+        id="fast-agent",
+        name="fast-agent",
+        version="1",
+        description="d",
+        license="MIT",
+        distribution=DistributionUnion(
+            uvx=UvxDistribution(
+                package="fast-agent-acp", args=["-x"], env={"FAST_AGENT_MODEL": "m"}
+            )
+        ),
+    )
+    launch = await agent.prepare_launch()
+    assert launch == AgentLaunch(
+        command=["uvx", "fast-agent-acp", "-x"], env={"FAST_AGENT_MODEL": "m"}
+    )

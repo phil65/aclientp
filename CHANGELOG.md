@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New `aclientp.environment.agent_environment()`: the environment for a local agent process
+  (the user's environment plus the agent's own variables), for clients that start agents
+  for a user (`spawn_stdio_transport` alone passes a trimmed environment). Empty credential
+  variables (`ANTHROPIC_API_KEY=` ...) are always left out, so an agent uses its login
+  instead of an empty key; `use_login=True` leaves out every credential variable (login
+  tokens such as `CLAUDE_CODE_OAUTH_TOKEN` are kept); `drop=` names variables never passed.
+  The rule: `is_credential_var()` (`*_API_KEY`, `*_AUTH_TOKEN`, `*_ACCESS_TOKEN`,
+  `*_SECRET_KEY`, `*_SECRET_ACCESS_KEY`, `*_ACCESS_KEY_ID`, `*_SESSION_TOKEN`, `API_KEY`).
+- Registry: `RegistryAgent.prepare_launch()` returns an `AgentLaunch` with the command and
+  the distribution's `env` (which `prepare()` leaves out). uvx agents are no longer pinned
+  to `--python 3.13` (also not in `UvxDistribution.format_args()`): uv picks an interpreter
+  that fits the package; `prepare(python=...)` pins one.
 - Registry: an npx distribution's command names the runner by its full path. On Windows,
   npm's `npx` is `npx.cmd`, which CreateProcess doesn't find by the bare name `npx`, so
   registry agents run through npx failed to spawn; the lookup there searches only

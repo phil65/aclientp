@@ -1,6 +1,7 @@
 """Data models for ACP registry entries."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 import platform
@@ -66,7 +67,7 @@ class UvxDistribution(BaseDistribution):
         return "uvx"
 
     def format_args(self) -> tuple[str, ...]:
-        return ("--python", "3.13", self.package, *self.args)
+        return (self.package, *self.args)
 
 
 class BinaryDistribution(BaseDistribution):
@@ -131,23 +132,52 @@ class RegistryAgent(BaseModel):
         extra_args: list[str] | None = None,
         *,
         bin_dir: Path = DEFAULT_BIN_DIR,
+        python: str | None = None,
     ) -> list[str]:
         """Resolve this agent to a runnable command list.
 
         Binary agents are cached per release under *bin_dir*
         (``<bin_dir>/<id>/<version>-<archive hash>/<cmd>``); a new registry
-        version downloads the new binary and removes the older ones.
+        version downloads the new binary and removes the older ones. *python* pins the
+        interpreter of uvx agents (default: uv picks one that fits the package).
+
+        The distribution's environment variables are not part of the command: use
+        :meth:`prepare_launch` to get both.
         """
         args = extra_args or []
         match self.dist:
             case NpxDistribution() as dist:
                 return prepare_npx(dist, args)
             case UvxDistribution() as dist:
-                return prepare_uvx(dist, args)
+                return prepare_uvx(dist, args, python=python)
             case BinaryDistribution() as dist:
                 return await prepare_registry_binary(self.id, self.version, dist, args, bin_dir)
             case _:
                 raise ValueError("Unsupported distribution type.")
+
+    async def prepare_launch(
+        self,
+        extra_args: list[str] | None = None,
+        *,
+        bin_dir: Path = DEFAULT_BIN_DIR,
+        python: str | None = None,
+    ) -> AgentLaunch:
+        """The command (as :meth:`prepare`) and the distribution's environment variables.
+
+        Start the agent with ``agent_environment(launch.env)``
+        (:func:`aclientp.environment.agent_environment`) to give it the user's environment
+        plus these variables.
+        """
+        command = await self.prepare(extra_args, bin_dir=bin_dir, python=python)
+        return AgentLaunch(command=command, env=dict(self.dist.env))
+
+
+@dataclass(frozen=True)
+class AgentLaunch:
+    """How to start a registry agent: its command and its own environment variables."""
+
+    command: list[str]
+    env: dict[str, str] = field(default_factory=dict)
 
 
 class Registry(BaseModel):

@@ -132,6 +132,23 @@ retries by `idempotencyKey`: see [Prompt retries](#prompt-retries-v2-idempotency
 can never block on a full pipe: pass `on_stderr=` for the lines (or `log_stderr=True`),
 otherwise they are discarded. To read stderr yourself, pass another `stderr=`.
 
+`spawn_stdio_transport` passes a trimmed environment (PATH, HOME, ...; MCP practice). A
+client that starts agents for a user usually wants the user's environment: pass
+`env=agent_environment(extra)` (`aclientp.environment`). It leaves out empty credential
+variables (an empty `ANTHROPIC_API_KEY` would beat the user's login), and with
+`use_login=True` every API-key style variable, so the agent uses its own login:
+
+```python
+from aclientp.environment import agent_environment
+from aclientp.registry import fetch_agent
+
+agent = await fetch_agent("claude-acp")
+launch = await agent.prepare_launch()  # command + the registry entry's env
+env = agent_environment(launch.env, use_login=True)
+async with spawn_stdio_transport(*launch.command, env=env) as (reader, writer, _proc):
+    ...
+```
+
 ### Talking to v1 agents from a v2 client
 
 `wrap_v1_compat` wraps any `(writer, reader)` byte streams (stdio, WebSocket, Streamable

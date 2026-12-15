@@ -95,11 +95,18 @@ def prepare_npx(dist: NpxDistribution, extra_args: list[str]) -> list[str]:
     return [*base, dist.package, *dist.args, *extra_args]
 
 
-def prepare_uvx(dist: UvxDistribution, extra_args: list[str]) -> list[str]:
-    """Build command list for a uvx distribution."""
+def prepare_uvx(
+    dist: UvxDistribution, extra_args: list[str], *, python: str | None = None
+) -> list[str]:
+    """Build command list for a uvx distribution.
+
+    *python* pins the interpreter (``uvx --python``); by default uv picks one that fits the
+    package.
+    """
     if not shutil.which("uvx"):
         raise RuntimeError("uvx not found on PATH. Install uv.")
-    return ["uvx", "--python", "3.13", dist.package, *dist.args, *extra_args]
+    pin = ["--python", python] if python else []
+    return ["uvx", *pin, dist.package, *dist.args, *extra_args]
 
 
 async def prepare_binary(

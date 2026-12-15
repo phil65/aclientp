@@ -2,6 +2,7 @@
 
 from aclientp.registry.fetch import fetch_agent, fetch_registry, list_agents
 from aclientp.registry.model import (
+    AgentLaunch,
     BaseDistribution,
     BinaryDistribution,
     Distribution,
@@ -13,6 +14,7 @@ from aclientp.registry.model import (
 )
 
 __all__ = [
+    "AgentLaunch",
     "BaseDistribution",
     "BinaryDistribution",
     "Distribution",
