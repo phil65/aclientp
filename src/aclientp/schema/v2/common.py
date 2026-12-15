@@ -226,25 +226,48 @@ class Implementation(AnnotatedObject):
 
 
 class Usage(AnnotatedObject):
-    """**UNSTABLE**: Token usage of the foreground work that just completed (not cumulative)."""
+    """**UNSTABLE**: Token counts: of model calls (``token_usage``) or of a running total.
+
+    Only ``total_tokens`` is required (upstream #3129); an omitted or ``None`` count is
+    not reported. Each other count is part of a larger one, so they must not be added up.
+    """
 
     total_tokens: int = Field(ge=0)
-    """Sum of all token types."""
+    """All tokens processed: input plus output."""
 
-    input_tokens: int = Field(ge=0)
-    """Input tokens."""
+    input_tokens: DefaultOnError[int | MISSING | None] = Field(default=MISSING, ge=0)
+    """All input tokens, including cached input. Part of ``total_tokens``."""
 
-    output_tokens: int = Field(ge=0)
-    """Output tokens."""
+    output_tokens: DefaultOnError[int | MISSING | None] = Field(default=MISSING, ge=0)
+    """All generated tokens, including reasoning. Part of ``total_tokens``."""
 
     thought_tokens: DefaultOnError[int | MISSING | None] = Field(default=MISSING, ge=0)
-    """Thought/reasoning tokens, if reported."""
+    """Output tokens spent on thoughts or reasoning. Part of ``output_tokens``."""
 
     cached_read_tokens: DefaultOnError[int | MISSING | None] = Field(default=MISSING, ge=0)
-    """Cache read tokens, if reported."""
+    """Input tokens read from the prompt cache. Part of ``input_tokens``."""
 
     cached_write_tokens: DefaultOnError[int | MISSING | None] = Field(default=MISSING, ge=0)
-    """Cache write tokens, if reported."""
+    """Input tokens written to the prompt cache. Part of ``input_tokens``."""
+
+
+class ModelUsage(AnnotatedObject):
+    """**UNSTABLE**: One model's part of a cumulative token total."""
+
+    model: str
+    """The model that processed these tokens: the identifier used for the calls (such as
+    the provider's model ID), not a display name or an alias."""
+
+    usage: Usage
+    """This model's part of the total."""
+
+
+class CumulativeUsage(Usage):
+    """**UNSTABLE**: Running total of tokens for a session and its subagents."""
+
+    models: DefaultOnError[Sequence[ModelUsage] | MISSING | None] = MISSING
+    """The total, split by model: one entry per model, no tokens counted twice. The
+    entries add up to the total, or to less when the model of some tokens is unknown."""
 
 
 class Cost(AnnotatedObject):

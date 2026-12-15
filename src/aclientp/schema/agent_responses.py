@@ -157,7 +157,11 @@ class PromptResponse(Response):
     """Indicates why the agent stopped processing the turn."""
 
     usage: DefaultOnError[Usage | None] = None
-    """**UNSTABLE**: Token usage for this turn (optional)."""
+    """**UNSTABLE**: Token usage for this turn (optional).
+
+    Removed upstream by #3129 (after ``schema-v1.38.0``): agents report usage with
+    ``token_usage`` updates and ``UsageUpdate.cumulative_usage`` instead. Still read
+    here for agents that send it."""
 
 
 class CloseSessionResponse(Response):

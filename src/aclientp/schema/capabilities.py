@@ -52,6 +52,15 @@ class SessionRewindCapabilities(AnnotatedObject):
     """
 
 
+class TokenUsageCapabilities(AnnotatedObject):
+    """**UNSTABLE**: Client support for ``token_usage`` session updates (upstream #3129).
+
+    ``{}`` advertises support. Agents do not send ``token_usage`` to a v1 client that
+    did not advertise it. See the
+    [Token Usage RFD](https://agentclientprotocol.com/rfds/token-usage).
+    """
+
+
 class CompactionCapabilities(AnnotatedObject):
     """Client support for ID-addressed context compaction updates.
 
@@ -122,6 +131,9 @@ class ClientSessionCapabilities(AnnotatedObject):
 
     rewind: DefaultOnError[SessionRewindCapabilities | None] = None
     """**UNSTABLE**: Support for ``session_rewound`` session updates."""
+
+    token_usage: DefaultOnError[TokenUsageCapabilities | None] = None
+    """**UNSTABLE**: Support for ``token_usage`` session updates (upstream #3129)."""
 
 
 class SubagentCapabilities(AnnotatedObject):

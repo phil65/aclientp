@@ -156,7 +156,11 @@ class IdleStateUpdate(_StateBase):
     """For ``stop_reason == "error"``: the failure, as a JSON-RPC error object."""
 
     usage: DefaultOnError[Usage | MISSING | None] = MISSING
-    """**UNSTABLE**: Token usage of the completed foreground work."""
+    """**UNSTABLE**: Token usage of the completed foreground work.
+
+    Removed upstream by #3129 (after ``schema-v2.0.0-beta.7``): agents report usage with
+    ``token_usage`` updates and ``UsageUpdate.cumulative_usage`` instead. Still read
+    here for agents that send it."""
 
 
 class RequiresActionStateUpdate(_StateBase):
