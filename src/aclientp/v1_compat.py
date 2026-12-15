@@ -10,13 +10,19 @@ A v2 :class:`~aclientp.v2.client.ClientSideConnection` speaks ACP v2
 - ACP v1 agents (``protocolVersion == 1``, or v1-shaped servers that echo ``2``
   with ``agentInfo`` / ``agentCapabilities`` and no ``info``) are translated in
   place on raw JSON dicts so the v2 client sees a spec-compliant v2 connection.
+
+v2 has no capability markers for ``session/list`` and ``session/resume`` (every v2
+agent has them), so the translated ``initialize`` response carries what the v1 agent
+really supports in ``_meta`` under :data:`V1_COMPAT_META_KEY`; :func:`v1_compat_info`
+reads it.
 """
 
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeIs
+from typing import TYPE_CHECKING, Any, Literal, TypeIs
 
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
@@ -40,8 +46,101 @@ from aclientp._v1_common import (
 )
 
 
+if TYPE_CHECKING:
+    from aclientp.schema.v2 import InitializeResponse
+
+
 V1_MODEL_CONFIG_ID = "__v1_model__"
 V1_MODE_CONFIG_ID = "__v1_mode__"
+V1_COMPAT_META_KEY = "aclientp/v1Compat"
+"""``_meta`` key of a translated ``initialize`` response with the v1 agent's real support.
+
+Its value: ``protocolVersion`` (the v1 agent's answer), ``agentCapabilities`` (its v1
+capabilities, as sent), and ``load``, ``resume``, ``list``, ``close`` (booleans: whether
+the agent advertised v1 ``loadSession`` and ``sessionCapabilities.resume`` / ``list`` /
+``close``). Only present when :func:`wrap_v1_compat` translates a v1 agent.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class V1CompatInfo:
+    """What an ACP v1 agent behind :func:`wrap_v1_compat` really supports.
+
+    v2 assumes ``session/list``, ``session/resume`` and ``session/close`` for every
+    agent; behind the bridge they depend on the v1 agent:
+
+    - ``session/resume`` without ``replayFrom`` uses v1 ``session/resume``, else v1
+      ``session/load`` with its history replay dropped; with ``replayFrom`` it uses
+      ``session/load`` (history replayed), else ``session/resume`` (no history). With
+      neither the bridge answers ``-32601`` (method not found).
+    - ``session/list`` without v1 ``list`` is answered ``-32601``.
+    - ``session/close`` without v1 ``close`` is answered with an empty result (nothing to
+      close on the agent).
+    """
+
+    protocol_version: int
+    """``protocolVersion`` of the agent's ``initialize`` answer (``1``, or ``2`` from a
+    v1-shaped agent)."""
+
+    agent_capabilities: Mapping[str, Any]
+    """The agent's v1 ``agentCapabilities``, as sent."""
+
+    supports_load: bool
+    """v1 ``loadSession``: ``session/resume`` with ``replayFrom`` replays the history."""
+
+    supports_resume: bool
+    """v1 ``sessionCapabilities.resume``."""
+
+    supports_list: bool
+    """v1 ``sessionCapabilities.list``: ``session/list`` works."""
+
+    supports_close: bool
+    """v1 ``sessionCapabilities.close``: ``session/close`` reaches the agent."""
+
+    @property
+    def can_resume(self) -> bool:
+        """Whether ``session/resume`` works at all (v1 ``session/load`` or ``session/resume``)."""
+        return self.supports_load or self.supports_resume
+
+    def to_meta(self) -> dict[str, Any]:
+        """The JSON value stored under :data:`V1_COMPAT_META_KEY`."""
+        return {
+            "protocolVersion": self.protocol_version,
+            "agentCapabilities": dict(self.agent_capabilities),
+            "load": self.supports_load,
+            "resume": self.supports_resume,
+            "list": self.supports_list,
+            "close": self.supports_close,
+        }
+
+
+def v1_compat_info(init: InitializeResponse | Mapping[str, Any]) -> V1CompatInfo | None:
+    """What the ACP v1 agent behind :func:`wrap_v1_compat` really supports.
+
+    Args:
+        init: The ``initialize`` response: a v2
+            :class:`~aclientp.schema.v2.InitializeResponse` or its JSON ``result`` dict.
+
+    Returns:
+        The v1 agent's support, or ``None`` when the agent speaks v2 natively (or the
+        response did not go through :func:`wrap_v1_compat`).
+    """
+    meta = init.get("_meta") if isinstance(init, Mapping) else init.field_meta
+    if not isinstance(meta, Mapping):
+        return None
+    raw = meta.get(V1_COMPAT_META_KEY)
+    if not isinstance(raw, Mapping):
+        return None
+    version = raw.get("protocolVersion")
+    caps = raw.get("agentCapabilities")
+    return V1CompatInfo(
+        protocol_version=version if _is_int(version) else _V1_PROTOCOL_VERSION,
+        agent_capabilities=caps if isinstance(caps, Mapping) else {},
+        supports_load=raw.get("load") is True,
+        supports_resume=raw.get("resume") is True,
+        supports_list=raw.get("list") is True,
+        supports_close=raw.get("close") is True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,7 +802,10 @@ class _V1CompatBridge:
                 self.enqueue_message({
                     "jsonrpc": "2.0",
                     "id": msg["id"],
-                    "result": {"sessions": []},
+                    "error": {
+                        "code": _METHOD_NOT_FOUND,
+                        "message": "session/list is not supported by this ACP v1 agent",
+                    },
                 })
                 result = None
             case "session/set_config_option":
@@ -954,14 +1056,20 @@ class _V1CompatBridge:
             self.native_system_prompt = isinstance(session_caps, dict) and isinstance(
                 session_caps.get("systemPrompt"), dict
             )
-            self.enqueue_message({
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": _normalize_initialize_result(
-                    raw_result,
-                    antigravity_system_prompt=self.antigravity_system_prompt,
-                ),
-            })
+            result = _normalize_initialize_result(
+                raw_result,
+                antigravity_system_prompt=self.antigravity_system_prompt,
+            )
+            info = V1CompatInfo(
+                protocol_version=raw_result["protocolVersion"],
+                agent_capabilities=agent_caps if isinstance(agent_caps, dict) else {},
+                supports_load=self.supports_load,
+                supports_resume=self.supports_resume,
+                supports_list=self.supports_list,
+                supports_close=self.supports_close,
+            )
+            result["_meta"] = {**result.get("_meta", {}), V1_COMPAT_META_KEY: info.to_meta()}
+            self.enqueue_message({"jsonrpc": "2.0", "id": msg["id"], "result": result})
             return
 
         self.mode = "v2"
@@ -1412,7 +1520,8 @@ def wrap_v1_compat(
     byte streams (stdio, WebSocket, Streamable HTTP, and in-memory streams).
     Once the agent answers ``initialize`` with a real ACP v2 response
     (``protocolVersion == 2`` with ``info``), both streams switch to direct
-    pass-through.
+    pass-through. For a v1 agent, :func:`v1_compat_info` on the ``initialize``
+    response tells which session methods it really supports.
 
     Args:
         writer: Stream carrying outgoing JSON-RPC frames to the agent.
@@ -1426,9 +1535,12 @@ def wrap_v1_compat(
 
 
 __all__ = [
+    "V1_COMPAT_META_KEY",
     "V1_MODEL_CONFIG_ID",
     "V1_MODE_CONFIG_ID",
+    "V1CompatInfo",
     "format_rpc_error_detail",
     "is_v1_initialize_result",
+    "v1_compat_info",
     "wrap_v1_compat",
 ]

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `wrap_v1_compat`: the translated `initialize` response of a v1 agent carries the agent's
+  real session support in `_meta["aclientp/v1Compat"]` (`aclientp.v1_compat.V1_COMPAT_META_KEY`):
+  `protocolVersion`, its v1 `agentCapabilities` as sent, and the booleans `load`, `resume`,
+  `list`, `close`. v2 has no markers for `session/list` / `session/resume`, so before, a
+  client learned that a v1 agent can't resume only from a refused `session/resume`. New
+  `v1_compat_info(init)` returns it as a `V1CompatInfo` (`supports_load`,
+  `supports_resume`, `supports_list`, `supports_close`, `can_resume`), `None` for native v2
+  agents.
+- **Behaviour change** (`wrap_v1_compat`): `session/list` on a v1 agent without
+  `sessionCapabilities.list` is answered with a `-32601` (method not found) error instead
+  of an empty list, so "no list" and "no sessions" differ (as with `session/resume`).
+  `ClientSideConnection.list_sessions()` raises `RequestError` there; check
+  `v1_compat_info(init).supports_list` first or catch it.
 - New `aclientp.environment.agent_environment()`: the complete environment for a local agent
   process (the user's environment plus the agent's own variables), for clients that start
   agents for a user (`spawn_stdio_transport` alone passes a trimmed environment). Empty

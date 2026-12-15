@@ -189,6 +189,28 @@ The wrapper inspects the agent's `initialize` response (`is_v1_initialize_result
   calls and diffs, `session/request_permission`, and `session/prompt` completion synthesized
   as v2 `state_update` (`running` -> `idle` with `stopReason`/`usage` or `error`).
 
+v2 has no capability markers for `session/list` and `session/resume` (every v2 agent has
+them), so the translated `initialize` response carries what the v1 agent really supports
+in `_meta["aclientp/v1Compat"]`: `protocolVersion`, its v1 `agentCapabilities` as sent, and
+the booleans `load`, `resume`, `list`, `close`. `v1_compat_info()` reads it (`None` for a
+native v2 agent):
+
+```python
+from aclientp import v1_compat_info
+
+if (v1 := v1_compat_info(init)) is not None:  # a v1 agent behind the bridge
+    v1.can_resume  # session/resume works (v1 session/load or session/resume)
+    v1.supports_load  # session/resume with replayFrom replays the history
+    v1.supports_list  # session/list works
+    v1.supports_close  # session/close reaches the agent
+```
+
+Behind the bridge, what the v1 agent lacks is answered locally: `session/resume` and
+`session/list` with `-32601` (method not found), `session/close` with an empty result.
+`session/resume` without `replayFrom` prefers v1 `session/resume` (else `session/load` with
+the replay dropped); with `replayFrom` it prefers `session/load` (else `session/resume`,
+which replays nothing).
+
 ### Serving v1 clients from a v2 agent
 
 An agent written against ACP v2 (`aclientp.v2.agent`) can also serve ACP v1 clients
