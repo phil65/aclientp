@@ -35,6 +35,14 @@
     `session.tokenUsage` (a subagent session's on its parent session, the closest one a
     v1 client can see), and carries `cumulativeUsage` on its full v1 `usage_update`s
     (`null` when cleared). `wrap_v1_compat` passes both through from a v1 agent.
+- Fixed (`wrap_v1_compat`): a v1 agent never saw the client's capabilities or name,
+  because the v2-shaped `initialize` request went out unchanged. It now also carries v1's
+  `clientCapabilities` and `clientInfo`: the client's `auth.terminal`, `elicitation` and
+  `session.promptSuggestions`, plus what a v2 client always handles: `session.tokenUsage`,
+  `session.notices`, `session.configOptions.boolean` and `plan` (so a v1 agent sends
+  `token_usage`, `notice` and ID-addressed `plan_update` / `plan_removed`); `fs` and
+  `terminal` are `false`. An agent that refuses the extra fields (`-32602` / `-32600`) is
+  asked again with the request as the client wrote it.
 - Fixed (`AcpHttpServer`): a client that went away before the headers of an SSE `GET`
   were sent left its stream marked as having a receiver, so every later `GET` of that
   stream was refused with 409. The response gives the slot back however it ends (after
