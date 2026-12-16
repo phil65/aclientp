@@ -1,4 +1,4 @@
-"""Token usage ahead of its release (upstream #3129, after v1.38.0 / v2.0.0-beta.7).
+"""Token usage (upstream #3129, schema v1.39.0 / v2.0.0-beta.8).
 
 ``token_usage`` updates, ``cumulativeUsage`` on ``usage_update``, ``Usage`` with only
 ``totalTokens`` required, and the removed end-of-turn ``usage`` that is still read.

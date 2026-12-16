@@ -159,7 +159,7 @@ class PromptResponse(Response):
     usage: DefaultOnError[Usage | None] = None
     """**UNSTABLE**: Token usage for this turn (optional).
 
-    Removed upstream by #3129 (after ``schema-v1.38.0``): agents report usage with
+    Removed upstream by #3129 (``schema-v1.39.0``): agents report usage with
     ``token_usage`` updates and ``UsageUpdate.cumulative_usage`` instead. Still read
     here for agents that send it."""
 
@@ -188,7 +188,7 @@ class SessionStatusResponse(Response):
 
 
 class SessionOptionsResponse(Response):
-    """**UNSTABLE**: The modes and config options a session would start with."""
+    """The modes and config options a session would start with."""
 
     modes: DefaultOnError[SessionModeState | None] = None
     """The mode state the session would start with, if the Agent supports modes."""
@@ -202,10 +202,6 @@ class SetSessionTitleResponse(Response):
 
     title: str
     """The title the Agent stored."""
-
-
-class RewindSessionResponse(Response):
-    """**UNSTABLE**: Response to ``session/rewind``."""
 
 
 class AuthenticateResponse(Response):
@@ -341,7 +337,6 @@ AgentResponse = (
     | SessionStatusResponse
     | SessionOptionsResponse
     | SetSessionTitleResponse
-    | RewindSessionResponse
     | SetSessionModeResponse
     | SetSessionConfigOptionResponse
     | PromptResponse

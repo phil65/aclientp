@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Schema sync to `schema-v1.39.0` and `schema-v2.0.0-beta.8`:
+  - **Breaking**: session rewind is v2-only (upstream #3138: a v1 client cannot tell
+    rewind positions apart, because a v1 agent may omit live user messages). Gone from
+    v1: `rewind_session()` on `ClientSideConnection` and the `Agent` protocol,
+    `RewindSessionRequest` / `RewindSessionResponse` (also from the `aclientp` top-level
+    exports), `SessionRewound`, `SessionRewindCapabilities`, `CursorRewindCapabilities`,
+    `ClientSessionCapabilities.rewind` and `CursorCapabilities.rewind`. A v1 agent
+    answers `session/rewind` with `-32601`; the v1 models reject a `session_rewound`
+    update. Session cursors and forking at a cursor stay in v1. The v2 side
+    (`aclientp.v2`, `aclientp.schema.v2`) is unchanged.
+  - Token usage (upstream #3129) is in both schema releases as implemented in 0.19.0, so
+    it is no longer a known difference. What remains listed in
+    `schema/v*/conformance.toml` is the removed end-of-turn `usage`, kept readable.
+  - Session options are stable (upstream #3133): `session/options`, the agent's `options`
+    capability and `configOptions` on `session/new`, `session/resume` and v1
+    `session/load` lose their unstable label. `configOptions` on `session/fork` stays
+    unstable with the method.
 - Schema sync to `schema-v1.38.0` and `schema-v2.0.0-beta.7`:
   - Session rewind (unstable, v1 and v2): `session/rewind` as `rewind_session()` on all
     four connections (`RewindSessionRequest` / `RewindSessionResponse`; an agent that does

@@ -1,4 +1,4 @@
-"""Session rewind and a quota pool's ``url`` (schema v1.38.0 / v2.0.0-beta.7)."""
+"""Session rewind (v2 only since schema v1.39.0) and a quota pool's ``url``."""
 
 import asyncio
 from typing import Any
@@ -13,18 +13,12 @@ from aclientp import (
     ClientSideConnection as V1ClientSideConnection,
     DefaultACPClient,
     RequestError,
-    RewindSessionRequest as V1RewindSessionRequest,
-    RewindSessionResponse as V1RewindSessionResponse,
 )
 from aclientp.agent.implementations.testing import TestAgent as V1TestAgent
 from aclientp.schema import (
     ClientSessionCapabilities as V1ClientSessionCapabilities,
     CursorCapabilities as V1CursorCapabilities,
-    CursorRewindCapabilities as V1CursorRewindCapabilities,
     QuotaPool as V1QuotaPool,
-    SessionNotification as V1SessionNotification,
-    SessionRewindCapabilities as V1SessionRewindCapabilities,
-    SessionRewound as V1SessionRewound,
     SessionUpdate as V1SessionUpdate,
 )
 from aclientp.schema.v2 import (
@@ -64,28 +58,15 @@ def _pipe() -> tuple[MemoryWriter, MemoryReader]:
 # --- Models -------------------------------------------------------------------------
 
 
-def test_v1_rewind_models() -> None:
-    request = V1RewindSessionRequest.model_validate({"sessionId": "s_1", "cursorId": "cur_1"})
-    assert (request.session_id, request.cursor_id) == ("s_1", "cur_1")
-    assert request.model_dump(by_alias=True, exclude_none=True) == {
-        "sessionId": "s_1",
-        "cursorId": "cur_1",
-    }
+def test_v1_has_no_rewind() -> None:
+    """Upstream #3138: a v1 client can't tell rewind positions apart, so rewind is v2-only."""
     with pytest.raises(ValidationError):
-        V1RewindSessionRequest.model_validate({"sessionId": "s_1"})
-
-    update = V1_UPDATES.validate_python({"sessionUpdate": "session_rewound", "cursorId": "cur_1"})
-    assert isinstance(update, V1SessionRewound)
-    assert update.cursor_id == "cur_1"
-    with pytest.raises(ValidationError):
-        V1_UPDATES.validate_python({"sessionUpdate": "session_rewound"})
-
-    client = V1ClientSessionCapabilities.model_validate({"cursors": {}, "rewind": {}})
-    assert isinstance(client.rewind, V1SessionRewindCapabilities)
-    assert V1ClientSessionCapabilities.model_validate({"rewind": None}).rewind is None
-    cursor = V1CursorCapabilities.model_validate({"fork": {}, "rewind": {}})
-    assert isinstance(cursor.rewind, V1CursorRewindCapabilities)
-    assert V1CursorCapabilities.model_validate({"fork": {}}).rewind is None
+        V1_UPDATES.validate_python({"sessionUpdate": "session_rewound", "cursorId": "cur_1"})
+    assert "rewind" not in V1ClientSessionCapabilities.model_fields
+    assert "rewind" not in V1CursorCapabilities.model_fields
+    # Cursors and forking at one stay
+    assert V1CursorCapabilities.model_validate({"fork": {}}).fork is not None
+    assert V1ClientSessionCapabilities.model_validate({"cursors": {}}).cursors is not None
 
 
 def test_v2_rewind_models() -> None:
@@ -195,51 +176,20 @@ async def test_v2_rewind_is_method_not_found_by_default() -> None:
     assert missing.value.code == -32601
 
 
-class V1RewindAgent(V1TestAgent):
-    conn: V1AgentSideConnection
-
-    async def rewind_session(self, params: V1RewindSessionRequest) -> V1RewindSessionResponse:
-        update = V1SessionRewound(cursor_id=params.cursor_id)
-        await self.conn.session_update(
-            V1SessionNotification(session_id=params.session_id, update=update)
-        )
-        return V1RewindSessionResponse()
-
-
-async def test_v1_rewind_roundtrip() -> None:
-    to_agent_writer, to_agent_reader = _pipe()
-    to_client_writer, to_client_reader = _pipe()
-    agent = V1RewindAgent()
-    agent_conn = V1AgentSideConnection(agent, to_client_writer, to_agent_reader)
-    agent.conn = agent_conn
-    client = DefaultACPClient()
-    client_conn = V1ClientSideConnection(client, to_agent_writer, to_client_reader)
-    try:
-        request = V1RewindSessionRequest(session_id="s_1", cursor_id="cur_1")
-        response = await asyncio.wait_for(client_conn.rewind_session(request), TIMEOUT)
-        for _ in range(100):
-            if client.notifications:
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        await client_conn.close()
-        await agent_conn.close()
-
-    assert isinstance(response, V1RewindSessionResponse)
-    assert [(n.session_id, n.update) for n in client.notifications] == [
-        ("s_1", V1SessionRewound(cursor_id="cur_1"))
-    ]
-
-
-async def test_v1_rewind_is_method_not_found_by_default() -> None:
+async def test_a_v1_agent_answers_rewind_with_method_not_found() -> None:
+    """What an older client that still calls ``session/rewind`` on v1 gets."""
     to_agent_writer, to_agent_reader = _pipe()
     to_client_writer, to_client_reader = _pipe()
     agent_conn = V1AgentSideConnection(V1TestAgent(), to_client_writer, to_agent_reader)
     client_conn = V1ClientSideConnection(DefaultACPClient(), to_agent_writer, to_client_reader)
     try:
-        request = V1RewindSessionRequest(session_id="s_1", cursor_id="cur_1")
         with pytest.raises(RequestError) as missing:
-            await asyncio.wait_for(client_conn.rewind_session(request), TIMEOUT)
+            await asyncio.wait_for(
+                client_conn._conn.request_object(
+                    "session/rewind", {"sessionId": "s_1", "cursorId": "c"}
+                ),
+                TIMEOUT,
+            )
     finally:
         await client_conn.close()
         await agent_conn.close()

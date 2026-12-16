@@ -15,14 +15,14 @@ description = "Official TypeScript SDK (2.15.0): version router, v1/v2 agent and
 
 [claude-agent-acp]
 repo = "agentclientprotocol/claude-agent-acp"
-commit = "9aa5619b94537667ec7499b93d25c61b9a077cfa"
+commit = "37be4f3713172c663ab048485f34e683e117bdc7"
 schema = ["schema-v1.38.0", "schema-v2.0.0-beta.7"]
 paths = ["src/v2", "src/v1/acp-agent.ts"]
 description = "Claude Code ACP adapter (v0.117.1, SDK 2.15.0): a production agent serving v1 and v2, with session/rewind"
 
 [python-sdk]
 repo = "agentclientprotocol/python-sdk"
-commit = "cd8df6cfb4fbe217a54410e3972d98fa8ca5265f"
+commit = "0ecac7ffea1c5d0ec70234a2d399192cb1454ba9"
 schema = ["schema-v1.35.0", "schema-v2.0.0-beta.4"]
 paths = [
   "src/acp/connection.py",
@@ -35,4 +35,4 @@ paths = [
   "src/acp/contrib",
   "src/acp/experimental",
 ]
-description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-15"
+description = "Official Python SDK (0.12.1): runtime fixes (connection, transports, deserialization); last reviewed 2026-12-16"

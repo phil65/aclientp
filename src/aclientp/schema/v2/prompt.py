@@ -158,7 +158,7 @@ class IdleStateUpdate(_StateBase):
     usage: DefaultOnError[Usage | MISSING | None] = MISSING
     """**UNSTABLE**: Token usage of the completed foreground work.
 
-    Removed upstream by #3129 (after ``schema-v2.0.0-beta.7``): agents report usage with
+    Removed upstream by #3129 (``schema-v2.0.0-beta.8``): agents report usage with
     ``token_usage`` updates and ``UsageUpdate.cumulative_usage`` instead. Still read
     here for agents that send it."""
 

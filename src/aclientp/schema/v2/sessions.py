@@ -378,7 +378,7 @@ class RewindSessionResponse(AnnotatedObject):
 
 
 class SessionOptionsRequest(AnnotatedObject):
-    """**UNSTABLE**: Parameters of ``session/options``.
+    """Parameters of ``session/options``.
 
     Returns the config options a session would start with, without creating or resuming
     one.
@@ -398,7 +398,7 @@ class SessionOptionsRequest(AnnotatedObject):
 
 
 class SessionOptionsResponse(AnnotatedObject):
-    """**UNSTABLE**: Response from ``session/options``."""
+    """Response from ``session/options``."""
 
     config_options: DefaultOnError[SkipInvalidItems[Sequence[SessionConfigOption] | MISSING]] = (
         MISSING

@@ -136,18 +136,8 @@ class CursorForkCapabilities(AnnotatedObject):
     """**UNSTABLE**: The cursor can be passed to ``session/fork`` as ``cursorId``."""
 
 
-class CursorRewindCapabilities(AnnotatedObject):
-    """**UNSTABLE**: The cursor can be passed to ``session/rewind`` as ``cursorId``.
-
-    Agents only advertise it to a client that advertised ``session.rewind``.
-    """
-
-
 class CursorCapabilities(AnnotatedObject):
     """**UNSTABLE**: The methods that currently accept a cursor."""
 
     fork: DefaultOnError[CursorForkCapabilities | None] = None
     """``session/fork`` accepts this cursor. ``None`` means unsupported."""
-
-    rewind: DefaultOnError[CursorRewindCapabilities | None] = None
-    """``session/rewind`` accepts this cursor. ``None`` means unsupported."""

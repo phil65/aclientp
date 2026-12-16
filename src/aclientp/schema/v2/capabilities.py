@@ -284,7 +284,7 @@ class SessionStatusCapabilities(AnnotatedObject):
 
 
 class SessionOptionsCapabilities(AnnotatedObject):
-    """**UNSTABLE**: Capabilities for the ``session/options`` method."""
+    """Capabilities for the ``session/options`` method."""
 
 
 class SessionTitleCapabilities(AnnotatedObject):

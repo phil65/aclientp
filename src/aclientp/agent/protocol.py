@@ -43,8 +43,6 @@ if TYPE_CHECKING:
         QuotaStatusResponse,
         ResumeSessionRequest,
         ResumeSessionResponse,
-        RewindSessionRequest,
-        RewindSessionResponse,
         SessionOptionsRequest,
         SessionOptionsResponse,
         SessionStatusRequest,
@@ -120,16 +118,12 @@ class Agent(Protocol):
         raise RequestError.method_not_found("session/status")
 
     async def session_options(self, params: SessionOptionsRequest) -> SessionOptionsResponse:
-        """**UNSTABLE**."""
+        """The modes and config options a session would start with."""
         raise RequestError.method_not_found("session/options")
 
     async def set_session_title(self, params: SetSessionTitleRequest) -> SetSessionTitleResponse:
         """**UNSTABLE**."""
         raise RequestError.method_not_found("session/set_title")
-
-    async def rewind_session(self, params: RewindSessionRequest) -> RewindSessionResponse:
-        """**UNSTABLE**."""
-        raise RequestError.method_not_found("session/rewind")
 
     async def auth_status(self, params: AuthStatusRequest) -> AuthStatusResponse:
         """**UNSTABLE**."""

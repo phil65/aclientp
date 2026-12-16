@@ -124,7 +124,7 @@ class _InitialConfigOptionBase(AnnotatedObject):
 
 
 class InitialConfigOptionId(_InitialConfigOptionBase):
-    """**UNSTABLE**: Initial value of a select config option."""
+    """Initial value of a select config option."""
 
     type: Literal["id"] = Field(default="id", init=False)
 
@@ -133,7 +133,7 @@ class InitialConfigOptionId(_InitialConfigOptionBase):
 
 
 class InitialConfigOptionBoolean(_InitialConfigOptionBase):
-    """**UNSTABLE**: Initial value of a boolean config option."""
+    """Initial value of a boolean config option."""
 
     type: Literal["boolean"] = Field(default="boolean", init=False)
 
@@ -142,7 +142,7 @@ class InitialConfigOptionBoolean(_InitialConfigOptionBase):
 
 
 class InitialConfigOptionUnknown(Unknown, _InitialConfigOptionBase):
-    """**UNSTABLE**: Initial value of a custom or future kind of config option."""
+    """Initial value of a custom or future kind of config option."""
 
     type: str
     """The value kind."""
@@ -157,7 +157,7 @@ InitialSessionConfigOption = Annotated[
     | Annotated[InitialConfigOptionUnknown, Tag(OTHER_TAG)],
     Discriminator(open_discriminator("type", _VALUE_TYPES)),
 ]
-"""**UNSTABLE**: An initial config option value, sent on session setup requests.
+"""An initial config option value, sent on session setup requests.
 
 Unlike ``session/set_config_option``, an unknown option or value does not fail the
 request: the agent ignores it, and the response's ``configOptions`` show the result.
