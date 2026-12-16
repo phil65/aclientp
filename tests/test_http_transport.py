@@ -472,3 +472,278 @@ async def test_sse_long_line_in_many_chunks_is_split_quickly() -> None:
     assert len(lines) == 1
     assert len(lines[0]) == 20_000 * 1024
     assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize("suffix", ["", "\n", "\n: keepalive"])
+async def test_sse_trailing_event_without_blank_line_is_delivered(suffix: str) -> None:
+    """A final SSE data line lacking a terminating blank line or newline is still flushed."""
+    server = FakeServer()
+    original_get = server._get
+
+    def trailing_get(request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("acp-session-id") != SESSION:
+            return original_get(request)
+
+        async def events() -> Any:
+            queue = server._session_queue(SESSION)
+            first = await queue.get()
+            assert first is not None
+            yield f"data: {anyenv.dump_json(first)}\n\n".encode()
+            second = await queue.get()
+            assert second is not None
+            yield f"data: {anyenv.dump_json(second)}\n\n".encode()
+            final = await queue.get()
+            assert final is not None
+            # Stream closes right after the final data line without a blank-line terminator.
+            yield f"data: {anyenv.dump_json(final)}{suffix}".encode()
+
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, content=events())
+
+    server._get = trailing_get  # type: ignore[method-assign]
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            res = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="hi")])
+            )
+        assert res.stop_reason == "end_turn"
+        await conn.close()
+
+
+async def test_ended_session_sse_detaches_session_until_explicit_reattach() -> None:
+    """Closing a session SSE stream settles pending prompts and detaches only that session."""
+    from aclientp.schema import ResumeSessionRequest
+
+    server = FakeServer()
+    session_2 = "sess-2"
+    sessions_created = iter([SESSION, session_2])
+    original_post = server._post
+    prompt_started = asyncio.Event()
+    fail_reattach = True
+
+    async def custom_post(request: httpx2.Request) -> httpx2.Response:
+        nonlocal fail_reattach
+        message = anyenv.load_json(request.content, return_type=dict)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        match message.get("method"):
+            case "session/new":
+                server.posts.append((headers, message))
+                sid = next(sessions_created)
+                await server.conn_queue.put({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"sessionId": sid},
+                })
+                return httpx2.Response(202)
+            case "session/prompt" if headers.get("acp-session-id") == SESSION and fail_reattach:
+                server.posts.append((headers, message))
+                prompt_started.set()
+                return httpx2.Response(202)
+            case "session/prompt" if headers.get("acp-session-id") == session_2:
+                server.posts.append((headers, message))
+                await server._session_queue(session_2).put({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"stopReason": "end_turn"},
+                })
+                return httpx2.Response(202)
+            case "session/resume":
+                server.posts.append((headers, message))
+                if fail_reattach:
+                    fail_reattach = False
+                    await server.conn_queue.put({
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "error": {"code": -32000, "message": "not ready"},
+                    })
+                else:
+                    await server.conn_queue.put({
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "result": {},
+                    })
+                return httpx2.Response(202)
+            case _:
+                return await original_post(request)
+
+    server._post = custom_post  # type: ignore[method-assign]
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            s1 = await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            s2 = await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            assert (s1.session_id, s2.session_id) == (SESSION, session_2)
+
+            in_flight = asyncio.create_task(
+                conn.prompt(PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="1")]))
+            )
+            await prompt_started.wait()
+            # Server ends session 1's SSE stream cleanly.
+            await server._session_queue(SESSION).put(None)
+            with pytest.raises(RequestError, match="session stream closed"):
+                await in_flight
+
+            # Subsequent prompts on session 1 fail immediately without POSTing.
+            posts_before = len(server.posts)
+            with pytest.raises(RequestError, match="session stream closed"):
+                await conn.prompt(
+                    PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
+                )
+            assert len(server.posts) == posts_before
+
+            # Other sessions on the shared connection keep working.
+            res2 = await conn.prompt(
+                PromptRequest(session_id=session_2, prompt=[TextContentBlock(text="other")])
+            )
+            assert res2.stop_reason == "end_turn"
+
+            # A rejected session/resume keeps session 1 detached if pre-POST GET is unavailable.
+            with pytest.raises(RequestError, match="not ready"):
+                await conn.resume_session(
+                    ResumeSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
+                )
+
+            # Successful session/resume reattaches session 1 and prompts work again.
+            await conn.resume_session(
+                ResumeSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
+            )
+            res1 = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="3")])
+            )
+            assert res1.stop_reason == "end_turn"
+        await conn.close()
+
+
+async def test_failed_reattach_keeps_session_detached_and_immediate_eof_fails_prompt() -> None:
+    """A rejected session/load keeps a detached session detached; immediate SSE EOF fails."""
+    from aclientp.schema import LoadSessionRequest
+
+    server = FakeServer()
+    original_get = server._get
+    original_post = server._post
+    session_mode = "immediate_eof"  # -> "rejected" -> "attached"
+
+    def gated_get(request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("acp-session-id") != SESSION:
+            return original_get(request)
+        if session_mode == "immediate_eof":
+
+            async def empty() -> Any:
+                if False:
+                    yield b""
+
+            return httpx2.Response(
+                200, headers={"Content-Type": "text/event-stream"}, content=empty()
+            )
+        if session_mode == "rejected":
+            return httpx2.Response(404, text="Session not attached")
+        return original_get(request)
+
+    async def gated_post(request: httpx2.Request) -> httpx2.Response:
+        nonlocal session_mode
+        message = anyenv.load_json(request.content, return_type=dict)
+        if message.get("method") == "session/load":
+            if session_mode == "rejected":
+                await server.conn_queue.put({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {"code": -32000, "message": "load refused"},
+                })
+            else:
+                await server.conn_queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            return httpx2.Response(202)
+        return await original_post(request)
+
+    server._get = gated_get  # type: ignore[method-assign]
+    server._post = gated_post  # type: ignore[method-assign]
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            # Allow the immediate-EOF stream task to finish before prompting.
+            await asyncio.sleep(0.05)
+
+            posts_before = len(server.posts)
+            with pytest.raises(RequestError, match="session stream closed"):
+                await conn.prompt(
+                    PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="1")])
+                )
+            assert len(server.posts) == posts_before
+
+            session_mode = "rejected"
+            with pytest.raises(RequestError, match="load refused"):
+                await conn.load_session(
+                    LoadSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
+                )
+            # Still detached after rejected load: prompt must not POST.
+            with pytest.raises(RequestError, match="Session stream rejected"):
+                await conn.prompt(
+                    PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
+                )
+            assert len(server.posts) == posts_before
+
+            # Once reattach succeeds, the session stream opens and prompts work.
+            session_mode = "attached"
+            await conn.load_session(
+                LoadSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
+            )
+            res = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="3")])
+            )
+            assert res.stop_reason == "end_turn"
+        await conn.close()
+
+
+async def test_post_ack_error_after_sse_reply_preserves_connection() -> None:
+    """If the SSE reply already arrived, a stalled/failed POST ack must not drop the transport."""
+    server = FakeServer()
+    original_post = server._post
+    stalled_once = False
+
+    async def stalling_post(request: httpx2.Request) -> httpx2.Response:
+        nonlocal stalled_once
+        message = anyenv.load_json(request.content, return_type=dict)
+        if message.get("method") == "session/prompt" and not stalled_once:
+            stalled_once = True
+            await server._session_queue(SESSION).put({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"stopReason": "end_turn"},
+            })
+            # Let the SSE reader deliver the response before the POST ack fails.
+            await asyncio.sleep(0.05)
+            raise httpx2.ReadTimeout("POST ack timed out", request=request)
+        return await original_post(request)
+
+    server._post = stalling_post  # type: ignore[method-assign]
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            first = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="first")])
+            )
+            assert first.stop_reason == "end_turn"
+            # The connection is still open and serves another prompt.
+            second = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="second")])
+            )
+            assert second.stop_reason == "end_turn"
+        await conn.close()

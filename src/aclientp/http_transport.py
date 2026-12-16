@@ -24,9 +24,9 @@ like stdio, so any connection (or a stdio relay) can use it unchanged.
 Failure handling follows the TypeScript SDK: HTTP 401, 403, 404 and 410, network errors
 and failed POSTs of notifications or responses close the transport. Any other HTTP error
 fails only the request, with a JSON-RPC error whose ``data`` is ``{status, body}``. HTTP 409
-marks a single session as lost: its requests fail until ``session/load`` or
-``session/resume`` reattaches it. ACP v1 does not replay messages missed while a stream
-was down.
+or an ended session SSE stream marks a single session as detached: its in-flight and
+subsequent requests fail until ``session/load`` or ``session/resume`` reattaches it. ACP v1
+does not replay messages missed while a stream was down.
 """
 
 from contextlib import asynccontextmanager
@@ -142,20 +142,37 @@ class _HttpConnection:
         self.sessions: dict[str, _Session] = {}
         self.server_request_sessions: dict[str, str] = {}
         """Server-to-client request keys -> session, so responses carry the session header."""
+        self._pending_reattach: dict[str, str] = {}
+        """Request keys of in-flight session/load or session/resume -> session ID."""
+        self._posting_requests: set[str] = set()
+        """Keys of client requests whose POST is currently awaiting its HTTP response."""
+        self._answered_during_post: set[str] = set()
+        """Subset of ``_posting_requests`` whose JSON-RPC reply already arrived on SSE."""
         self.closed = False
 
     # --- inbound ------------------------------------------------------------------------
 
     async def _deliver(self, message: JsonMessage) -> None:
+        key = _id_key(message["id"]) if "id" in message else None
+        if _is_response(message) and key is not None:
+            if key in self._posting_requests:
+                self._answered_during_post.add(key)
+            for session in self.sessions.values():
+                session.pending.discard(key)
+            reattached_session = self._pending_reattach.pop(key, None)
+            if reattached_session is not None and "error" not in message:
+                existing = self.sessions.get(reattached_session)
+                if existing is not None and existing.error is not None:
+                    del self.sessions[reattached_session]
+                await self._open_session(reattached_session)
         if (session_id := _result_session_id(message)) is not None:
+            existing = self.sessions.get(session_id)
+            if existing is not None and existing.error is not None:
+                del self.sessions[session_id]
             await self._open_session(session_id)
-        key = _id_key(message.get("id"))
         session_id = _params_session_id(message)
         if _is_request(message) and key is not None and session_id is not None:
             self.server_request_sessions[key] = session_id
-        if _is_response(message) and key is not None:
-            for session in self.sessions.values():
-                session.pending.discard(key)
         await self._deliver_raw(anyenv.dump_json(message))
 
     async def _deliver_raw(self, text: str) -> None:
@@ -183,15 +200,20 @@ class _HttpConnection:
         async for line in _iter_sse_lines(response):
             if not line:
                 if data:
-                    payload = "\n".join(data)
+                    await self._deliver_sse_event(data)
                     data = []
-                    if (message := decode_object(payload)) is None:
-                        logger.warning("Dropping malformed ACP SSE event: %.200s", payload)
-                        continue
-                    await self._deliver(message)
             elif line.startswith("data:"):
                 data.append(line[5:].removeprefix(" "))
             # "event:", "id:", "retry:" and ":" comments carry nothing for ACP v1
+        if data:
+            await self._deliver_sse_event(data)
+
+    async def _deliver_sse_event(self, data: list[str]) -> None:
+        payload = "\n".join(data)
+        if (message := decode_object(payload)) is None:
+            logger.warning("Dropping malformed ACP SSE event: %.200s", payload)
+            return
+        await self._deliver(message)
 
     def _sse_headers(self, session_id: str | None = None) -> dict[str, str]:
         assert self.connection_id is not None
@@ -264,11 +286,13 @@ class _HttpConnection:
             except httpx2.HTTPError as exc:
                 session.error = f"Session stream failed: {exc}"
             finally:
+                session.open = False
+                if session.error is None:
+                    session.error = "ACP session stream closed"
                 session.ready.set()
-        # Stream ended: fail what was waiting on it; the next message reopens it.
+        # Stream ended: fail what was waiting on it; the session stays detached until an
+        # explicit session/load or session/resume reattaches it.
         pending, session.pending = session.pending, set()
-        if self.sessions.get(session_id) is session and session.error is None:
-            del self.sessions[session_id]
         for key in pending:
             await self._deliver_raw(
                 anyenv.dump_json({
@@ -313,20 +337,27 @@ class _HttpConnection:
             del self.sessions[session_id]
         await self._open_session(session_id)
         session = self.sessions.get(session_id)
-        if session is None:
-            return True
-        if session.error is not None:
+        key = _id_key(message["id"]) if "id" in message else None
+        if session is None or session.error is not None:
+            error = (
+                session.error
+                if session is not None and session.error is not None
+                else "ACP session stream closed"
+            )
             if not reattach:
-                await self._fail_or_close(message, session.error)
+                await self._fail_or_close(message, error)
                 return False
             # Pre-POST GET failed (e.g. session not yet attached on server or prior stream
-            # still closing): drop the dead entry so a fresh stream can open after POST.
-            if self.sessions.get(session_id) is session:
-                del self.sessions[session_id]
+            # still closing): keep the session detached until the reattach succeeds, and
+            # still POST the reattach so the server can attach it.
+            if _is_request(message) and key is not None:
+                self._pending_reattach[key] = session_id
             return True
-        key = _id_key(message.get("id"))
         if _is_request(message) and key is not None:
-            session.pending.add(key)
+            if reattach:
+                self._pending_reattach[key] = session_id
+            else:
+                session.pending.add(key)
         return True
 
     async def _post(self, message: JsonMessage, connection_id: str, session_id: str | None) -> None:
@@ -337,15 +368,31 @@ class _HttpConnection:
         }
         if session_id is not None:
             headers[HEADER_SESSION_ID] = session_id
+        key = _id_key(message["id"]) if _is_request(message) else None
+        if key is not None:
+            self._posting_requests.add(key)
         try:
             response = await self.client.post(
                 self.url, content=anyenv.dump_json(message), headers=headers
             )
         except httpx2.HTTPError as exc:
+            if key is not None and key in self._answered_during_post:
+                logger.warning("ACP POST acknowledgement failed after reply arrived: %s", exc)
+                return
             logger.warning("ACP POST failed: %s", exc)
             await self.close_inbox()
             return
+        finally:
+            if key is not None:
+                self._posting_requests.discard(key)
+                answered = key in self._answered_during_post
+                self._answered_during_post.discard(key)
+            else:
+                answered = False
         if response.is_success:
+            return
+        if answered:
+            logger.warning("ACP POST returned %s after reply already arrived", response.status_code)
             return
         body = response.text[:MAX_ERROR_BODY_CHARS]
         status = response.status_code

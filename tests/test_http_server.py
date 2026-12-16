@@ -660,3 +660,46 @@ def test_cors_gets_origins_in_the_form_browsers_send() -> None:
     server = AcpHttpServer(agent, allow_origins=["https://App.Example.com/"])
     (cors,) = [m for m in server.app().user_middleware if m.cls is CORSMiddleware]
     assert cors.kwargs["allow_origins"] == ["https://app.example.com"]
+
+
+async def test_session_resume_reply_goes_to_connection_stream() -> None:
+    """``session/resume`` answers on the connection stream for clients without a session stream."""
+
+    async def agent(reader: Any, writer: Any) -> None:
+        async for line in reader:
+            request = anyenv.load_json(line.decode())
+            if request.get("method") == "initialize":
+                result: dict[str, Any] = {"protocolVersion": 1}
+            else:
+                result = {}
+            reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+            await writer.send((anyenv.dump_json(reply) + "\n").encode())
+
+    server = AcpHttpServer(agent)
+    app = server.app()
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    try:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            init_resp = await http.post("/acp", json=init)
+            assert init_resp.status_code == 200
+            connection_id = init_resp.headers["acp-connection-id"]
+            resume = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/resume",
+                "params": {"sessionId": "sess-existing", "cwd": "/tmp", "mcpServers": []},
+            }
+            resp = await http.post(
+                "/acp",
+                json=resume,
+                headers={"Acp-Connection-Id": connection_id, "Acp-Session-Id": "sess-existing"},
+            )
+            assert resp.status_code == 202
+            conn = server.connections[connection_id]
+            raw = await asyncio.wait_for(conn.connection_stream.receive(TIMEOUT), TIMEOUT)
+            assert raw is not None
+            assert anyenv.load_json(raw) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    finally:
+        await server.close()

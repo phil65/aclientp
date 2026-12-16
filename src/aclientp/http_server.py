@@ -14,7 +14,8 @@ one endpoint:
 - ``DELETE`` ends the connection.
 
 Routing: a response goes where its request came from (the session named by the request,
-or the connection), except ``session/load``, which is answered on the connection stream.
+or the connection), except ``session/load`` and ``session/resume``, which are answered
+on the connection stream.
 Agent requests and notifications naming a session go to that session's stream, others to
 the connection's; the client's answers to agent requests must name the same session.
 
@@ -92,6 +93,9 @@ SESSION_SCOPED_METHODS = frozenset({
 })
 """Client methods whose POST must carry ``Acp-Session-Id``."""
 
+SESSION_REATTACH_METHODS = frozenset({"session/load", "session/resume"})
+"""Session-scoped methods answered on the connection stream so clients can reattach."""
+
 type JsonMessage = dict[str, Any]
 type Route = str | None
 """A session ID, or None for the connection stream."""
@@ -119,6 +123,8 @@ def _id_key(message_id: object) -> str | None:
             return f"string:{message_id}"
         case int() | float():
             return f"number:{message_id}"
+        case None:
+            return "null"
         case _:
             return None
 
@@ -304,7 +310,7 @@ class _Connection:
 
     def deliver(self, message: JsonMessage) -> None:
         """Route one agent message."""
-        key = _id_key(message.get("id"))
+        key = _id_key(message["id"]) if "id" in message else None
         if _is_response(message):
             future = self.initial_response
             if future is not None and not future.done():
@@ -624,15 +630,15 @@ class AcpHttpServer:
         route = header_session or params_session
         if route is not None:
             connection.known_sessions.add(route)
-        if _is_request(message) and (key := _id_key(message.get("id"))) is not None:
-            connection.pending_routes[key] = None if method == "session/load" else route
+        if _is_request(message) and (key := _id_key(message["id"])) is not None:
+            connection.pending_routes[key] = None if method in SESSION_REATTACH_METHODS else route
         return None
 
     @staticmethod
     def _route_client_response(
         connection: _Connection, message: JsonMessage, header_session: str | None
     ) -> str | None:
-        key = _id_key(message.get("id"))
+        key = _id_key(message["id"]) if "id" in message else None
         if key is None or key not in connection.client_response_routes:
             return None
         route = connection.client_response_routes[key]
