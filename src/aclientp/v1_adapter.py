@@ -42,8 +42,7 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
       ``agent_message_chunk`` text when no parent tool call references the child)
     - ``session_message`` and ``session_message_chunk``
     - ``cursor_update`` and ``session_rewound`` (a v1 client gets no cursors here, so
-      its ``session.cursors`` / ``session.rewind`` capabilities are not passed on and
-      it has nothing to rewind to)
+      its ``session.cursors`` capability is not passed on; rewind is v2-only)
     - ``compaction_summary_chunk`` (``compaction_update`` lifecycle transitions
       and ``notice`` updates are rendered as ``agent_message_chunk`` text)
     - ``prompt_suggestions_update`` (dropped unless the v1 client advertised

@@ -499,7 +499,7 @@ and claude-agent-acp) by commit; `refs` lists the upstream commits since each pi
 a compare link.
 
 The official Python SDK is pinned in `schema/references.toml` as well (last reviewed
-`cd8df6c`, 2026-12-15): `refs` lists its commits since, so check them for bug fixes
+`0ecac7f`, 2026-12-16): `refs` lists its commits since, so check them for bug fixes
 (transport, connection lifecycle, deserialization) when moving schema pins. Moving the
 pin with `refs --update python-sdk` records the next review.
 
@@ -517,6 +517,6 @@ upstream show up as drift.
 
 ## Status
 
-v1 follows `schema-v1.38.0`, v2 follows the draft `schema-v2.0.0-beta.7` (pinned in
+v1 follows `schema-v1.39.0`, v2 follows the draft `schema-v2.0.0-beta.8` (pinned in
 `schema/v1/VERSION` and `schema/v2/VERSION`). The v2 API is **unstable** and follows the
 draft as it changes.

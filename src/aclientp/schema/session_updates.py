@@ -679,7 +679,7 @@ class IdleStateUpdate(AnnotatedObject):
     usage: DefaultOnError[Usage | None] = None
     """Token usage for completed foreground work.
 
-    Removed upstream by #3129 (after ``schema-v1.38.0``): a subagent reports usage with
+    Removed upstream by #3129 (``schema-v1.39.0``): a subagent reports usage with
     ``token_usage`` updates on its own session. Still read here for agents that send it."""
 
 
@@ -812,25 +812,6 @@ class CursorUpdate(AnnotatedObject):
     """The methods that currently accept this cursor; a new cursor starts with none."""
 
 
-class SessionRewound(AnnotatedObject):
-    """**UNSTABLE**: The Agent rewound the session to a session cursor.
-
-    Sent for every rewind (requested with ``session/rewind``, where it precedes the
-    response, or started by the Agent), and only if the client advertised
-    ``session.rewind``. The client removes every entity after the cursor's position from
-    its copy of the session, and its own copy of every prompt after it. The rewind
-    invalidates the named cursor and every cursor after that position.
-    """
-
-    session_update: Literal["session_rewound"] = Field(default="session_rewound", init=False)
-
-    cursor_id: CursorId
-    """The cursor that names the rewind point: the history after its position is gone.
-
-    It need not advertise ``capabilities.rewind`` when the Agent started the rewind.
-    """
-
-
 SessionUpdate = Annotated[
     (
         UserMessageChunk
@@ -854,7 +835,6 @@ SessionUpdate = Annotated[
         | SessionMessage
         | SessionMessageChunk
         | CursorUpdate
-        | SessionRewound
         | TokenUsage
     ),
     Field(discriminator="session_update"),

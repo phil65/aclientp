@@ -38,7 +38,6 @@ AgentMethod = Literal[
     "session/options",
     "session/prompt",
     "session/resume",
-    "session/rewind",
     "session/set_config_option",
     "session/set_mode",
     "session/set_title",

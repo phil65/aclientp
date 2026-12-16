@@ -189,9 +189,10 @@ is absent), carries a ``SessionConfigValueId`` string.
 
 
 class InitialSessionConfigOption(AnnotatedObject):
-    """**UNSTABLE**: A config option value to apply when a session is set up.
+    """A config option value to apply when a session is set up.
 
-    Sent on ``session/new``, ``session/load``, ``session/resume`` and ``session/fork``.
+    Sent on ``session/new``, ``session/load``, ``session/resume`` and (**UNSTABLE**)
+    ``session/fork``.
     When ``type`` is ``"boolean"``, ``value`` is a bool, otherwise a value ID string.
     """
 
