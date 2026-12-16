@@ -515,19 +515,21 @@ async def test_sse_trailing_event_without_blank_line_is_delivered(suffix: str) -
         await conn.close()
 
 
-async def test_ended_session_sse_detaches_session_until_explicit_reattach() -> None:
-    """Closing a session SSE stream settles pending prompts and detaches only that session."""
-    from aclientp.schema import ResumeSessionRequest
+async def test_ended_session_sse_fails_pending_and_next_prompt_reopens() -> None:
+    """An ended session stream fails its in-flight prompt; the next prompt reopens it.
 
+    As in the TypeScript SDK: the session is not detached (python-sdk #226 is not followed),
+    and other sessions on the shared connection are not affected.
+    """
     server = FakeServer()
     session_2 = "sess-2"
     sessions_created = iter([SESSION, session_2])
     original_post = server._post
     prompt_started = asyncio.Event()
-    fail_reattach = True
+    hang_first_prompt = True
 
     async def custom_post(request: httpx2.Request) -> httpx2.Response:
-        nonlocal fail_reattach
+        nonlocal hang_first_prompt
         message = anyenv.load_json(request.content, return_type=dict)
         headers = {k.lower(): v for k, v in request.headers.items()}
         match message.get("method"):
@@ -540,33 +542,18 @@ async def test_ended_session_sse_detaches_session_until_explicit_reattach() -> N
                     "result": {"sessionId": sid},
                 })
                 return httpx2.Response(202)
-            case "session/prompt" if headers.get("acp-session-id") == SESSION and fail_reattach:
+            case "session/prompt" if hang_first_prompt:
+                hang_first_prompt = False
                 server.posts.append((headers, message))
                 prompt_started.set()
                 return httpx2.Response(202)
-            case "session/prompt" if headers.get("acp-session-id") == session_2:
+            case "session/prompt":
                 server.posts.append((headers, message))
-                await server._session_queue(session_2).put({
+                await server._session_queue(headers["acp-session-id"]).put({
                     "jsonrpc": "2.0",
                     "id": message["id"],
                     "result": {"stopReason": "end_turn"},
                 })
-                return httpx2.Response(202)
-            case "session/resume":
-                server.posts.append((headers, message))
-                if fail_reattach:
-                    fail_reattach = False
-                    await server.conn_queue.put({
-                        "jsonrpc": "2.0",
-                        "id": message["id"],
-                        "error": {"code": -32000, "message": "not ready"},
-                    })
-                else:
-                    await server.conn_queue.put({
-                        "jsonrpc": "2.0",
-                        "id": message["id"],
-                        "result": {},
-                    })
                 return httpx2.Response(202)
             case _:
                 return await original_post(request)
@@ -592,50 +579,39 @@ async def test_ended_session_sse_detaches_session_until_explicit_reattach() -> N
             with pytest.raises(RequestError, match="session stream closed"):
                 await in_flight
 
-            # Subsequent prompts on session 1 fail immediately without POSTing.
-            posts_before = len(server.posts)
-            with pytest.raises(RequestError, match="session stream closed"):
-                await conn.prompt(
-                    PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
-                )
-            assert len(server.posts) == posts_before
-
             # Other sessions on the shared connection keep working.
             res2 = await conn.prompt(
                 PromptRequest(session_id=session_2, prompt=[TextContentBlock(text="other")])
             )
             assert res2.stop_reason == "end_turn"
 
-            # A rejected session/resume keeps session 1 detached if pre-POST GET is unavailable.
-            with pytest.raises(RequestError, match="not ready"):
-                await conn.resume_session(
-                    ResumeSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
-                )
-
-            # Successful session/resume reattaches session 1 and prompts work again.
-            await conn.resume_session(
-                ResumeSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
-            )
+            # The next prompt on session 1 opens a fresh stream and succeeds.
             res1 = await conn.prompt(
-                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="3")])
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
             )
             assert res1.stop_reason == "end_turn"
+            assert server.streams.count(SESSION) == 2
         await conn.close()
 
 
-async def test_failed_reattach_keeps_session_detached_and_immediate_eof_fails_prompt() -> None:
-    """A rejected session/load keeps a detached session detached; immediate SSE EOF fails."""
+async def test_immediate_eof_fails_prompt_and_load_reply_survives_stream_end() -> None:
+    """A stream that ends right after opening fails the prompt instead of hanging.
+
+    ``session/load`` is answered on the connection stream, so a session stream ending while
+    it is in flight must not fail it.
+    """
     from aclientp.schema import LoadSessionRequest
 
     server = FakeServer()
     original_get = server._get
     original_post = server._post
-    session_mode = "immediate_eof"  # -> "rejected" -> "attached"
+    immediate_eof = True
+    load_posted = asyncio.Event()
+    release_load = asyncio.Event()
 
     def gated_get(request: httpx2.Request) -> httpx2.Response:
-        if request.headers.get("acp-session-id") != SESSION:
-            return original_get(request)
-        if session_mode == "immediate_eof":
+        if request.headers.get("acp-session-id") == SESSION and immediate_eof:
+            server.streams.append(SESSION)
 
             async def empty() -> Any:
                 if False:
@@ -644,22 +620,15 @@ async def test_failed_reattach_keeps_session_detached_and_immediate_eof_fails_pr
             return httpx2.Response(
                 200, headers={"Content-Type": "text/event-stream"}, content=empty()
             )
-        if session_mode == "rejected":
-            return httpx2.Response(404, text="Session not attached")
         return original_get(request)
 
     async def gated_post(request: httpx2.Request) -> httpx2.Response:
-        nonlocal session_mode
         message = anyenv.load_json(request.content, return_type=dict)
         if message.get("method") == "session/load":
-            if session_mode == "rejected":
-                await server.conn_queue.put({
-                    "jsonrpc": "2.0",
-                    "id": message["id"],
-                    "error": {"code": -32000, "message": "load refused"},
-                })
-            else:
-                await server.conn_queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            server.posts.append(({}, message))
+            load_posted.set()
+            await release_load.wait()
+            await server.conn_queue.put({"jsonrpc": "2.0", "id": message["id"], "result": {}})
             return httpx2.Response(202)
         return await original_post(request)
 
@@ -676,6 +645,7 @@ async def test_failed_reattach_keeps_session_detached_and_immediate_eof_fails_pr
             # Allow the immediate-EOF stream task to finish before prompting.
             await asyncio.sleep(0.05)
 
+            # The prompt reopens the stream, which ends at once: it fails without a POST.
             posts_before = len(server.posts)
             with pytest.raises(RequestError, match="session stream closed"):
                 await conn.prompt(
@@ -683,25 +653,21 @@ async def test_failed_reattach_keeps_session_detached_and_immediate_eof_fails_pr
                 )
             assert len(server.posts) == posts_before
 
-            session_mode = "rejected"
-            with pytest.raises(RequestError, match="load refused"):
-                await conn.load_session(
+            # The session stream ends while session/load is in flight: the load still succeeds.
+            immediate_eof = False
+            load = asyncio.create_task(
+                conn.load_session(
                     LoadSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
                 )
-            # Still detached after rejected load: prompt must not POST.
-            with pytest.raises(RequestError, match="Session stream rejected"):
-                await conn.prompt(
-                    PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
-                )
-            assert len(server.posts) == posts_before
-
-            # Once reattach succeeds, the session stream opens and prompts work.
-            session_mode = "attached"
-            await conn.load_session(
-                LoadSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
             )
+            await load_posted.wait()
+            await server._session_queue(SESSION).put(None)
+            await asyncio.sleep(0.05)
+            release_load.set()
+            await load
+
             res = await conn.prompt(
-                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="3")])
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="2")])
             )
             assert res.stop_reason == "end_turn"
         await conn.close()

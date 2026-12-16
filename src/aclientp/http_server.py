@@ -14,8 +14,8 @@ one endpoint:
 - ``DELETE`` ends the connection.
 
 Routing: a response goes where its request came from (the session named by the request,
-or the connection), except ``session/load`` and ``session/resume``, which are answered
-on the connection stream.
+or the connection), except ``session/load``, which is answered on the connection stream
+(as in the TypeScript SDK; ``session/resume`` is answered on its session's stream).
 Agent requests and notifications naming a session go to that session's stream, others to
 the connection's; the client's answers to agent requests must name the same session.
 
@@ -92,9 +92,6 @@ SESSION_SCOPED_METHODS = frozenset({
     "session/set_model",
 })
 """Client methods whose POST must carry ``Acp-Session-Id``."""
-
-SESSION_REATTACH_METHODS = frozenset({"session/load", "session/resume"})
-"""Session-scoped methods answered on the connection stream so clients can reattach."""
 
 type JsonMessage = dict[str, Any]
 type Route = str | None
@@ -631,7 +628,7 @@ class AcpHttpServer:
         if route is not None:
             connection.known_sessions.add(route)
         if _is_request(message) and (key := _id_key(message["id"])) is not None:
-            connection.pending_routes[key] = None if method in SESSION_REATTACH_METHODS else route
+            connection.pending_routes[key] = None if method == "session/load" else route
         return None
 
     @staticmethod

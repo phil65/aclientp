@@ -24,8 +24,11 @@ like stdio, so any connection (or a stdio relay) can use it unchanged.
 Failure handling follows the TypeScript SDK: HTTP 401, 403, 404 and 410, network errors
 and failed POSTs of notifications or responses close the transport. Any other HTTP error
 fails only the request, with a JSON-RPC error whose ``data`` is ``{status, body}``. HTTP 409
-or an ended session SSE stream marks a single session as detached: its in-flight and
-subsequent requests fail until ``session/load`` or ``session/resume`` reattaches it. ACP v1
+marks a single session as lost: its requests fail until ``session/load`` or
+``session/resume`` reattaches it. A session SSE stream that ends fails the requests waiting
+on it; the next message for that session reopens the stream (as in the TypeScript SDK; the
+python-sdk proposal to detach the session until an explicit reattach, its PR #226, is not
+followed). A JSON-RPC reply that arrived on SSE stands even if its POST then fails. ACP v1
 does not replay messages missed while a stream was down.
 """
 
@@ -63,6 +66,8 @@ CONNECTION_FAILURE_STATUSES = frozenset({401, 403, 404, 410})
 SESSION_CONFLICT_STATUS = 409
 """Status meaning a session is no longer attached to this connection."""
 SESSION_REATTACH_METHODS = frozenset({"session/load", "session/resume"})
+CONNECTION_ROUTED_METHODS = frozenset({"session/load"})
+"""Session-scoped requests the server answers on the connection stream (as the TS SDK)."""
 MAX_ERROR_BODY_CHARS = 8 * 1024
 
 INTERNAL_ERROR = -32603
@@ -142,8 +147,6 @@ class _HttpConnection:
         self.sessions: dict[str, _Session] = {}
         self.server_request_sessions: dict[str, str] = {}
         """Server-to-client request keys -> session, so responses carry the session header."""
-        self._pending_reattach: dict[str, str] = {}
-        """Request keys of in-flight session/load or session/resume -> session ID."""
         self._posting_requests: set[str] = set()
         """Keys of client requests whose POST is currently awaiting its HTTP response."""
         self._answered_during_post: set[str] = set()
@@ -159,12 +162,6 @@ class _HttpConnection:
                 self._answered_during_post.add(key)
             for session in self.sessions.values():
                 session.pending.discard(key)
-            reattached_session = self._pending_reattach.pop(key, None)
-            if reattached_session is not None and "error" not in message:
-                existing = self.sessions.get(reattached_session)
-                if existing is not None and existing.error is not None:
-                    del self.sessions[reattached_session]
-                await self._open_session(reattached_session)
         if (session_id := _result_session_id(message)) is not None:
             existing = self.sessions.get(session_id)
             if existing is not None and existing.error is not None:
@@ -287,12 +284,11 @@ class _HttpConnection:
                 session.error = f"Session stream failed: {exc}"
             finally:
                 session.open = False
-                if session.error is None:
-                    session.error = "ACP session stream closed"
                 session.ready.set()
-        # Stream ended: fail what was waiting on it; the session stays detached until an
-        # explicit session/load or session/resume reattaches it.
+        # Stream ended: fail what was waiting on it; the next message reopens it.
         pending, session.pending = session.pending, set()
+        if self.sessions.get(session_id) is session and session.error is None:
+            del self.sessions[session_id]
         for key in pending:
             await self._deliver_raw(
                 anyenv.dump_json({
@@ -337,27 +333,31 @@ class _HttpConnection:
             del self.sessions[session_id]
         await self._open_session(session_id)
         session = self.sessions.get(session_id)
-        key = _id_key(message["id"]) if "id" in message else None
-        if session is None or session.error is not None:
-            error = (
-                session.error
-                if session is not None and session.error is not None
-                else "ACP session stream closed"
-            )
+        if session is None:
+            # The stream ended right after it opened. A request would wait for a reply that
+            # can no longer arrive: fail it (the next message reopens the stream). A
+            # notification or a reattach does not need the stream and is posted anyway.
+            if _is_request(message) and not reattach:
+                await self._fail_request(message, "ACP session stream closed")
+                return False
+            return True
+        if session.error is not None:
             if not reattach:
-                await self._fail_or_close(message, error)
+                await self._fail_or_close(message, session.error)
                 return False
             # Pre-POST GET failed (e.g. session not yet attached on server or prior stream
-            # still closing): keep the session detached until the reattach succeeds, and
-            # still POST the reattach so the server can attach it.
-            if _is_request(message) and key is not None:
-                self._pending_reattach[key] = session_id
+            # still closing): drop the dead entry so a fresh stream can open after POST.
+            if self.sessions.get(session_id) is session:
+                del self.sessions[session_id]
             return True
-        if _is_request(message) and key is not None:
-            if reattach:
-                self._pending_reattach[key] = session_id
-            else:
-                session.pending.add(key)
+        key = _id_key(message["id"]) if "id" in message else None
+        # A reply on the connection stream must not fail when this session's stream ends.
+        if (
+            _is_request(message)
+            and key is not None
+            and message.get("method") not in CONNECTION_ROUTED_METHODS
+        ):
+            session.pending.add(key)
         return True
 
     async def _post(self, message: JsonMessage, connection_id: str, session_id: str | None) -> None:
