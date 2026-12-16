@@ -64,6 +64,38 @@ async def test_reporter_replace_replaces_message_and_clears_lists() -> None:
     assert last["locations"] == []
 
 
+async def test_reporter_preserves_state_when_update_is_rejected() -> None:
+    """A rejected progress update must not mutate stored state or duplicate on retry."""
+    from pydantic import ValidationError
+
+    from aclientp.schema import TextContentBlock
+
+    reporter, recorder = _reporter(status="in_progress")
+    await reporter.update(title="Step 1", message="ok", locations=["/a"])
+    before_updates = len(recorder.updates)
+
+    with pytest.raises(ValidationError):
+        await reporter.update(
+            title="Rejected",
+            status="completed",
+            message="should not stick",
+            locations=["/bad"],
+            content=[TextContentBlock(text="bare block")],  # type: ignore[list-item]
+        )
+
+    assert len(recorder.updates) == before_updates
+    assert reporter.title == "Step 1"
+    assert reporter.status == "in_progress"
+    assert [loc.path for loc in reporter.locations] == ["/a"]
+    assert reporter.content == ["ok"]
+
+    # Retrying with valid data appends once with no leftover entries from the failed call.
+    await reporter.update(title="Step 2", message="ok 2", locations=["/b"])
+    assert reporter.title == "Step 2"
+    assert [loc.path for loc in reporter.locations] == ["/a", "/b"]
+    assert reporter.content == ["ok", "ok 2"]
+
+
 def _permission_request(*kinds: str) -> RequestPermissionRequest:
     options = [
         PermissionOption(option_id=f"o-{kind}", name=kind, kind=kind)  # ty: ignore[invalid-argument-type]

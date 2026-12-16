@@ -68,6 +68,30 @@ async def test_tool_call_state_sends_the_tool_name() -> None:
     assert notification.update.title == "Read a.txt"
 
 
+async def test_tool_call_state_keeps_has_content_on_failure_and_allows_explicit_clear() -> None:
+    from pydantic import ValidationError
+
+    from aclientp.schema import ContentToolCallContent, TextContentBlock
+
+    recorder = _Recorder()
+    notifications = ACPNotifications(recorder, "s")  # ty: ignore[invalid-argument-type]
+    state = ToolCallState(notifications, "t1", "read_file", "Read a.txt", "read", {"path": "a.txt"})
+    await state.start()
+
+    with pytest.raises(ValidationError):
+        await state.update(content=[TextContentBlock(text="bare")])  # type: ignore[list-item]
+    assert state.has_content is False
+
+    await state.update(content=[ContentToolCallContent.text("hello")], locations=["/a"])
+    assert state.has_content is True
+
+    await state.update(content=[], locations=[])
+    assert state.has_content is False
+    last = recorder.updates[-1].update.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert last["content"] == []
+    assert last["locations"] == []
+
+
 async def test_agent_side_sends_json_values_in_any_typed_fields() -> None:
     """`raw_output` is `Any`: a datetime in it must be sent as JSON, not fail to encode."""
     writer, reader, peer = make_streams()

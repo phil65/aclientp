@@ -123,43 +123,44 @@ class ToolCallReporter:
         if not self._started:
             await self.start()
 
-        # Update stored state
-        if title is not None:
-            self.title = title
-        if status is not None:
-            self.status = status
-        if kind is not None:
-            self.kind = kind
-        if raw_output is not None:
-            self.raw_output = raw_output
+        # Compute the next state first so a rejected or failed update leaves self intact.
+        next_title = self.title if title is None else title
+        next_status = self.status if status is None else status
+        next_kind = self.kind if kind is None else kind
+        next_raw_output = self.raw_output if raw_output is None else raw_output
 
-        # Handle locations
         if locations is not None:
             normalized = [ToolCallLocation(path=i) if isinstance(i, str) else i for i in locations]
-            if replace:
-                self.locations = normalized
-            else:
-                self.locations.extend(normalized)
+            next_locations = normalized if replace else [*self.locations, *normalized]
+        else:
+            next_locations = list(self.locations)
 
-        # Handle content (strings will be converted by tool_call_progress)
+        # Strings will be converted by tool_call_progress
         added: list[ToolCallContent | str] = list(content or [])
         if message is not None:
             added.append(message)
         if replace and (content is not None or message is not None):
-            self.content = added
+            next_content = added
         else:
-            self.content.extend(added)
+            next_content = [*self.content, *added]
 
         await self._notifications.tool_call_progress(
             tool_call_id=self.tool_call_id,
-            status=self.status,
-            title=self.title,
-            kind=self.kind,
+            status=next_status,
+            title=next_title,
+            kind=next_kind,
             # The whole state: an emptied list must reach the client as `[]`.
-            locations=self.locations,
-            content=self.content,
-            raw_output=self.raw_output,
+            locations=next_locations,
+            content=next_content,
+            raw_output=next_raw_output,
         )
+
+        self.title = next_title
+        self.status = next_status
+        self.kind = next_kind
+        self.raw_output = next_raw_output
+        self.locations = next_locations
+        self.content = next_content
 
     async def complete(self, *, message: str | None = None, raw_output: Any | None = None) -> None:
         """Mark the tool call as completed.

@@ -110,9 +110,9 @@ class ToolCallState:
             raw_output: Update raw output data
 
         Note:
-            Only fields that are truthy (not None/empty) will be included
-            in the notification. This follows the ACP spec which states
-            that only changed fields need to be sent.
+            Only explicitly provided (non-None) fields are included in the notification,
+            following the ACP spec. Passing an explicit empty sequence ``[]`` for
+            ``content`` or ``locations`` clears that field on the client.
         """
         from aclientp.schema.tool_call import ToolCallLocation
 
@@ -126,10 +126,9 @@ class ToolCallState:
             kwargs["status"] = status
         if kind is not None:
             kwargs["kind"] = kind
-        if content:
+        if content is not None:
             kwargs["content"] = content
-            self._has_content = True
-        if locations:
+        if locations is not None:
             # Normalize string paths to ToolCallLocation
             kwargs["locations"] = [
                 ToolCallLocation(path=loc) if isinstance(loc, str) else loc for loc in locations
@@ -137,9 +136,11 @@ class ToolCallState:
         if raw_output is not None:
             kwargs["raw_output"] = raw_output
 
-        # Only send if there's something to update
+        # Only send if there's something to update; commit local state only after send succeeds.
         if kwargs:
             await self._notifications.tool_call_update(tool_call_id=self.tool_call_id, **kwargs)
+            if content is not None:
+                self._has_content = bool(content)
 
     async def complete(
         self,
