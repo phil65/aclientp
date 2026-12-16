@@ -96,6 +96,27 @@ async def test_reporter_preserves_state_when_update_is_rejected() -> None:
     assert reporter.content == ["ok", "ok 2"]
 
 
+async def test_reporter_concurrent_updates_are_not_lost() -> None:
+    """Updates whose sends overlap each build on the last committed state."""
+    import asyncio
+
+    reporter, recorder = _reporter(status="in_progress")
+    await reporter.start()
+    original = recorder.session_update
+
+    async def slow_session_update(params: Any) -> None:
+        await asyncio.sleep(0.01)
+        await original(params)
+
+    recorder.session_update = slow_session_update  # type: ignore[method-assign]
+    await asyncio.gather(reporter.update(message="one"), reporter.update(locations=["/a"]))
+    assert reporter.content == ["one"]
+    assert [loc.path for loc in reporter.locations] == ["/a"]
+    last = recorder.updates[-1].model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert [loc["path"] for loc in last["locations"]] == ["/a"]
+    assert len(last["content"]) == 1
+
+
 def _permission_request(*kinds: str) -> RequestPermissionRequest:
     options = [
         PermissionOption(option_id=f"o-{kind}", name=kind, kind=kind)  # ty: ignore[invalid-argument-type]

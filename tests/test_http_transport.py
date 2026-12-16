@@ -673,6 +673,53 @@ async def test_immediate_eof_fails_prompt_and_load_reply_survives_stream_end() -
         await conn.close()
 
 
+async def test_resume_without_a_session_stream_opens_it_after_the_post() -> None:
+    """``session/resume`` is answered on its session stream (as in the TypeScript SDK).
+
+    If the stream could not open before the POST (the server attaches the session only on
+    resume), the client opens it right after, and the buffered reply arrives.
+    """
+    from aclientp.schema import ResumeSessionRequest
+
+    attached = False
+    server = FakeServer()
+    original_get = server._get
+    original_post = server._post
+
+    def gated_get(request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("acp-session-id") == SESSION and not attached:
+            return httpx2.Response(404, text="Session not attached yet")
+        return original_get(request)
+
+    async def resume_post(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attached
+        message = anyenv.load_json(request.content, return_type=dict)
+        if message.get("method") == "session/resume":
+            attached = True
+            reply = {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+            await server._session_queue(SESSION).put(reply)
+            return httpx2.Response(202)
+        return await original_post(request)
+
+    server._get = gated_get  # type: ignore[method-assign]
+    server._post = resume_post  # type: ignore[method-assign]
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.resume_session(
+                ResumeSessionRequest(session_id=SESSION, cwd="/tmp", mcp_servers=[])
+            )
+            res = await conn.prompt(
+                PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="hello")])
+            )
+        assert res.stop_reason == "end_turn"
+        await conn.close()
+
+
 async def test_post_ack_error_after_sse_reply_preserves_connection() -> None:
     """If the SSE reply already arrived, a stalled/failed POST ack must not drop the transport."""
     server = FakeServer()

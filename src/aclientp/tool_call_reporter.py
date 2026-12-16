@@ -2,6 +2,8 @@
 
 from typing import TYPE_CHECKING, Any, Self
 
+import anyio
+
 from aclientp.schema.tool_call import ToolCallLocation
 
 
@@ -73,6 +75,8 @@ class ToolCallReporter:
         self.raw_output = raw_output
         self.name = name
         self._started = False
+        self._update_lock = anyio.Lock()
+        """Serializes updates: each computes its state from the last committed one."""
 
     async def start(self) -> None:
         """Send the initial tool_call notification.
@@ -120,47 +124,50 @@ class ToolCallReporter:
             content: Content blocks to add or replace
             replace: If True, replace all content/locations; if False, append
         """
-        if not self._started:
-            await self.start()
+        async with self._update_lock:
+            if not self._started:
+                await self.start()
 
-        # Compute the next state first so a rejected or failed update leaves self intact.
-        next_title = self.title if title is None else title
-        next_status = self.status if status is None else status
-        next_kind = self.kind if kind is None else kind
-        next_raw_output = self.raw_output if raw_output is None else raw_output
+            # Compute the next state first so a rejected or failed update leaves self intact.
+            next_title = self.title if title is None else title
+            next_status = self.status if status is None else status
+            next_kind = self.kind if kind is None else kind
+            next_raw_output = self.raw_output if raw_output is None else raw_output
 
-        if locations is not None:
-            normalized = [ToolCallLocation(path=i) if isinstance(i, str) else i for i in locations]
-            next_locations = normalized if replace else [*self.locations, *normalized]
-        else:
-            next_locations = list(self.locations)
+            if locations is not None:
+                normalized = [
+                    ToolCallLocation(path=i) if isinstance(i, str) else i for i in locations
+                ]
+                next_locations = normalized if replace else [*self.locations, *normalized]
+            else:
+                next_locations = list(self.locations)
 
-        # Strings will be converted by tool_call_progress
-        added: list[ToolCallContent | str] = list(content or [])
-        if message is not None:
-            added.append(message)
-        if replace and (content is not None or message is not None):
-            next_content = added
-        else:
-            next_content = [*self.content, *added]
+            # Strings will be converted by tool_call_progress
+            added: list[ToolCallContent | str] = list(content or [])
+            if message is not None:
+                added.append(message)
+            if replace and (content is not None or message is not None):
+                next_content = added
+            else:
+                next_content = [*self.content, *added]
 
-        await self._notifications.tool_call_progress(
-            tool_call_id=self.tool_call_id,
-            status=next_status,
-            title=next_title,
-            kind=next_kind,
-            # The whole state: an emptied list must reach the client as `[]`.
-            locations=next_locations,
-            content=next_content,
-            raw_output=next_raw_output,
-        )
+            await self._notifications.tool_call_progress(
+                tool_call_id=self.tool_call_id,
+                status=next_status,
+                title=next_title,
+                kind=next_kind,
+                # The whole state: an emptied list must reach the client as `[]`.
+                locations=next_locations,
+                content=next_content,
+                raw_output=next_raw_output,
+            )
 
-        self.title = next_title
-        self.status = next_status
-        self.kind = next_kind
-        self.raw_output = next_raw_output
-        self.locations = next_locations
-        self.content = next_content
+            self.title = next_title
+            self.status = next_status
+            self.kind = next_kind
+            self.raw_output = next_raw_output
+            self.locations = next_locations
+            self.content = next_content
 
     async def complete(self, *, message: str | None = None, raw_output: Any | None = None) -> None:
         """Mark the tool call as completed.

@@ -285,10 +285,12 @@ class _HttpConnection:
             finally:
                 session.open = False
                 session.ready.set()
-        # Stream ended: fail what was waiting on it; the next message reopens it.
+                # Ended cleanly: forget it at once, so no new request joins a dead stream
+                # while it closes; the next message reopens it.
+                if self.sessions.get(session_id) is session and session.error is None:
+                    del self.sessions[session_id]
+        # Stream ended: fail what was waiting on it.
         pending, session.pending = session.pending, set()
-        if self.sessions.get(session_id) is session and session.error is None:
-            del self.sessions[session_id]
         for key in pending:
             await self._deliver_raw(
                 anyenv.dump_json({
@@ -320,7 +322,34 @@ class _HttpConnection:
         session_id = self._session_for(message)
         if session_id is not None and not await self._attach(session_id, message):
             return
-        await self._post(message, self.connection_id, session_id)
+        posted = await self._post(message, self.connection_id, session_id)
+        if (
+            posted
+            and session_id is not None
+            and _is_request(message)
+            and message.get("method") in SESSION_REATTACH_METHODS
+        ):
+            await self._attach_after_reattach(session_id, message)
+
+    async def _attach_after_reattach(self, session_id: str, message: JsonMessage) -> None:
+        """Open the stream of a session reattached without one (its GET failed before the POST).
+
+        The server holds the session's messages until a stream attaches; the
+        ``session/resume`` reply is one of them, so it is tracked on the new stream.
+        """
+        if self.closed or session_id in self.sessions:
+            return
+        await self._open_session(session_id)
+        if message.get("method") in CONNECTION_ROUTED_METHODS:
+            return
+        session = self.sessions.get(session_id)
+        if session is None or session.error is not None:
+            error = session.error if session is not None else None
+            await self._fail_request(message, error or "ACP session stream closed")
+            return
+        key = _id_key(message["id"])
+        if key is not None:
+            session.pending.add(key)
 
     async def _attach(self, session_id: str, message: JsonMessage) -> bool:
         """Make sure the session's stream is open before posting (False: message failed)."""
@@ -360,7 +389,8 @@ class _HttpConnection:
             session.pending.add(key)
         return True
 
-    async def _post(self, message: JsonMessage, connection_id: str, session_id: str | None) -> None:
+    async def _post(self, message: JsonMessage, connection_id: str, session_id: str | None) -> bool:
+        """POST one message (False: it failed, and was answered or the transport closed)."""
         headers = {
             "Content-Type": JSON_MIME_TYPE,
             "Accept": f"{JSON_MIME_TYPE}, {EVENT_STREAM_MIME_TYPE}",
@@ -378,10 +408,10 @@ class _HttpConnection:
         except httpx2.HTTPError as exc:
             if key is not None and key in self._answered_during_post:
                 logger.warning("ACP POST acknowledgement failed after reply arrived: %s", exc)
-                return
+                return True
             logger.warning("ACP POST failed: %s", exc)
             await self.close_inbox()
-            return
+            return False
         finally:
             if key is not None:
                 self._posting_requests.discard(key)
@@ -390,22 +420,23 @@ class _HttpConnection:
             else:
                 answered = False
         if response.is_success:
-            return
+            return True
         if answered:
             logger.warning("ACP POST returned %s after reply already arrived", response.status_code)
-            return
+            return True
         body = response.text[:MAX_ERROR_BODY_CHARS]
         status = response.status_code
         if status in CONNECTION_FAILURE_STATUSES or not _is_request(message):
             logger.warning("ACP POST rejected (%s): %.200s", status, body)
             await self.close_inbox()
-            return
+            return False
         session = self.sessions.get(session_id) if session_id is not None else None
         if status == SESSION_CONFLICT_STATUS and session is not None:
             session.error = f"Session is no longer attached ({status}): {body[:200]}"
             session.cancel.cancel()
         data = {"status": status, "body": body}
         await self._fail_request(message, f"ACP request failed with HTTP {status}", data=data)
+        return False
 
     async def _initialize(self, message: JsonMessage) -> None:
         """POST ``initialize`` and open the connection stream.
