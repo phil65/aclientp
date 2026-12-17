@@ -2,31 +2,43 @@
 
 The ACP protocol includes a generic ``_meta`` (``field_meta``) extension point on
 most schema objects (via :class:`~aclientp.schema.base.AnnotatedObject`). Several
-implementations — notably ``claude-agent-acp``, ``codex-acp``, and Zed — have
-established conventions for what goes into these fields. None of these are part
-of the official ACP specification.
+implementations — notably ``claude-agent-acp``, ``codex-acp``, Zed, and
+Antigravity CLI (``agy acp``) — have established conventions for what goes into
+these fields. None of these are part of the official ACP specification.
 
 This module provides typed dictionaries documenting every known convention so
 that implementors can produce and consume them with type safety rather than
 relying on raw ``dict[str, Any]`` access. Keys that are not valid Python
-identifiers (``terminal-auth``, ``_claude/model``, …) use the functional
-``TypedDict`` syntax so the types match the wire format exactly.
+identifiers (``terminal-auth``, ``api-key``, ``_claude/model``, …) use the
+functional ``TypedDict`` syntax so the types match the wire format exactly.
 
 Sources (file paths only; line numbers change too often to be useful):
-    - ``@agentclientprotocol/claude-agent-acp`` v0.108.1, ACP v1 code path:
+    - ``@agentclientprotocol/claude-agent-acp`` v0.118.1:
       ``src/new-session-meta.ts``, ``src/tool-calls/renderer.ts``,
       ``src/tool-calls/client-capabilities.ts``, ``src/v1/acp-agent.ts``,
-      ``src/v1/steering.ts``, ``src/session-usage.ts``, ``src/prompt-suggestions.ts``,
-      ``src/client-system-prompt.ts``, ``src/providers.ts``
-    - ``@agentclientprotocol/codex-acp`` v2.7.0 (same terminal, quota, gateway and
-      steering conventions)
-    - Zed ``main`` at ``3c2118dd6`` (2026-11-18):
+      ``src/v1/steering.ts``, ``src/v2/outcome.ts``, ``src/session-usage.ts``,
+      ``src/prompt-suggestions.ts``, ``src/client-system-prompt.ts``,
+      ``src/providers.ts``, ``src/auth-status.ts``, ``src/session-read.ts``,
+      ``src/subagent-status.ts``, ``src/elicitation.ts``
+    - ``@agentclientprotocol/codex-acp`` v2.16.1:
+      ``src/CodexAuthMethod.ts``, ``src/AcpExtensions.ts``,
+      ``src/TokenCount.ts``, ``src/CodexAsyncQuestions.ts``,
+      ``src/tool-calls/ClientCapabilities.ts``, ``docs/authentication.md``,
+      ``docs/mcp-startup-await-timeout.md``, ``docs/session-read.md``,
+      ``docs/async-questions.md``
+    - Zed ``main`` at ``7de85334f`` (2026-12-16):
       ``crates/agent_servers/src/acp/v1.rs`` (client capabilities, display-only
-      terminals, terminal auth), ``crates/acp_thread/src/acp_thread.rs``
-      (``tool_name``, ``subagent_session_info``, ``command_category``)
+      terminals, terminal auth, parameterized model picker),
+      ``crates/acp_thread/src/acp_thread.rs`` (``tool_name``,
+      ``subagent_session_info``, ``command_category``)
+    - Antigravity CLI (``agy acp``) v1.5.32:
+      ``acp/schema`` (``AgentCapabilitiesMeta``, ``AntigravityCapabilitiesMeta``,
+      ``SessionMeta``, ``MCPServerMeta``), ``acp/messages`` (``ToolCallMeta``,
+      ``AutoReview``, ``UsageUpdateMeta``, ``Usage``), ``acp/auth`` (``TierInfo``)
 
 JetBrains AIR extensions (``_meta.jetbrains.air``) are documented in
-claude-agent-acp's ``docs/air-extensions.md`` and are not modelled here.
+claude-agent-acp's and codex-acp's ``docs/air-extensions.md`` and are not
+modelled here.
 """
 
 # No `from __future__ import annotations`: string annotations hide `NotRequired`
@@ -35,7 +47,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 
 # ---------------------------------------------------------------------------
-# Tool call / tool_call_update meta  (_meta on ToolCallStart / ToolCallProgress)
+# Tool call / tool_call_update / permission meta
 # ---------------------------------------------------------------------------
 
 
@@ -59,14 +71,15 @@ class ClaudeCodeToolMeta(TypedDict, total=False):
     toolName: str
     """The Claude Code tool name (e.g. ``Bash``, ``Edit``, ``Read``).
 
-    Also carried as the standard ACP ``name`` field on the initial ``tool_call``.
+    Also carried as the standard ACP ``name`` field on the initial ``tool_call``;
+    v2 clients receive it as ``name`` alone.
     """
 
     toolResponse: Any
     """Structured output from the tool execution.
 
-    JetBrains AIR clients only get its ``status`` / ``isAsync`` markers; the
-    tool output itself is in the tool call content.
+    JetBrains AIR and v2 clients only get its ``status`` / ``isAsync`` markers;
+    the tool output itself is in the tool call content.
     """
 
     parentToolUseId: str
@@ -86,6 +99,45 @@ class ClaudeCodeToolMeta(TypedDict, total=False):
 
     mcpServer: McpServerInfo
     """The MCP server of an ``mcp__*`` tool, on a permission request."""
+
+
+class AntigravityAutoReviewTrigger(TypedDict):
+    """Why Antigravity's auto-review escalated a tool call."""
+
+    type: str
+    """Trigger category."""
+
+    detail: NotRequired[str]
+    """Optional human-readable trigger detail."""
+
+
+class AntigravityAutoReview(TypedDict):
+    """Auto-review decision attached to tool calls and permission requests.
+
+    Produced by ``agy acp`` (``messages.AutoReview``) in ``auto`` and
+    ``accept-edits`` modes so clients can distinguish auto-approved tool calls
+    from escalated ones and inspect the escalation trigger.
+    """
+
+    decision: str
+    """Auto-review decision."""
+
+    mode: str
+    """Active session mode when the decision was made (e.g. ``auto``, ``accept-edits``)."""
+
+    trigger: NotRequired[AntigravityAutoReviewTrigger]
+    """Escalation trigger when the call was escalated for user approval."""
+
+
+class AntigravityToolCallMeta(TypedDict, total=False):
+    """Antigravity-specific metadata attached to tool calls and permission requests.
+
+    Produced by ``agy acp`` (``messages.AntigravityToolCallMeta``) on
+    ``tool_call``, ``tool_call_update``, and ``session/request_permission``.
+    """
+
+    autoReview: AntigravityAutoReview
+    """Auto-review decision and optional escalation trigger."""
 
 
 class TerminalInfoMeta(TypedDict):
@@ -135,10 +187,11 @@ class TerminalExitMeta(TypedDict):
 
 
 class ToolUpdateMeta(TypedDict, total=False):
-    """``_meta`` of ``tool_call`` and ``tool_call_update`` session updates.
+    """``_meta`` of ``tool_call``, ``tool_call_update``, and ``session/request_permission``.
 
     Defined as ``ToolUpdateMeta`` in claude-agent-acp's ``src/tool-calls/renderer.ts``;
-    the terminal keys match codex-acp's.
+    the terminal keys match codex-acp's, and ``antigravity`` matches ``agy acp``'s
+    ``messages.ToolCallMeta``.
 
     **Display-only terminal lifecycle** (shell tools, clients declaring
     ``terminal_output`` or ``terminal_output_delta``):
@@ -155,6 +208,9 @@ class ToolUpdateMeta(TypedDict, total=False):
 
     claudeCode: ClaudeCodeToolMeta
     """Claude Code-specific tool metadata."""
+
+    antigravity: AntigravityToolCallMeta
+    """Antigravity-specific tool metadata (``agy acp``)."""
 
     is_mcp_tool_call: Literal[True]
     """Set on MCP tool calls (claude-agent-acp)."""
@@ -230,6 +286,7 @@ ClientCapabilitiesMeta = TypedDict(
         "terminal_output_delta": bool,
         "terminal-auth": bool,
         "subagent-transcript": bool,
+        "parameterizedModelPicker": bool,
     },
     total=False,
 )
@@ -243,6 +300,8 @@ ClientCapabilitiesMeta = TypedDict(
 - ``terminal-auth``: the client can run terminal login methods. Legacy form of
   the standard ``clientCapabilities.auth.terminal``; Zed's v1 client sets both.
 - ``subagent-transcript``: the client wants subagent transcripts (claude-agent-acp).
+- ``parameterizedModelPicker``: the client renders a parameterized model picker
+  (Zed sets this for Cursor on ACP v1).
 """
 
 
@@ -251,11 +310,11 @@ class AuthCapabilitiesMeta(TypedDict, total=False):
 
     gateway: bool
     """The client supports the ``gateway`` auth method, which routes API calls
-    through a custom Anthropic-protocol endpoint (claude-agent-acp, codex-acp)."""
+    through a custom endpoint (claude-agent-acp, codex-acp)."""
 
 
 # ---------------------------------------------------------------------------
-# Auth method meta  (_meta on AuthMethod, initialize response)
+# Auth method and auth status meta
 # ---------------------------------------------------------------------------
 
 
@@ -287,6 +346,61 @@ itself for Gemini (``gemini /auth``).
 """
 
 
+class GatewayAuthMethodValue(TypedDict):
+    """``gateway`` entry of :class:`GatewayAuthMethodMeta`."""
+
+    protocol: str
+    """LLM wire protocol expected by the gateway (e.g. ``anthropic``, ``bedrock``, ``openai``)."""
+
+    restartRequired: NotRequired[str]
+    """Whether switching gateways requires restarting the agent (``codex-acp`` sets ``"false"``)."""
+
+
+class GatewayAuthMethodMeta(TypedDict):
+    """``_meta`` on a ``gateway`` / ``gateway-bedrock`` ``AuthMethod`` descriptor.
+
+    Advertised by claude-agent-acp (``protocol``: ``anthropic`` / ``bedrock``) and
+    codex-acp (``protocol``: ``openai``, ``restartRequired``: ``"false"``).
+    """
+
+    gateway: GatewayAuthMethodValue
+    """Gateway descriptor."""
+
+
+class ApiKeyAuthMethodValue(TypedDict):
+    """``api-key`` entry of :data:`ApiKeyAuthMethodMeta`."""
+
+    provider: str
+    """Provider the API key authenticates against (e.g. ``openai`` in codex-acp)."""
+
+
+ApiKeyAuthMethodMeta = TypedDict(
+    "ApiKeyAuthMethodMeta",
+    {"api-key": ApiKeyAuthMethodValue},
+)
+"""``_meta`` on an ``api-key`` ``AuthMethod`` descriptor (codex-acp)."""
+
+
+class ClaudeCodeAuthAccountMeta(TypedDict):
+    """``claudeCode`` entry of :class:`AuthAccountMeta`."""
+
+    kind: Literal["account", "api_key", "gateway", "external", "none"]
+    """Category of the credential the agent process uses."""
+
+    detail: NotRequired[str]
+    """Secondary detail (key source, gateway host, …); mirrors ``account.description``."""
+
+    plan: NotRequired[str]
+    """Vendor plan / license string, not normalized."""
+
+
+class AuthAccountMeta(TypedDict, total=False):
+    """``_meta`` on an ``AuthAccount`` in ``auth/status`` and ``auth/status_update``."""
+
+    claudeCode: ClaudeCodeAuthAccountMeta
+    """Claude Code credential details (claude-agent-acp)."""
+
+
 # ---------------------------------------------------------------------------
 # Initialize response meta
 # ---------------------------------------------------------------------------
@@ -299,11 +413,37 @@ class ClaudeCodeAgentCapabilitiesMeta(TypedDict, total=False):
     """The agent queues prompts sent while a turn is running."""
 
 
+class AntigravitySystemPromptCap(TypedDict):
+    """``systemPrompt`` entry of :class:`AntigravityCapabilitiesMeta`."""
+
+    append: bool
+    """Whether ``_meta.antigravity.systemPrompt.append`` is supported on session setup."""
+
+
+class AntigravityCapabilitiesMeta(TypedDict):
+    """``antigravity`` entry of :class:`AgentCapabilitiesMeta` (``agy acp``)."""
+
+    tier: bool
+    """Whether session responses include ``_meta.antigravity.tier``."""
+
+    systemPrompt: NotRequired[AntigravitySystemPromptCap]
+    """System prompt extension capabilities."""
+
+    autoReview: bool
+    """Whether tool calls and permission requests include ``_meta.antigravity.autoReview``."""
+
+    turnUsage: bool
+    """Whether ``usage_update`` notifications include ``_meta.antigravity.turnUsage``."""
+
+
 class AgentCapabilitiesMeta(TypedDict, total=False):
     """``_meta`` on ``InitializeResponse.agentCapabilities``."""
 
     claudeCode: ClaudeCodeAgentCapabilitiesMeta
     """Claude Code feature flags (claude-agent-acp)."""
+
+    antigravity: AntigravityCapabilitiesMeta
+    """Antigravity feature flags (``agy acp``)."""
 
     authStatus: dict[str, Any]
     """Present (and empty) when the agent pushes its identity via the
@@ -317,11 +457,34 @@ class SteeringSupport(TypedDict):
     """The agent accepts the ``_session/steering`` extension request."""
 
 
+class SessionReadFiltersSupport(TypedDict, total=False):
+    """``filters`` entry of :class:`SessionReadSupport`."""
+
+    subagents: dict[str, Any]
+    """Present (empty) when ``filters.subagents`` (``"full"`` / ``"status"``) is supported."""
+
+
+class SessionReadSupport(TypedDict):
+    """``sessionRead`` entry of :class:`InitializeResponseMeta`."""
+
+    supported: bool
+    """The agent accepts the ``_session/read`` extension request."""
+
+    subagents: NotRequired[dict[str, Any]]
+    """Present (empty) when lazy per-subagent reads (``subagentSessionId``) are supported."""
+
+    filters: NotRequired[SessionReadFiltersSupport]
+    """Filter keys accepted by ``_session/read`` (claude-agent-acp)."""
+
+
 class InitializeResponseMeta(TypedDict, total=False):
     """Top-level ``_meta`` on ``InitializeResponse`` (claude-agent-acp, codex-acp)."""
 
     steering: SteeringSupport
-    """Steering support."""
+    """Steering support (``_session/steering``)."""
+
+    sessionRead: SessionReadSupport
+    """Read-only session replay support (``_session/read``)."""
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +498,8 @@ class ClaudeCodeSessionOptions(TypedDict, total=False):
     Only JSON-serializable options are listed; options that take callbacks
     (``hooks``, ``canUseTool``, ``abortController``, ``stderr``, …) cannot be sent
     over ACP. Any other key is forwarded to the SDK as is. Types follow
-    ``@anthropic-ai/claude-agent-sdk`` 0.3.326, the version claude-agent-acp
-    v0.108.1 uses.
+    ``@anthropic-ai/claude-agent-sdk`` 0.3.347, the version claude-agent-acp
+    v0.118.1 uses.
 
     The adapter **ignores** ``cwd``, ``includePartialMessages``, ``permissionMode``,
     ``executable``, ``pathToClaudeCodeExecutable`` and ``sessionId``, and
@@ -399,7 +562,8 @@ class ClaudeCodeSessionOptions(TypedDict, total=False):
     """Which settings files Claude Code loads (adapter default: all three)."""
 
     promptSuggestions: bool
-    """Predict the next prompt after each turn (adapter default: ``True``)."""
+    """Predict the next prompt after each turn (enabled by default only for
+    clients that accept predictions via ``session.promptSuggestions`` or AIR)."""
 
     strictMcpConfig: bool
     """Only use the given MCP servers, ignoring configured ones."""
@@ -430,16 +594,61 @@ class ClaudeCodeNewSessionMeta(TypedDict, total=False):
     messages matching at least one filter."""
 
 
+class AntigravitySystemPromptMeta(TypedDict):
+    """``systemPrompt`` entry of :class:`AntigravityNewSessionMeta`."""
+
+    append: str
+    """Extra instructions appended to Antigravity's system prompt."""
+
+
+class AntigravityNewSessionMeta(TypedDict, total=False):
+    """Antigravity-specific session setup metadata (``agy acp``)."""
+
+    systemPrompt: AntigravitySystemPromptMeta
+    """Appends custom instructions to the session's system prompt."""
+
+    eagerMcpServers: list[str] | str
+    """MCP server name(s) whose tool schemas are loaded eagerly instead of lazily
+    through ``call_mcp_tool``."""
+
+    forceAllToolsEager: bool
+    """Load tool schemas eagerly for every client-configured MCP server."""
+
+
+class AntigravityMcpServerMeta(TypedDict, total=False):
+    """``antigravity`` entry of :class:`McpServerMeta` (``agy acp``)."""
+
+    forceAllToolsEager: bool
+    """Load this MCP server's tool schemas eagerly instead of lazily."""
+
+
+class McpServerMeta(TypedDict, total=False):
+    """``_meta`` on an ``MCPServerConfig`` passed in session setup (``agy acp``)."""
+
+    antigravity: AntigravityMcpServerMeta
+    """Antigravity-specific MCP server options."""
+
+
 class NewSessionMeta(TypedDict, total=False):
-    """``_meta`` on session setup requests to claude-agent-acp.
+    """``_meta`` on session setup requests.
 
     Applies to ``session/new``, ``session/load``, ``session/resume`` and
-    ``session/fork``. Defined as ``NewSessionMeta`` in ``src/new-session-meta.ts``; the legacy keys
-    are read in ``src/v1/acp-agent.ts``.
+    ``session/fork``. Defined as ``NewSessionMeta`` in claude-agent-acp's
+    ``src/new-session-meta.ts``; the legacy keys are read in
+    ``src/v1/acp-agent.ts`` and ``agy acp``'s ``schema.SessionMeta`` (which also
+    accepts snake_case ``additional_roots`` and ``disable_built_in_tools``).
     """
 
     claudeCode: ClaudeCodeNewSessionMeta
-    """Claude Code-specific session options."""
+    """Claude Code-specific session options (claude-agent-acp)."""
+
+    antigravity: AntigravityNewSessionMeta
+    """Antigravity-specific session options (``agy acp``)."""
+
+    mcpStartupAwaitTimeoutMs: int
+    """Wait up to this many milliseconds for requested MCP servers to reach a
+    terminal startup state on ``session/new``, ``session/resume``, and
+    ``session/fork`` (codex-acp; ignored on ``session/load``)."""
 
     additionalRoots: list[str]
     """Legacy: extra workspace roots. The standard ``additionalDirectories``
@@ -450,12 +659,39 @@ class NewSessionMeta(TypedDict, total=False):
     ``{"append": "..."}``. The standard ``systemPrompt`` field takes precedence."""
 
     disableBuiltInTools: bool
-    """Legacy shorthand for ``claudeCode.options.tools = []``. An explicit
-    ``tools`` option takes precedence."""
+    """Legacy shorthand for ``claudeCode.options.tools = []`` (also read by
+    ``agy acp``). An explicit ``tools`` option takes precedence."""
+
+
+class AntigravityTierInfo(TypedDict):
+    """Active Antigravity plan tier (``auth.TierInfo`` in ``agy acp``)."""
+
+    name: str
+    """Human-readable tier name (e.g. ``Google AI Ultra``)."""
+
+    id: str
+    """Tier identifier."""
+
+    upgradeUri: str
+    """URL for upgrading the plan tier."""
+
+
+class AntigravityNewSessionResponseMeta(TypedDict, total=False):
+    """``antigravity`` entry of :class:`NewSessionResponseMeta`."""
+
+    tier: AntigravityTierInfo
+    """Signed-in account's plan tier."""
+
+
+class NewSessionResponseMeta(TypedDict, total=False):
+    """``_meta`` on ``session/new`` (and load/resume/fork) responses."""
+
+    antigravity: AntigravityNewSessionResponseMeta
+    """Antigravity session response metadata (``agy acp``)."""
 
 
 # ---------------------------------------------------------------------------
-# Prompt and steering meta
+# Prompt, steering, and providers/set meta
 # ---------------------------------------------------------------------------
 
 
@@ -492,7 +728,10 @@ class TokenCount(TypedDict):
     """Cache reads."""
 
     cachedWriteTokens: NotRequired[int]
-    """Cache writes (claude-agent-acp only)."""
+    """Cache writes (claude-agent-acp)."""
+
+    cacheWriteInputTokens: NotRequired[int]
+    """Cache writes (codex-acp)."""
 
     outputTokens: int
     """Output tokens."""
@@ -522,10 +761,34 @@ class Quota(TypedDict):
 
 
 class PromptResponseMeta(TypedDict, total=False):
-    """``_meta`` on the ``session/prompt`` response."""
+    """``_meta`` on the ``session/prompt`` response (and v2 ``idle`` outcome)."""
 
     quota: Quota
     """Token usage of the turn."""
+
+
+class ClaudeCodeVertexProviderMeta(TypedDict):
+    """Vertex AI routing parameters for ``providers/set``."""
+
+    projectId: str
+    """Google Cloud project id."""
+
+    region: str
+    """Vertex AI region."""
+
+
+class ClaudeCodeSetProviderMeta(TypedDict, total=False):
+    """``claudeCode`` entry of :class:`SetProviderMeta`."""
+
+    vertex: ClaudeCodeVertexProviderMeta
+    """Required when ``providers/set`` is called with ``apiType == "vertex"``."""
+
+
+class SetProviderMeta(TypedDict, total=False):
+    """``_meta`` on ``providers/set`` requests (claude-agent-acp)."""
+
+    claudeCode: ClaudeCodeSetProviderMeta
+    """Claude Code-specific provider options."""
 
 
 # ---------------------------------------------------------------------------
@@ -547,11 +810,82 @@ class PromptSuggestionsValue(TypedDict):
     """Predicted prompts; empty to clear an earlier prediction."""
 
 
+class SubagentStatusEntry(TypedDict):
+    """One child subagent's status in a ``_session/read`` status read (claude-agent-acp)."""
+
+    sessionId: str
+    """Subagent session id."""
+
+    state: str | dict[str, Any]
+    """Current subagent state (e.g. ``{"state": "running"}`` or ``{"state": "idle", ...}``)."""
+
+    parentSessionId: NotRequired[str]
+    """Parent child session id; omitted for direct children of the root session."""
+
+    background: NotRequired[Literal[True]]
+    """Present and ``True`` when the subagent runs in the background."""
+
+    agentType: NotRequired[str]
+    """Subagent type name (e.g. ``Explore``, ``general-purpose``)."""
+
+    cwd: NotRequired[str]
+    """Working directory of the subagent (e.g. a worktree)."""
+
+    model: NotRequired[str]
+    """Model of the subagent's last assistant message."""
+
+    updatedAt: NotRequired[str]
+    """ISO 8601 timestamp of the subagent's last record."""
+
+    size: NotRequired[int]
+    """Transcript size in bytes; omitted when none exists yet."""
+
+
+class SessionReadSubagentsMeta(TypedDict):
+    """``sessionRead`` entry of :class:`SessionInfoUpdateMeta`."""
+
+    subagents: list[SubagentStatusEntry]
+    """Current status of every announced subagent (v1 status-read delivery;
+    v2 uses the ``_subagent_status`` custom update variant instead)."""
+
+
 class SessionInfoUpdateMeta(TypedDict, total=False):
     """``_meta`` on ``session_info_update`` notifications (claude-agent-acp)."""
 
     promptSuggestions: PromptSuggestionsValue
     """The prompt the agent expects the user to send next."""
+
+    sessionRead: SessionReadSubagentsMeta
+    """Subagent statuses delivered during a v1 ``_session/read`` status read."""
+
+
+class AntigravityTurnUsage(TypedDict):
+    """Per-turn token usage (``messages.Usage`` in ``agy acp``)."""
+
+    inputTokens: int
+    """Uncached input tokens."""
+
+    outputTokens: int
+    """Output tokens."""
+
+    cachedReadTokens: int
+    """Cache read tokens."""
+
+    cachedWriteTokens: int
+    """Cache write tokens."""
+
+    thoughtTokens: int
+    """Thinking / reasoning tokens."""
+
+    totalTokens: int
+    """Total tokens for the turn."""
+
+
+class AntigravityUsageUpdateMeta(TypedDict, total=False):
+    """``antigravity`` entry of :data:`UsageUpdateMeta` (``agy acp``)."""
+
+    turnUsage: AntigravityTurnUsage
+    """Per-turn token breakdown attached to ``usage_update``."""
 
 
 UsageUpdateMeta = TypedDict(
@@ -560,19 +894,58 @@ UsageUpdateMeta = TypedDict(
         "_claude/model": str,
         "_claude/rateLimit": dict[str, Any],
         "_claude/origin": dict[str, Any],
+        "antigravity": AntigravityUsageUpdateMeta,
     },
     total=False,
 )
-"""``_meta`` on ``usage_update`` notifications (claude-agent-acp).
+"""``_meta`` on ``usage_update`` notifications.
 
-- ``_claude/model``: model of the last assistant message.
-- ``_claude/rateLimit``: rate-limit info reported by the SDK.
-- ``_claude/origin``: origin of the turn's result message.
+- ``_claude/model``: model of the last assistant message (claude-agent-acp).
+- ``_claude/rateLimit``: rate-limit info reported by the SDK (claude-agent-acp).
+- ``_claude/origin``: origin of the turn's result message (claude-agent-acp).
+- ``antigravity``: per-turn token usage (``agy acp``, when
+  ``agentCapabilities._meta.antigravity.turnUsage`` is advertised).
 """
 
 
 # ---------------------------------------------------------------------------
-# Gateway authentication meta  (_meta on authenticate request)
+# Elicitation meta  (_meta on elicitation/create and EnumOption)
+# ---------------------------------------------------------------------------
+
+
+class CodexElicitationMeta(TypedDict, total=False):
+    """``codex`` entry of :class:`CreateElicitationMeta`."""
+
+    delivery: Literal["async"]
+    """Non-blocking question form from ``request_user_input_async``: Codex keeps
+    working while the form is open (codex-acp)."""
+
+
+class CreateElicitationMeta(TypedDict, total=False):
+    """``_meta`` on ``elicitation/create`` requests."""
+
+    codex: CodexElicitationMeta
+    """Codex-specific elicitation metadata (codex-acp)."""
+
+
+class ClaudeCodeAskOptionMeta(TypedDict):
+    """``_claude/askUserQuestionOption`` entry of :data:`ElicitationEnumOptionMeta`."""
+
+    preview: str
+    """Option preview (mockup, code snippet, or comparison) shown on focus."""
+
+
+ElicitationEnumOptionMeta = TypedDict(
+    "ElicitationEnumOptionMeta",
+    {"_claude/askUserQuestionOption": ClaudeCodeAskOptionMeta},
+    total=False,
+)
+"""``_meta`` on an ``EnumOption`` in a bridged ``AskUserQuestion`` form
+(claude-agent-acp)."""
+
+
+# ---------------------------------------------------------------------------
+# Authentication request meta  (_meta on authenticate / auth/login requests)
 # ---------------------------------------------------------------------------
 
 
@@ -585,14 +958,32 @@ class GatewayConfig(TypedDict):
     headers: dict[str, str]
     """Headers added to every API request."""
 
+    providerName: NotRequired[str]
+    """Optional display name for the gateway provider (codex-acp)."""
+
 
 class GatewayAuthMeta(TypedDict):
-    """``_meta`` on ``authenticate`` requests using the ``gateway`` method.
+    """``_meta`` on ``authenticate`` / ``auth/login`` requests using ``gateway``.
 
     Offered only to clients that declare :class:`AuthCapabilitiesMeta` ``gateway``.
-    The agent maps the config to environment variables that override the
-    default API endpoint.
+    The agent maps the config to environment variables or provider config that
+    override the default API endpoint.
     """
 
     gateway: GatewayConfig
     """Gateway routing configuration."""
+
+
+class ApiKeyAuthConfig(TypedDict):
+    """``api-key`` entry of :data:`ApiKeyAuthMeta`."""
+
+    apiKey: str
+    """API key passed inline instead of via environment variables."""
+
+
+ApiKeyAuthMeta = TypedDict(
+    "ApiKeyAuthMeta",
+    {"api-key": ApiKeyAuthConfig},
+    total=False,
+)
+"""``_meta`` on ``authenticate`` / ``auth/login`` requests using ``api-key`` (codex-acp)."""
