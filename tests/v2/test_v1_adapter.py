@@ -303,6 +303,20 @@ def test_initialize_coerces_legacy_date_string_and_missing_client_info() -> None
     }
 
 
+def test_initialize_version_zero_passes_through_for_v2_rejection() -> None:
+    bridge = _V1AdapterBridge()
+    req: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 0, "info": {"name": "v2-client", "version": "1.0"}},
+    }
+    raw = _encode(req)
+    to_agent, _ = bridge.handle_incoming(req, raw)
+    assert to_agent == [raw]
+    assert bridge.mode == "pending"
+
+
 def test_initialize_v2_client_switches_to_passthrough_on_success() -> None:
     bridge = _V1AdapterBridge()
     v2_req: dict[str, Any] = {
@@ -869,6 +883,28 @@ def test_set_mode_and_config_option_update_emits_current_mode_update() -> None:
     assert _decode(bridge.handle_outgoing(v2_set_resp, _encode(v2_set_resp))) == [
         {"jsonrpc": "2.0", "id": 41, "result": {}}
     ]
+
+    # session/set_mode for an unknown session still forwards to v2 so the agent
+    # answers -32002 (Resource not found) instead of the adapter returning -32601.
+    set_mode_unknown = {
+        "jsonrpc": "2.0",
+        "id": 410,
+        "method": "session/set_mode",
+        "params": {"sessionId": "never-created", "modeId": "plan"},
+    }
+    to_agent, to_client = bridge.handle_incoming(set_mode_unknown, _encode(set_mode_unknown))
+    assert to_client == []
+    assert _decode(to_agent)[0] == {
+        "jsonrpc": "2.0",
+        "id": 410,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": "never-created",
+            "configId": "agent_mode",
+            "type": "id",
+            "value": "plan",
+        },
+    }
 
     # session/set_config_option adds type: "id" for select, preserves type: "boolean"
     set_sel = {

@@ -1583,8 +1583,12 @@ class _V1AdapterBridge:
         if key is None or not isinstance(raw_params, dict):
             return [raw_frame]
         raw_version = raw_params.get("protocolVersion")
-        # Keep string versions >= 2 (e.g. "2") untouched so v2 rejects them as -32602.
-        if is_protocol_version(raw_version) and raw_version >= V2_PROTOCOL_VERSION:
+        # Keep string versions >= 2 (e.g. "2") untouched so v2 rejects them as -32602,
+        # and integer versions < 1 (e.g. 0) untouched so v2 rejects them as -32022
+        # instead of selecting v1 above the requested version (ACP-INIT-205).
+        if is_protocol_version(raw_version) and (
+            raw_version >= V2_PROTOCOL_VERSION or raw_version < V1_PROTOCOL_VERSION
+        ):
             self.in_flight[key] = _InFlightInitialize(is_v1=False)
             return [raw_frame]
         coerced = coerce_protocol_version(raw_version)
@@ -1678,6 +1682,11 @@ class _V1AdapterBridge:
         mode_id = params.get("modeId")
         session = self.sessions.get(session_id)
         mode_config_id = session.mode_config_id if session is not None else None
+        if mode_config_id is None and session is None:
+            mode_config_id = next(
+                (s.mode_config_id for s in self.sessions.values() if s.mode_config_id is not None),
+                None,
+            )
         if mode_config_id is None:
             err_frame = encode_frame({
                 "jsonrpc": "2.0",

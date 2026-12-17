@@ -7,7 +7,7 @@ options (``category: "mode"`` / ``"model"``).
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
-from pydantic import MISSING, Discriminator, Field, Tag
+from pydantic import MISSING, Discriminator, Field, StrictBool, Tag
 
 from aclientp.schema.lenient import DefaultOnError, SkipInvalidItems  # noqa: TC001
 from aclientp.schema.v2.base import OTHER_TAG, AnnotatedObject, Unknown, open_discriminator
@@ -137,7 +137,7 @@ class InitialConfigOptionBoolean(_InitialConfigOptionBase):
 
     type: Literal["boolean"] = Field(default="boolean", init=False)
 
-    value: bool
+    value: StrictBool
     """The value to set."""
 
 
@@ -186,7 +186,7 @@ class SetConfigOptionBooleanRequest(_SetConfigOptionBase):
 
     type: Literal["boolean"] = Field(default="boolean", init=False)
 
-    value: bool
+    value: StrictBool
     """The value to set."""
 
 

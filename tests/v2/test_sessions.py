@@ -150,3 +150,16 @@ def test_null_setup_lists_read_as_empty() -> None:
         assert model.model_validate({"cwd": "/w", **extra}).config_options is MISSING
     options = SessionOptionsRequest.model_validate({"cwd": "/w", "additionalDirectories": None})
     assert list(options.additional_directories) == []
+
+
+def test_boolean_config_option_values_reject_strings() -> None:
+    with pytest.raises(ValidationError):
+        NewSessionRequest.model_validate({
+            "cwd": "/w",
+            "configOptions": [{"configId": "x", "type": "boolean", "value": "yes"}],
+        })
+    ok = NewSessionRequest.model_validate({
+        "cwd": "/w",
+        "configOptions": [{"configId": "x", "type": "boolean", "value": True}],
+    })
+    assert len(list(ok.config_options)) == 1

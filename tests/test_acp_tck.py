@@ -26,7 +26,7 @@ from tests.tck_agent import CANCEL_MARKER, V1TckAgent, V2TckAgent
 
 
 RUN_TCK = bool(os.environ.get("ACP_TCK"))
-TCK_REF = os.environ.get("ACP_TCK_REF", "v0.5.0")
+TCK_REF = os.environ.get("ACP_TCK_REF", "v0.6.0")
 AGENT_SCRIPT = Path(__file__).with_name("tck_agent.py")
 
 pytestmark = [
