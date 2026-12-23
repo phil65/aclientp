@@ -67,7 +67,9 @@ dev = [
   # Only add below (Copier)
   "pytest-asyncio",
   "pytest-cov",
+  "pytest-cov",
   "pytest-timeout",
+  "pytest-xdist",  # CI runs the tests in parallel (-n auto)
 ]
 benchmark = ["pyinstrument"]
 docs = [
@@ -76,7 +78,6 @@ docs = [
   # Only add below (Copier)
 ]
 lint = [
-  # Not pinned (unlike the template): always the newest versions.
   "ruff",
   "ty",
   # Only add below (Copier)
