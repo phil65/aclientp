@@ -304,6 +304,63 @@ async def test_failed_initialize_json_rpc_error_can_be_retried() -> None:
         await conn.close()
 
 
+async def test_rejected_initialize_with_connection_id_is_retried_on_that_connection() -> None:
+    """A server may keep the connection of a rejected ``initialize`` (TypeScript SDK 2.16)."""
+    server = FakeServer()
+    initialize_ids: list[str | None] = []
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            message = anyenv.load_json(request.content, return_type=dict)
+            if message.get("method") == "initialize":
+                initialize_ids.append(request.headers.get("acp-connection-id"))
+                reply = {"jsonrpc": "2.0", "id": message["id"]}
+                if len(initialize_ids) == 1:
+                    body = reply | {"error": {"code": -32602, "message": "Invalid params"}}
+                    return httpx2.Response(
+                        200, json=body, headers={"Acp-Connection-Id": CONNECTION}
+                    )
+                await server.conn_queue.put(reply | {"result": {"protocolVersion": 1}})
+                return httpx2.Response(202)
+        return await server.handle(request)
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            with pytest.raises(RequestError) as exc_info:
+                await conn.initialize(InitializeRequest(protocol_version=1))
+            assert exc_info.value.code == -32602
+            init = await conn.initialize(InitializeRequest(protocol_version=1))
+        assert init.protocol_version == 1
+        await conn.close()
+    assert initialize_ids == [None, CONNECTION]
+    assert server.deleted
+
+
+async def test_rejected_initialize_stays_the_answer_when_the_stream_fails() -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(404)
+        message = anyenv.load_json(request.content, return_type=dict)
+        error = {"code": -32602, "message": "Invalid params"}
+        body = {"jsonrpc": "2.0", "id": message["id"], "error": error}
+        return httpx2.Response(200, json=body, headers={"Acp-Connection-Id": CONNECTION})
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            with pytest.raises(RequestError) as exc_info:
+                await conn.initialize(InitializeRequest(protocol_version=1))
+        assert exc_info.value.code == -32602
+        await conn.close()
+
+
 async def test_batch_array_yields_invalid_request_and_keeps_transport_open() -> None:
     server = FakeServer()
     async with (

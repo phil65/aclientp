@@ -228,7 +228,7 @@ class SessionOptionsRequest(Request):
 class SetSessionTitleRequest(Request):
     """**UNSTABLE**: Request parameters for renaming a session.
 
-    Only available if the Agent supports the ``session.title`` capability.
+    Only available if the Agent supports the ``sessionCapabilities.title`` capability.
     """
 
     session_id: str

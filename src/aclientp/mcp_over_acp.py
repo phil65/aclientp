@@ -506,6 +506,12 @@ class McpOverAcpProvider:
 
     Several servers can be registered on one connection; requests are dispatched by
     ``serverId``.
+
+    If a server's tools depend on the session, register it once per session (the handler
+    can be the same): agents often send ``server/discover`` and ``tools/list`` during
+    session setup without a ``sessionId``, and can cache the tool list per ``serverId``.
+    A child session can inherit its parent's servers and then uses the same ``serverId``,
+    so check the ``sessionId`` of each ``tools/call`` to limit what a child can do.
     """
 
     def __init__(self) -> None:

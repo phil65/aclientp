@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
+  model changes.
+- Streamable HTTP client: when a server rejects `initialize` but keeps the connection
+  (`Acp-Connection-Id` on the error, as the TypeScript SDK 2.16 server does), a repeated
+  `initialize` is sent on that connection, and closing ends it. Before, the retry opened a
+  second connection and the first one stayed open on the server.
 - Schema sync to `schema-v1.39.0` and `schema-v2.0.0-beta.8`:
   - **Breaking**: session rewind is v2-only (upstream #3138: a v1 client cannot tell
     rewind positions apart, because a v1 agent may omit live user messages). Gone from

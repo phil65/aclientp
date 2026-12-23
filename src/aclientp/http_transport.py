@@ -441,8 +441,9 @@ class _HttpConnection:
     async def _initialize(self, message: JsonMessage) -> None:
         """POST ``initialize`` and open the connection stream.
 
-        A failure answers ``initialize`` with a JSON-RPC error (so clients can show why) and
-        closes the transport.
+        A rejection by the agent is delivered as is and leaves the transport open, so
+        ``initialize`` can be sent again. Any other failure answers ``initialize`` with a
+        JSON-RPC error (so clients can show why) and closes the transport.
         """
         headers = {
             "Content-Type": JSON_MIME_TYPE,
@@ -468,22 +469,29 @@ class _HttpConnection:
         if problem is not None or not isinstance(payload, dict):
             await self._fail_connection(message, f"ACP initialize response was {problem}")
             return
-        if "error" in payload:
-            # Server rejected initialize with a JSON-RPC error and created no connection;
-            # deliver the error verbatim and keep the transport open so initialize can be retried.
-            await self._deliver(payload)
-            return
+        rejected = "error" in payload
         connection_id = response.headers.get(HEADER_CONNECTION_ID)
         if not connection_id:
-            await self._fail_connection(
-                message, "ACP initialize response missing Acp-Connection-Id"
-            )
+            if rejected:
+                # No connection was created: the next `initialize` creates one.
+                await self._deliver(payload)
+            else:
+                await self._fail_connection(
+                    message, "ACP initialize response missing Acp-Connection-Id"
+                )
             return
+        # A server may keep the connection of a rejected `initialize`; a repeated one is
+        # then sent on it and answered on its stream (as in the TypeScript SDK).
         self.connection_id = connection_id
         try:
             await self.task_group.start(self._connection_stream)
         except HttpTransportError as exc:
-            await self._fail_connection(message, str(exc))
+            if rejected:
+                logger.warning("%s", exc)
+                await self._deliver(payload)
+                await self.close_inbox()
+            else:
+                await self._fail_connection(message, str(exc))
             return
         await self._deliver(payload)
 
