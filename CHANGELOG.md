@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `v1_adapter`: a v1 client sees the user messages of others: of another client on the same
+  session, or inserted by the agent. Before, every live `user_message` was dropped; now only
+  the echo of the client's own prompts is (told by the `messageId` of the prompt's response).
+- `v1_adapter`: a prompt that waits behind another turn is no longer answered with the end of
+  that turn, and one steered into a turn that ends before the prompt's response is answered
+  (it hung).
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
 - Streamable HTTP client: when a server rejects `initialize` but keeps the connection

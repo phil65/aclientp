@@ -3018,7 +3018,7 @@ async def test_e2e_routed_v2_agent_delivers_v1_diff_notices_compaction_and_subag
         await routed.close()
 
 
-# --- user messages: only a session/load replay carries them to v1 ------------------
+# --- user messages: a v1 client shows its own prompts itself ------------------------
 
 
 def _user_message(session_id: str, text: str, message_id: str) -> dict[str, Any]:
@@ -3036,13 +3036,47 @@ def _user_message(session_id: str, text: str, message_id: str) -> dict[str, Any]
     }
 
 
-def test_live_user_message_echo_is_dropped_but_load_replay_keeps_it() -> None:
-    """A v2 agent echoes each inserted prompt; v1 clients show their own prompts."""
+def _send_prompt(bridge: _V1AdapterBridge, req_id: int, text: str) -> None:
+    msg = _v1_prompt(req_id, text)
+    bridge.handle_incoming(msg, _encode(msg))
+
+
+def _ack(bridge: _V1AdapterBridge, req_id: int, message_id: str) -> list[dict[str, Any]]:
+    msg = {"jsonrpc": "2.0", "id": req_id, "result": {"messageId": message_id}}
+    return _decode(bridge.handle_outgoing(msg, _encode(msg)))
+
+
+def _out(bridge: _V1AdapterBridge, msg: dict[str, Any]) -> list[dict[str, Any]]:
+    return _decode(bridge.handle_outgoing(msg, _encode(msg)))
+
+
+def _update(kind: str, **fields: Any) -> dict[str, Any]:
+    params = {"sessionId": "s1", "update": {"sessionUpdate": kind, **fields}}
+    return {"jsonrpc": "2.0", "method": "session/update", "params": params}
+
+
+def _chunk(kind: str, text: str, message_id: str) -> dict[str, Any]:
+    return _update(kind, messageId=message_id, content={"type": "text", "text": text})
+
+
+def _texts(frames: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    updates = [frame["params"]["update"] for frame in frames]
+    return [(u["sessionUpdate"], u["content"]["text"]) for u in updates]
+
+
+def _v1_bridge() -> _V1AdapterBridge:
     bridge = _V1AdapterBridge()
     _init_v1_bridge(bridge)
+    return bridge
 
-    live = _user_message("s1", "my prompt", "m1")
-    assert bridge.handle_outgoing(live, _encode(live)) == []
+
+def test_the_echo_of_an_own_prompt_is_dropped_but_a_load_replay_keeps_it() -> None:
+    """A v2 agent echoes each inserted prompt; v1 clients show their own prompts."""
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 49, "my prompt")
+    assert _out(bridge, _user_message("s1", "my prompt", "m1")) == []
+    assert _ack(bridge, 49, "m1") == []
+    assert _out(bridge, _user_message("s1", "my prompt", "m1")) == []  # Sent again
 
     load = {
         "jsonrpc": "2.0",
@@ -3052,20 +3086,15 @@ def test_live_user_message_echo_is_dropped_but_load_replay_keeps_it() -> None:
     }
     to_agent, _ = bridge.handle_incoming(load, _encode(load))
     assert _decode(to_agent)[0]["method"] == "session/resume"
-    replayed = _user_message("s1", "earlier prompt", "m0")
-    frames = _decode(bridge.handle_outgoing(replayed, _encode(replayed)))
-    assert frames[0]["params"]["update"]["sessionUpdate"] == "user_message_chunk"
-    assert frames[0]["params"]["update"]["content"]["text"] == "earlier prompt"
-
-    response = {"jsonrpc": "2.0", "id": 50, "result": {}}
-    bridge.handle_outgoing(response, _encode(response))
-    after = _user_message("s1", "next prompt", "m2")
-    assert bridge.handle_outgoing(after, _encode(after)) == []
+    replayed = _out(bridge, _user_message("s1", "my prompt", "m1"))
+    assert _texts(replayed) == [("user_message_chunk", "my prompt")]
+    _out(bridge, {"jsonrpc": "2.0", "id": 50, "result": {}})
+    _send_prompt(bridge, 51, "next prompt")
+    assert _out(bridge, _user_message("s1", "next prompt", "m2")) == []
 
 
-def test_failed_load_ends_the_replay_window() -> None:
-    bridge = _V1AdapterBridge()
-    _init_v1_bridge(bridge)
+def test_a_failed_load_ends_the_replay_window() -> None:
+    bridge = _v1_bridge()
     load = {
         "jsonrpc": "2.0",
         "id": 51,
@@ -3073,11 +3102,243 @@ def test_failed_load_ends_the_replay_window() -> None:
         "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
     }
     bridge.handle_incoming(load, _encode(load))
-    error = {"jsonrpc": "2.0", "id": 51, "error": {"code": -32002, "message": "not found"}}
-    bridge.handle_outgoing(error, _encode(error))
+    _out(bridge, {"jsonrpc": "2.0", "id": 51, "error": {"code": -32002, "message": "not found"}})
+    _send_prompt(bridge, 52, "my prompt")
+    assert _out(bridge, _user_message("s1", "my prompt", "m1")) == []
 
-    live = _user_message("s1", "my prompt", "m1")
-    assert bridge.handle_outgoing(live, _encode(live)) == []
+
+def test_user_messages_of_others_reach_the_client() -> None:
+    bridge = _v1_bridge()
+    shown = _out(bridge, _user_message("s1", "from another client", "m1"))
+    assert _texts(shown) == [("user_message_chunk", "from another client")]
+    assert shown[0]["params"]["update"]["messageId"] == "m1"
+    chunks = [_out(bridge, _chunk("user_message_chunk", t, "m2")) for t in ("one ", "two")]
+    assert [_texts(c) for c in chunks] == [
+        [("user_message_chunk", "one ")],
+        [("user_message_chunk", "two")],
+    ]
+
+
+def test_an_echo_after_the_response_is_dropped() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "hi")
+    _ack(bridge, 60, "m1")
+    assert _out(bridge, _user_message("s1", "rewritten", "m1")) == []
+
+
+def test_an_echo_in_chunks_is_dropped() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "hello there")
+    for part in ("hello ", "there"):
+        assert _out(bridge, _chunk("user_message_chunk", part, "m1")) == []
+    assert _ack(bridge, 60, "m1") == []
+
+
+def test_a_message_of_another_client_shows_while_an_own_prompt_is_queued() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "theirs", "m1")) == []  # Maybe a rewritten "mine"
+    assert _out(bridge, _state("running")) == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "answer", "a1"))
+    assert _texts(frames) == [("user_message_chunk", "theirs"), ("agent_message_chunk", "answer")]
+    assert _out(bridge, _state("idle", stopReason="end_turn")) == []
+    assert _out(bridge, _user_message("s1", "mine", "m2")) == []
+    assert _ack(bridge, 60, "m2") == []
+
+
+def test_the_response_settles_whose_the_message_before_was() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "theirs", "m1")) == []
+    assert _out(bridge, _user_message("s1", "mine", "m2")) == []
+    assert _texts(_ack(bridge, 60, "m2")) == [("user_message_chunk", "theirs")]
+
+
+def test_a_prompt_the_agent_rewrote_is_recognized_by_its_response() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "/fix")
+    assert _out(bridge, _user_message("s1", "Fix the bug", "m1")) == []
+    assert _out(bridge, _state("running")) == []
+    assert _ack(bridge, 60, "m1") == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert _texts(frames) == [("agent_message_chunk", "ok")]
+
+
+def test_a_cancelled_prompt_releases_the_message_held_back_for_it() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "theirs", "m1")) == []
+    error = {"jsonrpc": "2.0", "id": 60, "error": {"code": -32800, "message": "cancelled"}}
+    shown, answer = _out(bridge, error)
+    assert _texts([shown]) == [("user_message_chunk", "theirs")]
+    assert answer["result"] == {"stopReason": "cancelled"}
+
+
+def test_the_same_text_from_two_clients_shows_once() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "go")
+    assert _out(bridge, _user_message("s1", "go", "theirs")) == []
+    assert _out(bridge, _state("running")) == []
+    _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert _out(bridge, _state("idle", stopReason="end_turn")) == []
+    assert _out(bridge, _user_message("s1", "go", "mine")) == []
+    [shown] = _ack(bridge, 60, "mine")  # And the prompt is not answered with their turn's end
+    assert shown["params"]["update"]["messageId"] == "theirs"
+    assert _out(bridge, _state("running")) == []
+    [answer] = _out(bridge, _state("idle", stopReason="end_turn"))
+    assert answer == {"jsonrpc": "2.0", "id": 60, "result": {"stopReason": "end_turn"}}
+
+
+@pytest.mark.parametrize("text", ["/fix", "Fix the bug"])
+def test_a_queued_prompt_is_not_answered_with_the_end_of_the_turn_before(text: str) -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, text)
+    _out(bridge, _state("running"))
+    _out(bridge, _state("idle", stopReason="end_turn"))
+    assert _out(bridge, _user_message("s1", "Fix the bug", "m1")) == []
+    assert _ack(bridge, 60, "m1") == []
+    _out(bridge, _state("running"))
+    assert [f["id"] for f in _out(bridge, _state("idle", stopReason="end_turn"))] == [60]
+
+
+def test_a_steer_acknowledged_after_the_turn_it_went_into_is_answered() -> None:
+    bridge = _v1_bridge()
+    _out(bridge, _state("running"))
+    _send_prompt(bridge, 60, "steer")
+    assert _out(bridge, _user_message("s1", "steer", "m1")) == []
+    assert _out(bridge, _state("idle", stopReason="end_turn")) == []
+    answer = {"jsonrpc": "2.0", "id": 60, "result": {"stopReason": "end_turn"}}
+    assert _ack(bridge, 60, "m1") == [answer]
+
+
+def test_a_message_that_starts_like_the_own_prompt_is_not_lost() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "Please fix the bug")
+    for part in ("Please ", "delete the cache"):
+        assert _out(bridge, _chunk("user_message_chunk", part, "m1")) == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert "".join(text for kind, text in _texts(frames) if kind == "user_message_chunk") == (
+        "Please delete the cache"
+    )
+    assert _out(bridge, _user_message("s1", "Please fix the bug", "m2")) == []
+
+
+def test_an_own_echo_waits_for_its_response_past_agent_output() -> None:
+    """A steer: the running turn may say something between the echo and the response."""
+    bridge = _v1_bridge()
+    _out(bridge, _state("running"))
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _update("user_message", messageId="m1")) == []  # Content follows
+    assert _out(bridge, _user_message("s1", "mine", "m1")) == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert _texts(frames) == [("agent_message_chunk", "ok")]
+    assert _ack(bridge, 60, "m1") == []
+
+
+def test_other_images_are_not_the_own_prompt() -> None:
+    bridge = _v1_bridge()
+    image = {"type": "image", "mimeType": "image/png", "data": "bWluZQ=="}
+    msg = _v1_prompt(60, "")
+    msg["params"]["prompt"] = [image]
+    bridge.handle_incoming(msg, _encode(msg))
+    other = _update("user_message", messageId="m1", content=[{**image, "data": "dGhlaXJz"}])
+    assert _out(bridge, other) == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert [f["params"]["update"]["sessionUpdate"] for f in frames] == [
+        "user_message_chunk",
+        "agent_message_chunk",
+    ]
+
+
+def test_a_message_held_back_past_several_updates_is_sent_once() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    _send_prompt(bridge, 61, "mine too")
+    assert _out(bridge, _update("user_message", messageId="m1", content=[])) == []
+    assert _out(bridge, _chunk("user_message_chunk", "theirs", "m1")) == []
+    frames = _out(bridge, _chunk("agent_message_chunk", "ok", "a1"))
+    assert _texts(frames) == [("user_message_chunk", "theirs"), ("agent_message_chunk", "ok")]
+
+
+def test_the_own_echo_before_the_same_text_of_another_client_is_not_shown() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "go")
+    for mid in ("mine", "theirs"):
+        assert _out(bridge, _user_message("s1", "go", mid)) == []
+    assert len(_out(bridge, _chunk("agent_message_chunk", "ok", "a1"))) == 1
+    [shown] = _ack(bridge, 60, "mine")
+    assert shown["params"]["update"]["messageId"] == "theirs"
+
+
+def test_a_rewritten_prompt_is_not_shown_for_updates_that_are_no_output() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "/fix")
+    assert _out(bridge, _user_message("s1", "Fix the bug", "m1")) == []
+    info = _out(bridge, _update("session_info_update", title="Fix"))
+    assert [f["params"]["update"]["sessionUpdate"] for f in info] == ["session_info_update"]
+    _out(bridge, _state("running"))
+    assert _out(bridge, _state("idle", stopReason="end_turn")) == []
+    assert _out(bridge, _user_message("s1", "Fix the bug", "m1")) == []  # Sent again
+    answer = {"jsonrpc": "2.0", "id": 60, "result": {"stopReason": "end_turn"}}
+    assert _ack(bridge, 60, "m1") == [answer]
+
+
+def test_a_child_sessions_idle_releases_nothing() -> None:
+    bridge = _v1_bridge()
+    child = _update("subagent_update", sessionId="sub1", title="Sub", state="running")
+    _out(bridge, child)
+    _send_prompt(bridge, 60, "/fix")
+    assert _out(bridge, _user_message("s1", "Fix the bug", "m1")) == []
+    idle = _state("idle")
+    idle["params"]["sessionId"] = "sub1"
+    assert _out(bridge, idle) == []
+    assert _ack(bridge, 60, "m1") == []
+    assert "sub1" not in bridge.sessions
+
+
+def test_a_failed_load_keeps_the_messages_held_back() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "theirs", "m1")) == []
+    load = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    bridge.handle_incoming(load, _encode(load))
+    _out(bridge, {"jsonrpc": "2.0", "id": 50, "error": {"code": -32002, "message": "no"}})
+    assert _texts(_ack(bridge, 60, "m2")) == [("user_message_chunk", "theirs")]
+
+
+def test_a_permission_request_comes_after_the_message_that_led_to_it() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "delete it", "m1")) == []
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/request_permission",
+        "params": {"sessionId": "s1", "title": "Delete", "options": []},
+    }
+    assert [f["method"] for f in _out(bridge, request)] == [
+        "session/update",
+        "session/request_permission",
+    ]
+
+
+def test_a_load_replays_the_messages_of_others_seen_live() -> None:
+    bridge = _v1_bridge()
+    assert _out(bridge, _user_message("s1", "theirs", "m1"))
+    load = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    bridge.handle_incoming(load, _encode(load))
+    replayed = _out(bridge, _user_message("s1", "theirs", "m1"))
+    assert _texts(replayed) == [("user_message_chunk", "theirs")]
 
 
 def _state(state: str, **extra: Any) -> dict[str, Any]:

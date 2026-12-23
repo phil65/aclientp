@@ -26,12 +26,21 @@ Concurrent ``session/prompt`` handling:
     ``idle``. A prompt the agent cancelled before insertion (``-32800``, after
     ``session/cancel``) is answered with the ``cancelled`` stop reason, as v1 requires.
 
+User messages:
+    A v2 agent reports every inserted prompt as a user message, the client's own
+    included, while a v1 client shows its own prompts itself. So the echo of its own
+    prompts is dropped; user messages of others (another client of the same session, the
+    agent) and those of a ``session/load`` replay reach it as ``user_message_chunk``.
+    Which message is the echo only the prompt's response tells (``messageId``), and it
+    comes after the message. So while a prompt has no response yet, user messages are held
+    back. If the agent goes on first (output, a permission request), they are sent before
+    that, except for one with the text of a waiting prompt: that one waits for the
+    response.
+
 Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
     - ``state_update`` (``running``, ``requires_action``, ``unknown``, custom
       states, and ``idle`` when no v1 prompt is held for the session)
     - ``replay_complete``
-    - ``user_message`` / ``user_message_chunk`` outside a ``session/load`` replay: a v2
-      agent echoes every inserted prompt, a v1 client shows its own prompts itself
     - ``plan_update`` with non-``"items"`` plans (e.g. ``markdown``) and
       ``plan_removed``
     - ``subagent_update`` (folded into the parent tool call's title; update
@@ -96,6 +105,19 @@ _V1_STOP_REASONS = frozenset({
     "refusal",
     "cancelled",
 })
+
+_NO_OUTPUT = frozenset({
+    "user_message",
+    "user_message_chunk",
+    "state_update",
+    "session_info_update",
+    "available_commands_update",
+    "config_option_update",
+    "prompt_suggestions_update",
+    "usage_update",
+    "token_usage",
+})
+"""Updates that are no output of the agent's work."""
 
 _V1_TOOL_KINDS = frozenset({
     "read",
@@ -179,6 +201,8 @@ class _InFlightSetMode:
 class _HeldPrompt:
     client_id: Any
     session_id: str
+    prompt: Any = None
+    """The prompt's content blocks, to recognize the agent's echo of it."""
     answered: bool = False
     accepted: bool = False
     """The v2 agent answered the prompt: its message is part of the session's work."""
@@ -338,12 +362,26 @@ class _SessionState:
     compactions: dict[str, str] = field(default_factory=dict)
     streamed_message_ids: set[str] = field(default_factory=set)
     loads: int = 0
-    """``session/load`` requests in flight: only their replay carries user messages to v1."""
+    """``session/load`` requests in flight: their replay has the client's own prompts too."""
+    own_message_ids: set[str] = field(default_factory=set)
+    """User messages that are this client's own prompts: it shows them itself."""
+    undecided: list[JsonRecord] = field(default_factory=list)
+    """User messages held back: the echo of a prompt not accepted yet, or somebody else's."""
+    idles: int = 0
+    """How many times the session went ``idle``."""
+    last_idle: JsonRecord | None = None
+    inserted_at: dict[str, int] = field(default_factory=dict)
+    """``idles`` when a user message was inserted: an ``idle`` before that is not its end."""
     usage: JsonRecord = field(default_factory=dict)
     """Values of the v2 ``usage_update`` patches so far; v1 needs ``used`` and ``size`` in each."""
     token_usage_sent: bool = False
     """The client got ``token_usage`` since the last idle state: the removed ``usage`` of
     the prompt response would report the same tokens again and is left out."""
+
+    @property
+    def unanswered(self) -> list[_HeldPrompt]:
+        """The client's prompts whose ``messageId`` is not known yet."""
+        return [held for held in self.pending_prompts if not held.accepted]
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -1439,6 +1477,41 @@ def _cancelled_prompt_answer(client_id: Any) -> bytes:
     return encode_frame({"jsonrpc": "2.0", "id": client_id, "result": {"stopReason": "cancelled"}})
 
 
+def _content_key(blocks: list[Any]) -> tuple[str, list[Any]]:
+    """What identifies the content of a user message: its text, and its other blocks."""
+    texts: list[str] = []
+    others: list[Any] = []
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "text":
+            texts.append(str(block.get("text")))
+        elif isinstance(block, dict):
+            resource = block.get("resource")
+            uri = resource.get("uri") if isinstance(resource, dict) else block.get("uri")
+            others.append((block.get("type"), uri or block.get("data")))
+        else:
+            others.append(block)
+    return "".join(texts).strip(), others
+
+
+def _looks_like(updates: list[JsonRecord], prompt: Any) -> bool:
+    """Whether a user message (its updates so far) may be the echo of ``prompt``."""
+    content: list[Any] = []
+    for update in updates:
+        value = update.get("content")
+        if update.get("sessionUpdate") == "user_message_chunk":
+            content.append(value)
+        elif isinstance(value, list):
+            content = list(value)
+    if not content or not isinstance(prompt, list):
+        return False
+    text, others = _content_key(content)
+    prompt_text, prompt_others = _content_key(prompt)
+    if (text, others) == (prompt_text, prompt_others):
+        return True
+    streaming = updates[-1].get("sessionUpdate") == "user_message_chunk"
+    return streaming and prompt_text.startswith(text) and prompt_others[: len(others)] == others
+
+
 class _V1AdapterBridge:
     """Shared protocol state and bidirectional translator for a v2 agent serving v1 clients."""
 
@@ -1627,6 +1700,8 @@ class _V1AdapterBridge:
                 to_agent = [encode_frame({**msg, "params": v2_params})]
             case "session/load":
                 sid = params.get("sessionId")
+                if isinstance(sid, str):  # The replay has them all again
+                    self._get_session(sid).streamed_message_ids.clear()
                 self.in_flight[key] = _InFlightSessionSetup(
                     method="session/load",
                     session_id=sid if isinstance(sid, str) else None,
@@ -1721,7 +1796,7 @@ class _V1AdapterBridge:
         raw_sid = params.get("sessionId")
         session_id = raw_sid if isinstance(raw_sid, str) else ""
         session = self._get_session(session_id)
-        held = _HeldPrompt(client_id=msg["id"], session_id=session_id)
+        held = _HeldPrompt(client_id=msg["id"], session_id=session_id, prompt=params.get("prompt"))
         session.pending_prompts.append(held)
         self.in_flight[key] = _InFlightPrompt(session_id=session_id, held=held)
         return [raw_frame]
@@ -1771,6 +1846,8 @@ class _V1AdapterBridge:
         ):
             session = self._get_session(req.session_id)
             session.loads = max(0, session.loads - 1)
+            if not has_error:
+                session.undecided.clear()  # The replay had them
 
         match req:
             case _InFlightInitialize(is_v1=is_v1):
@@ -1791,6 +1868,7 @@ class _V1AdapterBridge:
                         ]
 
             case _InFlightPrompt(session_id=session_id, held=held):
+                messages = self._settle_user_messages(session_id, held, msg.get("result"))
                 if has_error:
                     session = self.sessions.get(session_id)
                     if session is not None:
@@ -1816,6 +1894,7 @@ class _V1AdapterBridge:
                     # v2 prompt ack ({messageId}) is suppressed; v1 prompt answers on idle.
                     held.accepted = True
                     out = []
+                out = [*messages, *out]
 
             case _ if has_error:
                 pass
@@ -1972,7 +2051,10 @@ class _V1AdapterBridge:
                 and isinstance(session_id := params.get("sessionId"), str)
                 and isinstance(update := params.get("update"), dict)
             ):
-                return self._translate_session_update(session_id, update)
+                frames = self._translate_session_update(session_id, update)
+                if frames and update.get("sessionUpdate") not in _NO_OUTPUT:
+                    frames = [*self._release_user_messages(session_id), *frames]
+                return frames
             return []
         # elicitation/complete, auth/status_update, mcp/message, $/cancel_request, _ext pass through
         return [raw_frame]
@@ -1987,14 +2069,11 @@ class _V1AdapterBridge:
         frames: list[bytes] = []
 
         match kind:
-            case "user_message_chunk" | "user_message" if session.loads == 0:
-                # A v2 agent reports every inserted prompt as a user message, the client's
-                # own included; a v1 client shows its prompts itself and gets user messages
-                # only from a session/load replay (a v1 connection has one client).
-                frames = []
-            case "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk":
+            case "user_message_chunk" | "user_message":
+                frames = self._translate_user_message(session_id, session, update)
+            case "agent_message_chunk" | "agent_thought_chunk":
                 frames = self._translate_chunk_update(session_id, session, update)
-            case "agent_message" | "agent_thought" | "user_message":
+            case "agent_message" | "agent_thought":
                 frames = self._translate_message_upsert(session_id, session, update)
             case "state_update":
                 frames = self._translate_state_update(session, update)
@@ -2045,6 +2124,66 @@ class _V1AdapterBridge:
                 pass
 
         return frames
+
+    def _translate_user_message(
+        self, session_id: str, session: _SessionState, update: JsonRecord
+    ) -> list[bytes]:
+        """A user message: not sent if it is the client's own prompt (see the module docs)."""
+        mid = update.get("messageId")
+        if session.loads == 0:
+            if isinstance(mid, str):
+                session.inserted_at.setdefault(mid, session.idles)
+            if mid in session.own_message_ids:
+                return []
+            if session.unanswered and mid not in session.streamed_message_ids:
+                session.undecided.append(update)
+                return []
+        if update.get("sessionUpdate") == "user_message_chunk":
+            return self._translate_chunk_update(session_id, session, update)
+        return self._translate_message_upsert(session_id, session, update)
+
+    def _release_user_messages(self, session_id: str) -> list[bytes]:
+        """Send the user messages held back, except what looks like the client's own prompt."""
+        while (child := self.child_sessions.get(session_id)) is not None:
+            if child.parent_session_id == session_id:
+                break
+            session_id = child.parent_session_id
+        session = self.sessions.get(session_id)
+        if session is None or not session.undecided or session.loads:
+            return []
+        messages: dict[Any, list[JsonRecord]] = {}
+        for update in session.undecided:
+            messages.setdefault(update.get("messageId"), []).append(update)
+        kept = {
+            mid
+            for mid, updates in messages.items()
+            if any(_looks_like(updates, held.prompt) for held in session.unanswered)
+        }
+        session.undecided = [u for u in session.undecided if u.get("messageId") in kept]
+        frames: list[bytes] = []
+        for mid, updates in messages.items():
+            if mid in kept:
+                continue
+            for update in updates:
+                if update.get("sessionUpdate") == "user_message_chunk":
+                    frames += self._translate_chunk_update(session_id, session, update)
+                else:
+                    frames += self._translate_message_upsert(session_id, session, update)
+        return frames
+
+    def _settle_user_messages(self, session_id: str, held: _HeldPrompt, result: Any) -> list[bytes]:
+        """The agent answered ``held``: its ``messageId`` tells which message is its echo."""
+        if (session := self.sessions.get(session_id)) is None:
+            return []
+        held.accepted = True
+        mid = result.get("messageId") if isinstance(result, dict) else None
+        if isinstance(mid, str):
+            session.own_message_ids.add(mid)
+            session.undecided = [u for u in session.undecided if u.get("messageId") != mid]
+            if (inserted_at := session.inserted_at.get(mid)) is not None:
+                # An idle after the message ended its work, one before it another turn
+                held.early_idle = session.last_idle if inserted_at < session.idles else None
+        return [] if session.unanswered else self._release_user_messages(session_id)
 
     def _translate_chunk_update(
         self,
@@ -2111,6 +2250,9 @@ class _V1AdapterBridge:
             # An agent in transition sends both; the client must not count them twice.
             session.token_usage_sent = False
             update = {k: v for k, v in update.items() if k != "usage"}
+        if state == "idle":
+            session.idles += 1
+            session.last_idle = update
         if state != "idle" or not session.pending_prompts:
             return []
         # `idle` means no foreground work is left: every prompt the agent accepted
@@ -2610,12 +2752,16 @@ class _V1AdapterBridge:
         return frames
 
     def _handle_outgoing_request(self, msg: JsonRecord, raw_frame: bytes) -> list[bytes]:
-        if msg.get("method") == "session/request_permission" and isinstance(
-            params := msg.get("params"), dict
-        ):
-            return [self._translate_permission_request(msg, params)]
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return [raw_frame]
+        messages: list[bytes] = []
+        if isinstance(session_id := params.get("sessionId"), str):
+            messages = self._release_user_messages(session_id)
+        if msg.get("method") == "session/request_permission":
+            return [*messages, self._translate_permission_request(msg, params)]
         # mcp/message, elicitation/create, _ext pass through
-        return [raw_frame]
+        return [*messages, raw_frame]
 
     def _translate_permission_request(self, msg: JsonRecord, params: JsonRecord) -> bytes:
         raw_sid = params.get("sessionId")
