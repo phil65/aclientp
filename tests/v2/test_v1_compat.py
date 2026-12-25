@@ -125,6 +125,14 @@ def _pipe() -> tuple[MemoryWriter, MemoryReader]:
     return MemoryWriter(send), MemoryReader(receive)
 
 
+def _made_up(message_id: str) -> str:
+    """A message ID of the bridge without the part that differs per connection."""
+    prefix, connection, rest = message_id.split("-", 2)
+    assert prefix == "v1"
+    assert len(connection) == 8
+    return rest
+
+
 # --- Helper unit tests ---------------------------------------------------------------
 
 
@@ -860,7 +868,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
             ),
             TIMEOUT,
         )
-        assert prompt_resp.message_id == "v1-prompt-1"
+        assert _made_up(prompt_resp.message_id) == "prompt-1"
 
         await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
         updates = [n.update for n in client.updates]
@@ -868,7 +876,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert isinstance(updates[0], RunningStateSessionUpdate)
 
         thought = next(u for u in updates if isinstance(u, AgentThoughtChunk))
-        assert thought.message_id == "v1-agent_thought_chunk-1"
+        assert _made_up(thought.message_id) == "agent_thought_chunk-1"
         assert isinstance(thought.content, TextContent)
         assert thought.content.text == "Thinking..."
 
@@ -901,7 +909,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert mode_cfg.current_value == "plan"
 
         msg_chunk = next(u for u in updates if isinstance(u, AgentMessageChunk))
-        assert msg_chunk.message_id == "v1-agent_message_chunk-2"
+        assert _made_up(msg_chunk.message_id) == "agent_message_chunk-2"
         assert isinstance(msg_chunk.content, TextContent)
         assert msg_chunk.content.text == "Hello from v1!"
 
@@ -998,7 +1006,7 @@ async def test_rejects_concurrent_steering_prompt_with_method_not_found() -> Non
             ),
             TIMEOUT,
         )
-        assert first.message_id == "v1-prompt-1"
+        assert _made_up(first.message_id) == "prompt-1"
         await asyncio.wait_for(prompt_started.wait(), TIMEOUT)
 
         with pytest.raises(RequestError) as exc_info:
@@ -1408,7 +1416,7 @@ async def test_e2e_v2_client_drives_real_v1_agent() -> None:
             ),
             TIMEOUT,
         )
-        assert prompt_resp.message_id == "v1-prompt-1"
+        assert _made_up(prompt_resp.message_id) == "prompt-1"
 
         await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
         updates = [n.update for n in client.updates]
@@ -1763,7 +1771,7 @@ async def test_resume_with_replay_from_uses_load_and_forwards_translated_updates
         assert isinstance(client.updates[3].update, IdleStateSessionUpdate)
         msg_update = client.updates[0].update
         assert isinstance(msg_update, AgentMessageChunk)
-        assert msg_update.message_id == "v1-agent_message_chunk-1"
+        assert _made_up(msg_update.message_id) == "agent_message_chunk-1"
         assert isinstance(msg_update.content, TextContent)
         assert msg_update.content.text == "Past message"
         tool_update = client.updates[1].update
@@ -2493,6 +2501,36 @@ async def test_messages_without_ids_get_one_each() -> None:
     replayed = ["question 1", "answer 1", "question 2", "answer 2"]
     said = ["Let me look.", "Found it.", "Next.", "Done."]
     assert list(messages.values()) == [*replayed, *replayed, *said, *said]
+
+
+async def test_made_up_message_ids_differ_between_connections() -> None:
+    answer = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"}}
+
+    async def on_prompt(
+        params: dict[str, Any], notify: NotifyFn, request_client: RequestClientFn
+    ) -> dict[str, Any]:
+        await notify("session/update", {"sessionId": params["sessionId"], "update": answer})
+        return {"stopReason": "end_turn"}
+
+    prompt_ids: set[str | None] = set()
+    answer_ids: set[str] = set()
+    for _ in range(2):
+        writer, reader, peer = make_streams()
+        mock = MockV1Agent(peer, on_prompt=on_prompt)
+        client = RecordingV2Client()
+        conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+        try:
+            request = InitializeRequest(protocol_version=2, info=INFO)
+            await asyncio.wait_for(conn.initialize(request), TIMEOUT)
+            prompt = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+            prompt_ids.add((await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)).message_id)
+            await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        finally:
+            await conn.close()
+            await mock.close()
+        updates = [n.update for n in client.updates]
+        answer_ids |= {u.message_id for u in updates if isinstance(u, AgentMessageChunk)}
+    assert len(prompt_ids) == len(answer_ids) == 2
 
 
 @pytest.mark.parametrize("logout", [True, False])

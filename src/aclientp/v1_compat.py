@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 import difflib
 import re
 from typing import TYPE_CHECKING, Any, Literal, TypeIs
+import uuid
 
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
@@ -840,6 +841,8 @@ class _V1CompatBridge:
         self.supports_logout = False
         self.native_system_prompt = False
         self.antigravity_system_prompt = False
+        self.message_id_prefix = f"v1-{uuid.uuid4().hex[:8]}"
+        """For made-up message IDs: a session outlives the connection, and its IDs stay unique."""
         self.prompt_seq = 0
         self.in_flight: dict[_IdKey, _InFlightRequest] = {}
         self.sessions: dict[str, _SessionState] = {}
@@ -1184,7 +1187,7 @@ class _V1CompatBridge:
         self.enqueue_message({
             "jsonrpc": "2.0",
             "id": msg["id"],
-            "result": {"messageId": f"v1-prompt-{turn_seq}"},
+            "result": {"messageId": f"{self.message_id_prefix}-prompt-{turn_seq}"},
         })
         self.enqueue_message({
             "jsonrpc": "2.0",
@@ -1480,7 +1483,7 @@ class _V1CompatBridge:
                 if session.open_message_kind != kind:
                     session.open_message_kind = kind
                     session.message_seq += 1
-                message_id = f"v1-{kind}-{session.message_seq}"
+                message_id = f"{self.message_id_prefix}-{kind}-{session.message_seq}"
             v2_update = {**update, "messageId": message_id}
         elif kind in ("tool_call", "tool_call_update"):
             if kind == "tool_call":  # An update may belong to an earlier call

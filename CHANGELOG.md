@@ -10,7 +10,9 @@
   is answered `-32601`), and terminal auth methods keep their `args` and `env`.
 - Fixed (`wrap_v1_compat`): message chunks of a v1 agent that sends no `messageId` get a new
   one for each message, not for each turn. Before, a replay joined all user messages and all
-  agent messages, and the text before and after a tool call was one message.
+  agent messages, and the text before and after a tool call was one message. The made-up IDs
+  (of prompts, too) differ between connections: after a restart and `session/resume`, new
+  messages no longer replace or extend old ones in the client.
 - Fixed (`wrap_v1_compat`): `session/close` for a v1 agent without it cancels the running
   prompt and answers after its end (after 10 seconds if the agent does not react). Before,
   the agent kept working, and its updates still arrived.
