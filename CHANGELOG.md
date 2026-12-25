@@ -8,6 +8,10 @@
 - `v1_adapter`: a prompt that waits behind another turn is no longer answered with the end of
   that turn, and one steered into a turn that ends before the prompt's response is answered
   (it hung).
+- `v1_adapter`: the subagents of a subagent are folded into the session that the v1 client
+  knows, like those of the session itself: their output goes into the tool call of the outer
+  subagent (or is sent as messages without one), and their permission requests arrive under
+  the client's session. Before, all of it had the ID of a session that the client never saw.
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
 - Streamable HTTP client: when a server rejects `initialize` but keeps the connection

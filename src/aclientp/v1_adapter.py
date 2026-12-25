@@ -48,7 +48,9 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
       ``agent_message_chunk`` / ``agent_message``, ``agent_thought_chunk`` /
       ``agent_thought``, and ``tool_call_update`` start/end lines (folded into
       the parent tool call, or into the parent session as
-      ``agent_message_chunk`` text when no parent tool call references the child)
+      ``agent_message_chunk`` text when no parent tool call references the child).
+      Child sessions of a child session are folded in the same way: into the tool call
+      that has the text of the outer one, or into the session that the client knows
     - ``session_message`` and ``session_message_chunk``
     - ``cursor_update`` and ``session_rewound`` (a v1 client gets no cursors here, so
       its ``session.cursors`` capability is not passed on; rewind is v2-only)
@@ -296,13 +298,25 @@ class _ChildSessionState:
     tool_calls: dict[str, _ChildToolCallState] = field(default_factory=dict)
     in_thought: bool = False
     thought_line_open: bool = False
+    writer: str | None = None
+    """The session the last text is from: this one, or a child of it."""
+
+    def turn_to(self, writer: str) -> None:
+        """The next text is from session ``writer``: on a new line if it is another one."""
+        if self.writer not in (None, writer):
+            self.in_thought = False
+            self.thought_line_open = False
+            if not self._ends_with_newline():
+                self.text_parts.append("\n")
+        self.writer = writer
 
     def _ends_with_newline(self) -> bool:
         return not self.text_parts or self.text_parts[-1].endswith("\n")
 
-    def append_message(self, text: str) -> str:
+    def append_message(self, text: str, writer: str) -> str:
         if not text:
             return ""
+        self.turn_to(writer)
         parts: list[str] = []
         if self.in_thought:
             self.in_thought = False
@@ -314,9 +328,10 @@ class _ChildSessionState:
         self.text_parts.append(delta)
         return delta
 
-    def append_thought(self, text: str) -> str:
+    def append_thought(self, text: str, writer: str) -> str:
         if not text:
             return ""
+        self.turn_to(writer)
         parts: list[str] = []
         ends_nl = self._ends_with_newline()
         for segment in text.splitlines(keepends=True):
@@ -340,9 +355,10 @@ class _ChildSessionState:
         self.text_parts.append(delta)
         return delta
 
-    def append_line(self, line: str) -> str:
+    def append_line(self, line: str, writer: str) -> str:
         if not line:
             return ""
+        self.turn_to(writer)
         self.in_thought = False
         self.thought_line_open = False
         prefix = "" if self._ends_with_newline() else "\n"
@@ -1556,6 +1572,33 @@ class _V1AdapterBridge:
             self.child_sessions[child_session_id] = child
         return child
 
+    def _visible_session(self, session_id: str) -> str | None:
+        """The session the client knows that ``session_id`` is (or is somewhere below).
+
+        ``None`` if the parents go round in a circle.
+        """
+        seen: set[str] = set()
+        while (child := self.child_sessions.get(session_id)) is not None:
+            if session_id in seen:
+                return None
+            seen.add(session_id)
+            session_id = child.parent_session_id
+        return session_id
+
+    def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
+        """The session that collects the text of ``child``.
+
+        Itself, unless only a session above it has a tool call that the client sees.
+        """
+        owner: _ChildSessionState | None = child
+        seen: set[str] = set()
+        while owner is not None and owner.child_session_id not in seen:
+            if owner.parent_tool_call_id is not None:
+                return owner
+            seen.add(owner.child_session_id)
+            owner = self.child_sessions.get(owner.parent_session_id)
+        return child
+
     def _unlink_tool_call_refs(self, session: _SessionState, tc: _ToolCallState) -> None:
         for item in tc.items:
             if isinstance(item, _TerminalRefItem):
@@ -1981,9 +2024,8 @@ class _V1AdapterBridge:
                 if not pending.answered:
                     pending.answered = True
                     frames.append(_cancelled_prompt_answer(pending.client_id))
-        for cid, child in list(self.child_sessions.items()):
-            if child.parent_session_id == session_id:
-                del self.child_sessions[cid]
+        for child_id in [c for c in self.child_sessions if self._visible_session(c) == session_id]:
+            del self.child_sessions[child_id]
         frames.append(raw_frame)
         return frames
 
@@ -2061,11 +2103,13 @@ class _V1AdapterBridge:
 
     def _translate_session_update(self, session_id: str, update: JsonRecord) -> list[bytes]:
         # Child-session updates are folded into the parent tool call or dropped.
+        kind = update.get("sessionUpdate")
         if (child := self.child_sessions.get(session_id)) is not None:
+            if kind == "subagent_update":
+                return self._translate_subagent_update(session_id, update)
             return self._translate_child_session_update(child, update)
 
         session = self._get_session(session_id)
-        kind = update.get("sessionUpdate")
         frames: list[bytes] = []
 
         match kind:
@@ -2144,10 +2188,9 @@ class _V1AdapterBridge:
 
     def _release_user_messages(self, session_id: str) -> list[bytes]:
         """Send the user messages held back, except what looks like the client's own prompt."""
-        while (child := self.child_sessions.get(session_id)) is not None:
-            if child.parent_session_id == session_id:
-                break
-            session_id = child.parent_session_id
+        if (visible := self._visible_session(session_id)) is None:
+            return []
+        session_id = visible
         session = self.sessions.get(session_id)
         if session is None or not session.undecided or session.loads:
             return []
@@ -2524,7 +2567,9 @@ class _V1AdapterBridge:
             elif raw_title is None:
                 child.title = None
         if title_changed and child.parent_tool_call_id is not None and child.title is not None:
-            parent = self._get_session(child.parent_session_id)
+            if (visible := self._visible_session(child_id)) is None:
+                return []
+            parent = self._get_session(visible)
             tc = parent.tool_calls.get(child.parent_tool_call_id)
             if tc is not None and tc.started:
                 tc.title = child.title
@@ -2535,12 +2580,12 @@ class _V1AdapterBridge:
                 }
                 if child.text_parts:
                     v1_upd["content"] = self._render_tool_call_items(parent, tc.items)
-                return [self._encode_session_update(child.parent_session_id, v1_upd)]
+                return [self._encode_session_update(visible, v1_upd)]
         return []
 
     def _translate_child_token_usage(
         self,
-        child: _ChildSessionState,
+        visible_session_id: str,
         update: JsonRecord,
     ) -> list[bytes]:
         """Report a child session's ``token_usage`` on the session the v1 client sees.
@@ -2550,15 +2595,8 @@ class _V1AdapterBridge:
         """
         if not self.client_supports_token_usage:
             return []
-        parent_id = child.parent_session_id
-        seen = {child.child_session_id}
-        while parent_id not in seen and (parent := self.child_sessions.get(parent_id)):
-            seen.add(parent_id)
-            parent_id = parent.parent_session_id
-        if parent_id in seen:  # a cycle: no session to report on
-            return []
-        self._get_session(parent_id).token_usage_sent = True
-        return [self._encode_session_update(parent_id, update)]
+        self._get_session(visible_session_id).token_usage_sent = True
+        return [self._encode_session_update(visible_session_id, update)]
 
     def _translate_child_session_update(
         self,
@@ -2566,8 +2604,12 @@ class _V1AdapterBridge:
         update: JsonRecord,
     ) -> list[bytes]:
         kind = update.get("sessionUpdate")
+        writer = child.child_session_id
+        if (visible := self._visible_session(writer)) is None:
+            return []
         if kind == "token_usage":
-            return self._translate_child_token_usage(child, update)
+            return self._translate_child_token_usage(visible, update)
+        owner = self._text_owner(child)
         delta = ""
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -2579,14 +2621,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = child.append_message(text)
+                delta = owner.append_message(text, writer)
         elif kind == "agent_message":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        child.append_message(text)
+                        owner.append_message(text, writer)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2605,14 +2647,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = child.append_thought(text)
+                delta = owner.append_thought(text, writer)
         elif kind == "agent_thought":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        child.append_thought(text)
+                        owner.append_thought(text, writer)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2641,35 +2683,35 @@ class _V1AdapterBridge:
                     child.tool_calls[tc_id] = tc_state
                     if end_icon is not None:
                         tc_state.ended = True
-                        delta = child.append_line(f"{end_icon} {tc_state.title}")
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
                     else:
-                        delta = child.append_line(f"🔧 {tc_state.title}")
+                        delta = owner.append_line(f"🔧 {tc_state.title}", writer)
                 else:
                     if isinstance(raw_title, str) and raw_title:
                         tc_state.title = raw_title
                     if end_icon is not None and not tc_state.ended:
                         tc_state.ended = True
-                        delta = child.append_line(f"{end_icon} {tc_state.title}")
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
 
         if not delta:
             return []
-        if child.parent_tool_call_id is None:
+        if owner.parent_tool_call_id is None:
             return [
                 self._encode_session_update(
-                    child.parent_session_id,
+                    visible,
                     {
                         "sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": delta},
                     },
                 )
             ]
-        parent = self._get_session(child.parent_session_id)
-        tc = parent.tool_calls.get(child.parent_tool_call_id)
+        parent = self._get_session(visible)
+        tc = parent.tool_calls.get(owner.parent_tool_call_id)
         if tc is None or not tc.started:
             return []
         return [
             self._encode_session_update(
-                child.parent_session_id,
+                visible,
                 {
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": tc.tool_call_id,
@@ -2766,8 +2808,7 @@ class _V1AdapterBridge:
     def _translate_permission_request(self, msg: JsonRecord, params: JsonRecord) -> bytes:
         raw_sid = params.get("sessionId")
         session_id = raw_sid if isinstance(raw_sid, str) else ""
-        if (child := self.child_sessions.get(session_id)) is not None:
-            session_id = child.parent_session_id
+        session_id = self._visible_session(session_id) or session_id
         session = self._get_session(session_id)
 
         raw_title = params.get("title")

@@ -3341,6 +3341,93 @@ def test_a_load_replays_the_messages_of_others_seen_live() -> None:
     assert _texts(replayed) == [("user_message_chunk", "theirs")]
 
 
+def _update_in(session_id: str, kind: str, **fields: Any) -> dict[str, Any]:
+    msg = _update(kind, **fields)
+    msg["params"]["sessionId"] = session_id
+    return msg
+
+
+def _say(session_id: str, text: str) -> dict[str, Any]:
+    content = {"type": "text", "text": text}
+    return _update_in(session_id, "agent_message_chunk", messageId="m", content=content)
+
+
+def _delegate(tool_call_id: str, child_id: str) -> dict[str, Any]:
+    """A tool call of ``s1`` that runs the subagent ``child_id``."""
+    content = [{"type": "session", "sessionId": child_id}]
+    return _update("tool_call_update", toolCallId=tool_call_id, title="Delegate", content=content)
+
+
+def _nested_bridge() -> _V1AdapterBridge:
+    """``s1`` has the subagent ``child``, which has the subagent ``grandchild``."""
+    bridge = _v1_bridge()
+    # The inner one first: how they belong together shows only after the second update
+    for parent, child in (("child", "grandchild"), ("s1", "child")):
+        assert _out(bridge, _update_in(parent, "subagent_update", sessionId=child)) == []
+    return bridge
+
+
+def test_a_nested_subagent_without_tool_call_writes_into_the_visible_session() -> None:
+    [frame] = _out(_nested_bridge(), _say("grandchild", "hello"))
+    assert frame["params"]["sessionId"] == "s1"
+    assert _texts([frame]) == [("agent_message_chunk", "hello")]
+
+
+def test_a_nested_subagent_writes_into_the_tool_call_of_the_outer_one() -> None:
+    bridge = _nested_bridge()
+    _out(bridge, _delegate("t1", "child"))
+    frames = []
+    for session_id, text in (
+        ("child", "I "),
+        ("child", "delegate."),
+        ("grandchild", "I "),
+        ("grandchild", "search."),
+        ("child", "Done."),
+    ):
+        [frame] = _out(bridge, _say(session_id, text))
+        assert frame["params"]["sessionId"] == "s1"
+        assert frame["params"]["update"]["toolCallId"] == "t1"
+        frames.append(frame)
+    [content] = frames[-1]["params"]["update"]["content"]
+    assert content["content"]["text"] == "I delegate.\nI search.\nDone."
+
+
+def test_a_permission_request_of_a_nested_subagent_arrives_in_the_visible_session() -> None:
+    bridge = _nested_bridge()
+    _send_prompt(bridge, 60, "mine")
+    assert _out(bridge, _user_message("s1", "theirs", "m1")) == []
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/request_permission",
+        "params": {"sessionId": "grandchild", "title": "Delete", "options": []},
+    }
+    message, permission = _out(bridge, request)
+    assert _texts([message]) == [("user_message_chunk", "theirs")]
+    assert permission["method"] == "session/request_permission"
+    assert permission["params"]["sessionId"] == "s1"
+
+
+def test_closing_a_session_forgets_nested_subagents() -> None:
+    bridge = _nested_bridge()
+    close = {
+        "jsonrpc": "2.0",
+        "id": 70,
+        "method": "session/close",
+        "params": {"sessionId": "s1"},
+    }
+    bridge.handle_incoming(close, _encode(close))
+    _out(bridge, {"jsonrpc": "2.0", "id": 70, "result": {}})
+    assert bridge.child_sessions == {}
+
+
+def test_subagents_that_are_each_others_parent_send_nothing() -> None:
+    bridge = _v1_bridge()
+    for parent, child in (("a", "b"), ("b", "a")):
+        assert _out(bridge, _update_in(parent, "subagent_update", sessionId=child)) == []
+    assert _out(bridge, _say("a", "hello")) == []
+
+
 def _state(state: str, **extra: Any) -> dict[str, Any]:
     update = {"sessionUpdate": "state_update", "state": state, **extra}
     return {
