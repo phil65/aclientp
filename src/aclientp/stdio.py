@@ -401,12 +401,19 @@ class StdioRpcConnection:
                 raise RequestError.internal_error({"details": details})
 
     async def send_notification(self, method: str, params: Any | None = None) -> None:
-        """Send a notification and flush it to the underlying pipe."""
+        """Send a notification and flush it to the underlying pipe.
+
+        Raises:
+            ConnectionError: The connection is closed, or the peer reads nothing for 5 seconds.
+        """
         if self.closed:
             raise ChannelClosedError("Connection closed")
         raw_params = _encode_json_bytes(params) if params is not None else None
         self._channel.notify(method, raw_params)
-        await self._channel.flush()
+        try:
+            await self._channel.flush()
+        except TimeoutError as exc:  # after stdiorpc 0.2.0; before, a ChannelClosedError
+            raise ChannelClosedError(str(exc)) from exc
 
     async def cancel_request(self, request_id: RequestId) -> None:
         """Ask the peer to cancel an in-flight request (``$/cancel_request``)."""
