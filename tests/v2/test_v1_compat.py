@@ -2721,3 +2721,152 @@ async def test_initialize_errors_reach_the_client(codes: tuple[int, ...]) -> Non
         await conn.close()
     assert refused.value.code == codes[-1]
     assert str(refused.value) == f"refused {len(codes) - 1}"
+
+
+@pytest.mark.parametrize("mode", ["new", "resume_no_replay", "resume_with_replay"])
+async def test_pre_response_session_state_updates_are_preserved(mode: str) -> None:
+    """Commands, config options, title and usage announced during setup are kept (#34)."""
+    client = RecordingV2Client()
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": {"loadSession": True}}, client)
+    try:
+
+        def _update(u: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s", "update": u},
+            }
+
+        if mode == "new":
+            pending = asyncio.create_task(conn.new_session(NewSessionRequest(cwd="/")))
+        else:
+            replay = ReplayFromStart() if mode == "resume_with_replay" else None
+            pending = asyncio.create_task(
+                conn.resume_session(
+                    ResumeSessionRequest(session_id="s", cwd="/", replay_from=replay)
+                )
+            )
+
+        req = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        if mode != "new":
+            # History updates that must be dropped only when replayFrom is omitted.
+            await peer.send(_text_chunk("old answer"))
+            await peer.send(
+                _update({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc1",
+                    "title": "read",
+                })
+            )
+            await peer.send(_update({"sessionUpdate": "plan", "entries": []}))
+        await peer.send(
+            _update({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "plan", "description": "Make a plan"}],
+            })
+        )
+        await peer.send(
+            _update({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "mode",
+                        "name": "Mode",
+                        "type": "select",
+                        "currentValue": "code",
+                        "options": [{"value": "code", "name": "Code"}],
+                    }
+                ],
+            })
+        )
+        await peer.send(_update({"sessionUpdate": "session_info_update", "title": "My session"}))
+        await peer.send(_update({"sessionUpdate": "usage_update", "used": 1000, "size": 200000}))
+        result = {"sessionId": "s"} if mode == "new" else {}
+        await peer.send({"jsonrpc": "2.0", "id": req["id"], "result": result})
+
+        resp = await asyncio.wait_for(pending, TIMEOUT)
+        dumped = resp.model_dump(by_alias=True, exclude_unset=True)
+        assert dumped.get("availableCommands") == [
+            {"type": "command", "name": "plan", "description": "Make a plan"}
+        ]
+        assert [opt["configId"] for opt in dumped.get("configOptions", [])] == ["mode"]
+
+        kinds = [n.update.session_update for n in client.updates]
+        if mode == "resume_no_replay":
+            assert "agent_message_chunk" not in kinds
+            assert "tool_call_update" not in kinds
+            assert "plan_update" not in kinds
+            assert kinds == ["session_info_update", "usage_update", "state_update"]
+        elif mode == "resume_with_replay":
+            assert "agent_message_chunk" in kinds
+            assert "session_info_update" in kinds
+            assert "usage_update" in kinds
+            assert kinds[-2:] == ["replay_complete", "state_update"]
+        else:
+            assert "session_info_update" in kinds
+            assert "usage_update" in kinds
+    finally:
+        await conn.close()
+
+
+async def test_suppressed_load_merges_info_and_clears_on_error() -> None:
+    """Failed suppressed load discards held updates; successful load merges split info (#34)."""
+    client = RecordingV2Client()
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": {"loadSession": True}}, client)
+    try:
+
+        def _update(u: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s", "update": u},
+            }
+
+        # First attempt fails after sending partial state.
+        pending = asyncio.create_task(
+            conn.resume_session(ResumeSessionRequest(session_id="s", cwd="/", replay_from=None))
+        )
+        req = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        await peer.send(_update({"sessionUpdate": "session_info_update", "title": "Stale"}))
+        await peer.send(
+            _update({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "stale", "description": "Stale"}],
+            })
+        )
+        await peer.send({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": {"code": -32000, "message": "not found"},
+        })
+        with pytest.raises(RequestError):
+            await asyncio.wait_for(pending, TIMEOUT)
+        assert client.updates == []
+
+        # Second attempt succeeds with split session_info_update and no commands.
+        pending = asyncio.create_task(
+            conn.resume_session(ResumeSessionRequest(session_id="s", cwd="/", replay_from=None))
+        )
+        req = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        await peer.send(_update({"sessionUpdate": "session_info_update", "title": "Fresh"}))
+        await peer.send(
+            _update({
+                "sessionUpdate": "session_info_update",
+                "updatedAt": "2026-12-25T00:00:00Z",
+            })
+        )
+        await peer.send({"jsonrpc": "2.0", "id": req["id"], "result": {}})
+        resp = await asyncio.wait_for(pending, TIMEOUT)
+        dumped = resp.model_dump(by_alias=True, exclude_unset=True)
+        assert "availableCommands" not in dumped
+        info_updates = [
+            n.update for n in client.updates if n.update.session_update == "session_info_update"
+        ]
+        assert len(info_updates) == 1
+        assert info_updates[0].model_dump(by_alias=True, exclude_unset=True) == {
+            "sessionUpdate": "session_info_update",
+            "title": "Fresh",
+            "updatedAt": "2026-12-25T00:00:00Z",
+        }
+    finally:
+        await conn.close()

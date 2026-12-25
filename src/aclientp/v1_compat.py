@@ -226,6 +226,16 @@ class _SessionState:
     token_usage_seen: bool = False
     """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
     reported, so the prompt response's ``usage`` (the same tokens) is not passed on."""
+    setup_available_commands: list[_JsonRecord] | None = None
+    setup_config_options: list[_JsonRecord] | None = None
+    suppressed_session_info: _JsonRecord | None = None
+    suppressed_usage: _JsonRecord | None = None
+
+    def clear_setup_state(self) -> None:
+        self.setup_available_commands = None
+        self.setup_config_options = None
+        self.suppressed_session_info = None
+        self.suppressed_usage = None
 
 
 def format_rpc_error_detail(message: str, data: object = None) -> str:
@@ -1164,6 +1174,7 @@ class _V1CompatBridge:
             session = self._get_session(session_id)
             session.open_message_kind = None
             session.closed = False
+            session.clear_setup_state()
         if suppress_updates and session_id:
             self._get_session(session_id).suppress_updates_count += 1
 
@@ -1308,6 +1319,8 @@ class _V1CompatBridge:
         if isinstance(req, _InFlightSessionResume) and req.suppress_updates and req.session_id:
             session = self._get_session(req.session_id)
             session.suppress_updates_count = max(0, session.suppress_updates_count - 1)
+            if "error" in msg and msg["error"] is not None and session.suppress_updates_count == 0:
+                session.clear_setup_state()
 
         match req:
             case _InFlightInitialize():
@@ -1472,8 +1485,17 @@ class _V1CompatBridge:
             session_id = raw_sid if isinstance(raw_sid, str) else ""
         config_options = _normalize_session_config_options(result)
         available_commands = _normalize_available_commands(result.get("availableCommands"))
+        pending_info: _JsonRecord | None = None
+        pending_usage: _JsonRecord | None = None
         if session_id:
             session = self._get_session(session_id)
+            if not config_options and session.setup_config_options:
+                config_options = list(session.setup_config_options)
+            if available_commands is None and session.setup_available_commands is not None:
+                available_commands = list(session.setup_available_commands)
+            pending_info = session.suppressed_session_info
+            pending_usage = session.suppressed_usage
+            session.clear_setup_state()
             session.config_options = config_options
             session.closed = False  # The agent may give the ID of a closed session again
         v2_result: _JsonRecord = {"configOptions": config_options}
@@ -1484,6 +1506,10 @@ class _V1CompatBridge:
         if isinstance(meta := result.get("_meta"), dict):
             v2_result["_meta"] = meta
         if isinstance(req, _InFlightSessionResume) and session_id:
+            if pending_info is not None:
+                self._enqueue_update(session_id, pending_info)
+            if pending_usage is not None:
+                self._enqueue_update(session_id, pending_usage)
             # v2: a requested replay ends with `replay_complete` (without it the client
             # takes the replay as truncated), then the current state, then the response.
             # A v1 agent answers load/resume only once it is ready, so it is idle.
@@ -1537,6 +1563,12 @@ class _V1CompatBridge:
             return
         self.enqueue_bytes(raw_frame)
 
+    def _has_in_flight_session_setup(self) -> bool:
+        return any(
+            isinstance(req, _InFlightSessionNew | _InFlightSessionResume | _InFlightSessionFork)
+            for req in self.in_flight.values()
+        )
+
     def _translate_session_update(
         self,
         params: _JsonRecord,
@@ -1544,9 +1576,39 @@ class _V1CompatBridge:
         update: _JsonRecord,
     ) -> bool:
         session = self._get_session(session_id)
-        if session.suppress_updates_count > 0 or session.closed:
+        if session.closed:
             return True
         kind = update.get("sessionUpdate")
+        if session.suppress_updates_count > 0:
+            # During a load without replay, drop history updates but keep current state.
+            if kind == "session_info_update":
+                existing = session.suppressed_session_info
+                session.suppressed_session_info = (
+                    {**existing, **update} if existing is not None else dict(update)
+                )
+            elif kind == "usage_update":
+                session.suppressed_usage = dict(update)
+            elif kind == "available_commands_update":
+                session.setup_available_commands = (
+                    _normalize_available_commands(update.get("availableCommands")) or []
+                )
+            elif kind == "config_option_update":
+                normalized = _normalize_config_options(update.get("configOptions"))
+                session.config_options = _preserve_synthetic_options(
+                    normalized, session.config_options
+                )
+                session.setup_config_options = list(session.config_options)
+            elif (
+                kind == "current_mode_update"
+                and isinstance(mode_id := update.get("currentModeId"), str)
+                and any(opt.get("category") == "mode" for opt in session.config_options)
+            ):
+                session.config_options = [
+                    {**opt, "currentValue": mode_id} if opt.get("category") == "mode" else opt
+                    for opt in session.config_options
+                ]
+                session.setup_config_options = list(session.config_options)
+            return True
         v2_update: _JsonRecord | None = None
         if kind == "token_usage":  # passed on as it is
             session.token_usage_seen = True
@@ -1584,10 +1646,14 @@ class _V1CompatBridge:
                 v2_update["_meta"] = meta
         elif kind == "available_commands_update":
             cmds = _normalize_available_commands(update.get("availableCommands")) or []
+            if self._has_in_flight_session_setup():
+                session.setup_available_commands = cmds
             v2_update = {**update, "availableCommands": cmds}
         elif kind == "config_option_update":
             normalized = _normalize_config_options(update.get("configOptions"))
             session.config_options = _preserve_synthetic_options(normalized, session.config_options)
+            if self._has_in_flight_session_setup():
+                session.setup_config_options = list(session.config_options)
             v2_update = {**update, "configOptions": session.config_options}
         elif kind == "current_mode_update" and isinstance(
             mode_id := update.get("currentModeId"), str
@@ -1598,6 +1664,8 @@ class _V1CompatBridge:
                 {**opt, "currentValue": mode_id} if opt.get("category") == "mode" else opt
                 for opt in session.config_options
             ]
+            if self._has_in_flight_session_setup():
+                session.setup_config_options = list(session.config_options)
             v2_update = {
                 "sessionUpdate": "config_option_update",
                 "configOptions": session.config_options,
