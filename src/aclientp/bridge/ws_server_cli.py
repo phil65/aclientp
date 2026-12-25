@@ -89,6 +89,7 @@ def main() -> None:
     logging.getLogger("websockets").setLevel(logging.WARNING)
 
     from aclientp.bridge.ws_server import ACPWebSocketServer
+    from aclientp.environment import agent_environment
     from aclientp.server_auth import bearer_token_auth
 
     server = ACPWebSocketServer(
@@ -96,6 +97,8 @@ def main() -> None:
         args=parsed.args,
         host=parsed.host,
         port=parsed.port,
+        env=agent_environment(drop=["ACP_BRIDGE_TOKEN"]),
+        inherit_defaults=False,
         cwd=parsed.cwd,
         authenticate=bearer_token_auth(parsed.token) if parsed.token else None,
         allow_origins=parsed.allow_origin,

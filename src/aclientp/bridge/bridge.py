@@ -51,8 +51,11 @@ class ACPBridge:
     args: list[str] = field(default_factory=list)
     """Arguments for the command."""
 
-    env: Mapping[str, str] | None = None
+    env: Mapping[str, str | None] | None = None
     """Environment variables for the subprocess."""
+
+    inherit_defaults: bool = True
+    """Start from ``default_environment()``; pass ``False`` with a complete ``env``."""
 
     cwd: str | Path | None = None
     """Working directory for the subprocess."""
@@ -72,7 +75,12 @@ class ACPBridge:
     async def _serve_connection(self, reader: ByteReceiveStream, writer: ByteSendStream) -> None:
         """Run one agent subprocess for a client connection, relaying both ways."""
         spawn = spawn_stdio_transport(
-            self.command, *self.args, env=self.env, cwd=self.cwd, log_stderr=True
+            self.command,
+            *self.args,
+            env=self.env,
+            cwd=self.cwd,
+            inherit_defaults=self.inherit_defaults,
+            log_stderr=True,
         )
         async with spawn as (agent_out, agent_in, _process), anyio.create_task_group() as tg:
 

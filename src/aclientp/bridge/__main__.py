@@ -115,6 +115,9 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    from aclientp.environment import agent_environment
+
+    agent_env = agent_environment(drop=["ACP_BRIDGE_TOKEN"])
     use_websocket = parsed.transport in ("websocket", "ws")
 
     if use_websocket:
@@ -130,6 +133,8 @@ def main() -> None:
             args=parsed.args,
             host=parsed.host,
             port=port,
+            env=agent_env,
+            inherit_defaults=False,
             cwd=parsed.cwd,
             authenticate=bearer_token_auth(parsed.token) if parsed.token else None,
             allow_origins=parsed.allow_origin,
@@ -154,7 +159,12 @@ def main() -> None:
         )
 
         bridge = ACPBridge(
-            command=parsed.command, args=parsed.args, cwd=parsed.cwd, settings=settings
+            command=parsed.command,
+            args=parsed.args,
+            env=agent_env,
+            inherit_defaults=False,
+            cwd=parsed.cwd,
+            settings=settings,
         )
         with contextlib.suppress(KeyboardInterrupt):
             anyio.run(bridge.run)
