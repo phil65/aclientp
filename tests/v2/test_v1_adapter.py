@@ -3688,3 +3688,287 @@ async def test_v1_prompt_answered_when_v2_turn_fails_before_the_prompt_response(
     finally:
         await client_conn.close()
         await routed.close()
+
+
+async def test_wrap_v1_client_throttles_and_truncates_terminal_output() -> None:
+    """Rapid terminal_output_chunk bursts are throttled and capped instead of O(n^2) (#17)."""
+    from anyio.abc import ByteReceiveStream, ByteSendStream
+
+    class _Sink(ByteSendStream):
+        def __init__(self) -> None:
+            self.frames: list[dict[str, Any]] = []
+            self.total_bytes = 0
+
+        async def send(self, item: bytes) -> None:
+            self.total_bytes += len(item)
+            self.frames.append(anyenv.load_json(item, return_type=dict))
+
+        async def aclose(self) -> None:
+            pass
+
+    class _Source(ByteReceiveStream):
+        def __init__(self, *msgs: dict[str, Any]) -> None:
+            self.msgs = [_encode(m) for m in msgs]
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            return self.msgs.pop(0)
+
+        async def aclose(self) -> None:
+            pass
+
+    sink = _Sink()
+    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}
+    writer, reader = wrap_v1_client(sink, _Source(init))
+    try:
+
+        async def send(**m: Any) -> None:
+            await writer.send(_encode({"jsonrpc": "2.0", **m}))
+
+        async def update(**u: Any) -> None:
+            await send(method="session/update", params={"sessionId": "s", "update": u})
+
+        await reader.receive()
+        await send(
+            id=0,
+            result={
+                "protocolVersion": 2,
+                "info": {"name": "a", "version": "1"},
+                "capabilities": {"session": {}},
+            },
+        )
+        await update(
+            sessionUpdate="tool_call_update",
+            toolCallId="t",
+            title="make",
+            content=[{"type": "terminal", "terminalId": "x"}],
+        )
+        sink.frames.clear()
+        sink.total_bytes = 0
+
+        # Send ~512 KiB in 128 chunks of 4 KiB each (used to send 128 frames / ~33 MiB).
+        chunk = b"x" * 4090 + b"\n"
+        for i in range(128):
+            payload = chunk if i < 127 else b"TAIL-MARKER\n"
+            await update(
+                sessionUpdate="terminal_output_chunk",
+                terminalId="x",
+                data=base64.b64encode(payload).decode(),
+            )
+
+        assert len(sink.frames) <= 4
+        assert sink.total_bytes < 512 * 1024
+
+        # Terminal exit immediately flushes the final truncated tail with exit status.
+        await update(sessionUpdate="terminal_update", terminalId="x", exitStatus={"exitCode": 0})
+        final_text = sink.frames[-1]["params"]["update"]["content"][0]["content"]["text"]
+        assert "truncated" in final_text.lower()
+        assert "TAIL-MARKER" in final_text
+        assert "[exit code: 0]" in final_text
+    finally:
+        await writer.aclose()
+
+
+async def test_wrap_v1_client_throttles_and_truncates_subagent_text() -> None:
+    """Rapid linked subagent chunks are throttled, capped, and flushed on idle/end (#17)."""
+    from anyio.abc import ByteReceiveStream, ByteSendStream
+
+    class _Sink(ByteSendStream):
+        def __init__(self) -> None:
+            self.frames: list[dict[str, Any]] = []
+            self.total_bytes = 0
+
+        async def send(self, item: bytes) -> None:
+            self.total_bytes += len(item)
+            self.frames.append(anyenv.load_json(item, return_type=dict))
+
+        async def aclose(self) -> None:
+            pass
+
+    class _Source(ByteReceiveStream):
+        def __init__(self, *msgs: dict[str, Any]) -> None:
+            self.msgs = [_encode(m) for m in msgs]
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            return self.msgs.pop(0)
+
+        async def aclose(self) -> None:
+            pass
+
+    sink = _Sink()
+    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}
+    writer, reader = wrap_v1_client(sink, _Source(init))
+    try:
+
+        async def send(**m: Any) -> None:
+            await writer.send(_encode({"jsonrpc": "2.0", **m}))
+
+        async def update(sid: str, **u: Any) -> None:
+            await send(method="session/update", params={"sessionId": sid, "update": u})
+
+        await reader.receive()
+        await send(
+            id=0,
+            result={
+                "protocolVersion": 2,
+                "info": {"name": "a", "version": "1"},
+                "capabilities": {"session": {}},
+            },
+        )
+        await update("s", sessionUpdate="subagent_update", sessionId="child", title="Worker")
+        await update(
+            "s",
+            sessionUpdate="tool_call_update",
+            toolCallId="t-sub",
+            title="Worker",
+            content=[{"type": "session", "sessionId": "child"}],
+        )
+        sink.frames.clear()
+        sink.total_bytes = 0
+
+        for i in range(128):
+            text = ("y" * 2048) if i < 127 else "SUBAGENT-END"
+            await update(
+                "child",
+                sessionUpdate="agent_message_chunk",
+                messageId="m1",
+                content={"type": "text", "text": text},
+            )
+
+        assert len(sink.frames) <= 4
+        assert sink.total_bytes < 512 * 1024
+
+        # Parent tool call completion flushes the latest subagent text with truncation note.
+        await update("s", sessionUpdate="tool_call_update", toolCallId="t-sub", status="completed")
+        final_upd = sink.frames[-1]["params"]["update"]
+        assert final_upd["status"] == "completed"
+        final_text = final_upd["content"][0]["content"]["text"]
+        assert "truncated" in final_text.lower()
+        assert "SUBAGENT-END" in final_text
+    finally:
+        await writer.aclose()
+
+
+async def test_wrap_v1_client_flushes_throttled_output_on_timer_and_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Throttled snapshots flush automatically after the interval and on idle (#17)."""
+    from anyio.abc import ByteReceiveStream, ByteSendStream
+
+    monkeypatch.setattr("aclientp.v1_adapter.SNAPSHOT_INTERVAL_SECONDS", 0.05)
+
+    class _Sink(ByteSendStream):
+        def __init__(self) -> None:
+            self.frames: list[dict[str, Any]] = []
+
+        async def send(self, item: bytes) -> None:
+            self.frames.append(anyenv.load_json(item, return_type=dict))
+
+        async def aclose(self) -> None:
+            pass
+
+    class _Source(ByteReceiveStream):
+        def __init__(self, *msgs: dict[str, Any]) -> None:
+            self.msgs = [_encode(m) for m in msgs]
+
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            return self.msgs.pop(0)
+
+        async def aclose(self) -> None:
+            pass
+
+    sink = _Sink()
+    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}
+    writer, reader = wrap_v1_client(sink, _Source(init))
+    try:
+
+        async def send(**m: Any) -> None:
+            await writer.send(_encode({"jsonrpc": "2.0", **m}))
+
+        async def update(**u: Any) -> None:
+            await send(method="session/update", params={"sessionId": "s", "update": u})
+
+        await reader.receive()
+        await send(
+            id=0,
+            result={
+                "protocolVersion": 2,
+                "info": {"name": "a", "version": "1"},
+                "capabilities": {"session": {}},
+            },
+        )
+        await update(
+            sessionUpdate="tool_call_update",
+            toolCallId="t",
+            title="run",
+            content=[{"type": "terminal", "terminalId": "x"}],
+        )
+        sink.frames.clear()
+
+        # First chunk emits immediately; second chunk is coalesced and flushed by timer.
+        await update(
+            sessionUpdate="terminal_output_chunk",
+            terminalId="x",
+            data=base64.b64encode(b"first\n").decode(),
+        )
+        await update(
+            sessionUpdate="terminal_output_chunk",
+            terminalId="x",
+            data=base64.b64encode(b"second\n").decode(),
+        )
+        assert len(sink.frames) == 1
+        assert sink.frames[0]["params"]["update"]["content"][0]["content"]["text"] == "first\n"
+
+        await asyncio.sleep(0.1)
+        assert len(sink.frames) == 2
+        assert (
+            sink.frames[1]["params"]["update"]["content"][0]["content"]["text"] == "first\nsecond\n"
+        )
+
+        # Third + fourth chunks: fourth is held, then flushed immediately on state_update: idle.
+        await update(
+            sessionUpdate="terminal_output_chunk",
+            terminalId="x",
+            data=base64.b64encode(b"third\n").decode(),
+        )
+        await update(
+            sessionUpdate="terminal_output_chunk",
+            terminalId="x",
+            data=base64.b64encode(b"fourth\n").decode(),
+        )
+        assert len(sink.frames) == 3
+        await update(sessionUpdate="state_update", state="idle", stopReason="end_turn")
+        assert len(sink.frames) == 4
+        assert (
+            sink.frames[3]["params"]["update"]["content"][0]["content"]["text"]
+            == "first\nsecond\nthird\nfourth\n"
+        )
+    finally:
+        await writer.aclose()
+
+
+def test_terminal_truncation_keeps_valid_utf8_boundary() -> None:
+    """Truncating multibyte UTF-8 terminal output does not emit leading U+FFFD (#17)."""
+    bridge = _V1AdapterBridge(max_terminal_output_bytes=10)
+    _init_v1_bridge(bridge)
+    _out(
+        bridge,
+        _update(
+            "tool_call_update",
+            toolCallId="t",
+            title="run",
+            content=[{"type": "terminal", "terminalId": "x"}],
+        ),
+    )
+    # 4-byte emoji repeated 4 times = 16 bytes -> truncated to <= 10 bytes on a valid char boundary.
+    frames = _out(
+        bridge,
+        _update(
+            "terminal_output_chunk",
+            terminalId="x",
+            data=base64.b64encode("😀😀😀😀".encode()).decode(),
+        ),
+    )
+    text = frames[0]["params"]["update"]["content"][0]["content"]["text"]
+    assert "\ufffd" not in text
+    assert text.startswith("[... output truncated ...]\n")
+    assert text.endswith("😀😀")
