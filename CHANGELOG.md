@@ -12,6 +12,9 @@
   as v1 requires the field. Agents that check it refused `session/new`.
 - `FastMCPHandler`: cancelling the first request while the server still starts no longer closes
   the handler for good.
+- `ACPRequests.create_terminal` / `run_command`: cancelled while the client creates the
+  terminal, they release it instead of leaving the command running. The cancellation waits up
+  to 5 seconds for the client's answer, which has the ID.
 - Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
   `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
   with a `ConnectionError` then.

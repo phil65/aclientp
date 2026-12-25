@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
+ABANDONED_TERMINAL_TIMEOUT = 5.0
+"""Seconds a cancelled ``create_terminal`` waits for the terminal, to release it."""
+
+
 class OutputTruncatedError(RuntimeError):
     """A command's output was cut by the client's output byte limit."""
 
@@ -114,6 +118,8 @@ class ACPRequests:
             env: Environment variables for terminal
             output_byte_limit: Maximum bytes to capture from output
             metadata: Optional metadata to include with the request
+
+        Cancelling it releases the terminal, which the client may have created already.
         """
         request = CreateTerminalRequest(
             session_id=self.id,
@@ -126,7 +132,18 @@ class ACPRequests:
             output_byte_limit=output_byte_limit,
             field_meta=metadata,
         )
-        response = await self.client.create_terminal(request)
+        creating = asyncio.ensure_future(self.client.create_terminal(request))
+        try:
+            response = await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            # Only the response has the ID to release the terminal
+            with anyio.move_on_after(ABANDONED_TERMINAL_TIMEOUT, shield=True):
+                try:
+                    response = await creating
+                    await self.release_terminal(response.terminal_id, metadata=metadata)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("No terminal to release after a cancellation", error=str(exc))
+            raise
         return TerminalHandle(terminal_id=response.terminal_id, requests=self)
 
     async def terminal_output(
