@@ -26,6 +26,10 @@ Concurrent ``session/prompt`` handling:
     ``idle``. A prompt the agent cancelled before insertion (``-32800``, after
     ``session/cancel``) is answered with the ``cancelled`` stop reason, as v1 requires.
 
+    A v1 client can also cancel the request itself (``$/cancel_request``), which stops the
+    turn of a v1 agent. For the v2 agent, the request of an accepted prompt is over: it gets
+    a ``session/cancel`` instead, once no other prompt of the client waits in the session.
+
 User messages:
     A v2 agent reports every inserted prompt as a user message, the client's own
     included, while a v1 client shows its own prompts itself. So the echo of its own
@@ -215,6 +219,8 @@ class _HeldPrompt:
     answered: bool = False
     accepted: bool = False
     """The v2 agent answered the prompt: its message is part of the session's work."""
+    cancelled: bool = False
+    """The client cancelled the request."""
     work_seen: bool = False
     """A ``running`` / ``requires_action`` state arrived after the prompt was forwarded."""
     early_idle: JsonRecord | None = None
@@ -2121,9 +2127,29 @@ class _V1AdapterBridge:
         raw_frame: bytes,
         method: str,
     ) -> list[bytes]:
+        if method == "$/cancel_request":
+            return self._handle_incoming_cancel_request(msg, raw_frame)
         if method in _V2_CLIENT_NOTIFICATIONS or method.startswith("_"):
             return [raw_frame]
         return []
+
+    def _handle_incoming_cancel_request(self, msg: JsonRecord, raw_frame: bytes) -> list[bytes]:
+        params = msg.get("params")
+        key = id_key(params.get("requestId")) if isinstance(params, dict) else None
+        for session_id, session in self.sessions.items():
+            prompts = session.pending_prompts
+            held = next((p for p in prompts if id_key(p.client_id) == key), None)
+            if key is None or held is None:
+                continue
+            held.cancelled = True
+            # Not accepted yet: the agent still has the request. No session/cancel for it, as
+            # what runs in the session can be the turn of another client.
+            frames = [] if held.accepted else [raw_frame]
+            if all(p.cancelled for p in prompts) and any(p.accepted for p in prompts):
+                cancel = {"method": "session/cancel", "params": {"sessionId": session_id}}
+                frames.append(encode_frame({"jsonrpc": "2.0", **cancel}))
+            return frames
+        return [raw_frame]
 
     # --- Outgoing (agent -> client) --------------------------------------------------
 

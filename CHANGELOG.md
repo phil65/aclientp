@@ -6,6 +6,8 @@
   session is ended 5 seconds after its `session/close` or `session/delete` was answered, and
   the transport's own HTTP client has no limit of 100 connections anymore (over HTTP/1.1 every
   open session keeps one). A client passed in keeps its limits.
+- `v1_adapter`: a v1 client that cancels its `session/prompt` request (e.g. the task that waits
+  for `prompt()`) stops the turn of a v2 agent, which gets a `session/cancel`.
 - Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
   `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
   with a `ConnectionError` then.
