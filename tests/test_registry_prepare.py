@@ -404,3 +404,134 @@ async def test_prepare_launch_returns_the_distribution_env(monkeypatch: pytest.M
     assert launch == AgentLaunch(
         command=["uvx", "fast-agent-acp", "-x"], env={"FAST_AGENT_MODEL": "m"}
     )
+
+
+def test_registry_allows_missing_license_and_skips_invalid_entries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing optional license and a broken entry must not break the whole registry (#38)."""
+    import anyenv
+
+    from aclientp.registry.model import Registry
+
+    payload = {
+        "version": "1.0.0",
+        "agents": [
+            {
+                "id": "with-license",
+                "name": "With License",
+                "version": "1.0.0",
+                "description": "ok",
+                "license": "MIT",
+                "distribution": {"npx": {"package": "with-license"}},
+            },
+            {
+                "id": "no-license",
+                "name": "No License",
+                "version": "1.0.0",
+                "description": "ok",
+                "distribution": {"npx": {"package": "no-license"}},
+            },
+            {
+                "id": "broken-entry",
+                "name": "Broken",
+                # missing version, description, distribution
+            },
+        ],
+    }
+    for reg in (
+        Registry.model_validate(payload),
+        Registry.model_validate_json(anyenv.dump_json(payload)),
+    ):
+        assert [a.id for a in reg.agents] == ["with-license", "no-license"]
+        assert reg.agents[0].license == "MIT"
+        assert reg.agents[1].license is None
+    assert "broken-entry" in caplog.text
+
+
+def test_get_platform_key_detects_musl_and_refuses_glibc_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alpine/musl selects the -musl binary target instead of a glibc build (#37)."""
+    import platform
+
+    from aclientp.registry.model import RegistryAgent, get_platform_key
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(platform, "libc_ver", lambda: ("musl", "1.2"))
+
+    assert get_platform_key() == "linux-x86_64-musl"
+
+    with_musl = RegistryAgent.model_validate({
+        "id": "a",
+        "name": "A",
+        "version": "1.0",
+        "description": "d",
+        "distribution": {
+            "binary": {
+                "linux-x86_64": {"archive": "https://example.test/glibc.tar.gz", "cmd": "./a"},
+                "linux-x86_64-musl": {"archive": "https://example.test/musl.tar.gz", "cmd": "./a"},
+            }
+        },
+    })
+    assert isinstance(with_musl.dist, BinaryDistribution)
+    assert with_musl.dist.archive == "https://example.test/musl.tar.gz"
+
+    glibc_only = RegistryAgent.model_validate({
+        "id": "b",
+        "name": "B",
+        "version": "1.0",
+        "description": "d",
+        "distribution": {
+            "binary": {
+                "linux-x86_64": {"archive": "https://example.test/glibc.tar.gz", "cmd": "./b"},
+            }
+        },
+    })
+    with pytest.raises(ValueError, match="linux-x86_64-musl"):
+        _ = glibc_only.dist
+
+
+async def test_dist_falls_back_to_binary_when_npx_or_uvx_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agents with npx/uvx and a platform binary use the binary when no runner is on PATH (#37)."""
+    from aclientp.registry.model import NpxDistribution, RegistryAgent, get_platform_key
+
+    platform_key = get_platform_key()
+    data = {
+        "id": "dual",
+        "name": "Dual",
+        "version": "1.0",
+        "description": "d",
+        "distribution": {
+            "npx": {"package": "dual-acp"},
+            "binary": {
+                platform_key: {"archive": "https://example.test/dual.tar.gz", "cmd": "./dual"}
+            },
+        },
+    }
+
+    monkeypatch.setattr("aclientp.registry.prepare.shutil.which", lambda _name: None)
+    agent_no_node = RegistryAgent.model_validate(data)
+    assert isinstance(agent_no_node.dist, BinaryDistribution)
+
+    monkeypatch.setattr(
+        "aclientp.registry.prepare.shutil.which",
+        lambda name: "/usr/bin/npx" if str(name).endswith("npx") else None,
+    )
+    agent_with_node = RegistryAgent.model_validate(data)
+    assert isinstance(agent_with_node.dist, NpxDistribution)
+
+    # Without any platform binary, missing runner still surfaces the clear npx RuntimeError.
+    npx_only = RegistryAgent.model_validate({
+        "id": "npx-only",
+        "name": "Npx Only",
+        "version": "1.0",
+        "description": "d",
+        "distribution": {"npx": {"package": "npx-only"}},
+    })
+    monkeypatch.setattr("aclientp.registry.prepare.shutil.which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="Neither bunx nor npx found"):
+        await npx_only.prepare()
