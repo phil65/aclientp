@@ -113,7 +113,7 @@ class HeadlessACPClient(Client):
             raise FileNotFoundError(f"File not found: {params.path}")
         try:
             # In a thread: the loop also runs the connection (and concurrent requests).
-            content = await asyncio.to_thread(path.read_text, encoding="utf-8")
+            content = await asyncio.to_thread(path.read_text, encoding="utf-8", newline="")
             content = select_lines(content, params.line, params.limit)
             logger.debug("Read file", path=params.path, num_chars=len(content))
             return ReadTextFileResponse(content=content)
@@ -129,7 +129,7 @@ class HeadlessACPClient(Client):
         path = Path(params.path)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(path.write_text, params.content, encoding="utf-8")
+            await asyncio.to_thread(path.write_text, params.content, encoding="utf-8", newline="")
             logger.debug("Wrote file", path=params.path, num_chars=len(params.content))
             return WriteTextFileResponse()
         except Exception:
