@@ -8,6 +8,8 @@
   open session keeps one). A client passed in keeps its limits.
 - `v1_adapter`: a v1 client that cancels its `session/prompt` request (e.g. the task that waits
   for `prompt()`) stops the turn of a v2 agent, which gets a `session/cancel`.
+- `wrap_v1_compat`: an HTTP MCP server without `headers` reaches a v1 agent with an empty list,
+  as v1 requires the field. Agents that check it refused `session/new`.
 - Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
   `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
   with a `ConnectionError` then.

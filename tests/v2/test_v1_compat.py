@@ -59,6 +59,7 @@ from aclientp.schema.v2 import (
     DiffPatch,
     EnvVariable,
     ForkSessionRequest,
+    HttpHeader,
     IdleStateSessionUpdate,
     Implementation,
     InitializeRequest,
@@ -67,6 +68,7 @@ from aclientp.schema.v2 import (
     LoginAuthRequest,
     LogoutAuthRequest,
     McpServerAcp,
+    McpServerHttp,
     McpServerStdio,
     MessageMcpRequest,
     MessageMcpResponse,
@@ -106,6 +108,7 @@ from aclientp.v1_compat import (
     V1_MODEL_CONFIG_ID,
     V1CompatInfo,
     _normalize_tool_call_content,
+    _rewrite_session_setup_params_for_v1,
     _to_v1_client_capabilities,
     format_rpc_error_detail,
 )
@@ -2870,3 +2873,29 @@ async def test_suppressed_load_merges_info_and_clears_on_error() -> None:
         }
     finally:
         await conn.close()
+
+
+def test_http_mcp_servers_get_the_headers_v1_requires() -> None:
+    params = NewSessionRequest(
+        cwd="/work",
+        mcp_servers=[
+            McpServerHttp(name="plain", url="https://a.test/mcp"),
+            McpServerHttp(
+                name="auth", url="https://b.test/mcp", headers=[HttpHeader(name="X", value="1")]
+            ),
+        ],
+    )
+    out = _rewrite_session_setup_params_for_v1(
+        params.model_dump(mode="json", by_alias=True),
+        native_system_prompt=True,
+        antigravity_system_prompt=False,
+    )
+    assert out["mcpServers"] == [
+        {"type": "http", "name": "plain", "url": "https://a.test/mcp", "headers": []},
+        {
+            "type": "http",
+            "name": "auth",
+            "url": "https://b.test/mcp",
+            "headers": [{"name": "X", "value": "1"}],
+        },
+    ]
