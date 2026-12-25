@@ -31,6 +31,10 @@
     capability and `configOptions` on `session/new`, `session/resume` and v1
     `session/load` lose their unstable label. `configOptions` on `session/fork` stays
     unstable with the method.
+- Registry: binary agents are installed with all files of their archive, and `cmd` is the path
+  inside it. Before, only the first file with the name of `cmd` was kept, so agents that ship
+  more than one file (such as `junie`) could not start. The files are in `files/` of the
+  release's cache directory; installations of earlier versions are downloaded again.
 - Schema sync to `schema-v1.38.0` and `schema-v2.0.0-beta.7`:
   - Session rewind (unstable, v1 and v2): `session/rewind` as `rewind_session()` on all
     four connections (`RewindSessionRequest` / `RewindSessionResponse`; an agent that does

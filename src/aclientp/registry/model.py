@@ -137,9 +137,10 @@ class RegistryAgent(BaseModel):
         """Resolve this agent to a runnable command list.
 
         Binary agents are cached per release under *bin_dir*
-        (``<bin_dir>/<id>/<version>-<archive hash>/<cmd>``); a new registry
-        version downloads the new binary and removes the older ones. *python* pins the
-        interpreter of uvx agents (default: uv picks one that fits the package).
+        (``<bin_dir>/<id>/<version>-<archive hash>/files/<cmd>``, with the other files of
+        the archive); a new registry version downloads the new release and removes the
+        older ones. *python* pins the interpreter of uvx agents (default: uv picks one that
+        fits the package).
 
         The distribution's environment variables are not part of the command: use
         :meth:`prepare_launch` to get both.

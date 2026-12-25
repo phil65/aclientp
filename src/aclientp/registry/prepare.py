@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import httpx2
 import platformdirs
 
-from aclientp.registry.archive import extract_binary, validate_binary_name
+from aclientp.registry.archive import extract_release, find_command
 
 
 if TYPE_CHECKING:
@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BIN_DIR = platformdirs.user_cache_path("aclientp") / "agents"
 """Root of the binary cache: one directory per agent, one subdirectory per release."""
+
+_RELEASE_FILES = "files"
+"""Subdirectory of a release's cache directory with the extracted archive."""
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -116,17 +119,13 @@ async def prepare_binary(
 ) -> list[str]:
     """Download + extract a binary distribution into *bin_dir* if not already there.
 
-    *bin_dir* holds one release only (see :func:`binary_cache_dir`): a binary
-    found there is used as is.
+    *bin_dir* holds one release only (see :func:`binary_cache_dir`), with all files of its
+    archive: a binary found there is used as is.
     """
-    binary_name = validate_binary_name(Path(dist.cmd).name)
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = bin_dir / binary_name
-    cmd = [str(bin_path), *dist.args, *extra_args]
-
-    if bin_path.is_file():
+    files_dir = bin_dir / _RELEASE_FILES
+    if (bin_path := find_command(files_dir, dist.cmd)) is not None:
         logger.info("Binary already cached at %s", bin_path)
-        return cmd
+        return [str(bin_path), *dist.args, *extra_args]
 
     logger.info("Downloading binary from %s", dist.archive)
     with tempfile.NamedTemporaryFile(delete=True, delete_on_close=False) as tmp:
@@ -139,15 +138,15 @@ async def prepare_binary(
             tmp.write(response.content)
         tmp.close()
 
-        await asyncio.to_thread(
-            extract_binary,
+        bin_path = await asyncio.to_thread(
+            extract_release,
             archive_path=Path(tmp.name),
-            binary_name=binary_name,
-            dest_dir=bin_dir,
+            cmd=dist.cmd,
+            dest_dir=files_dir,
         )
 
     logger.info("Binary installed to %s", bin_path)
-    return cmd
+    return [str(bin_path), *dist.args, *extra_args]
 
 
 async def prepare_registry_binary(
@@ -163,8 +162,7 @@ async def prepare_registry_binary(
     After a new release is installed, the agent's older releases are removed.
     """
     release_dir = binary_cache_dir(agent_id, version, dist.archive, root)
-    binary_name = validate_binary_name(Path(dist.cmd).name)
-    fresh = not (release_dir / binary_name).is_file()
+    fresh = find_command(release_dir / _RELEASE_FILES, dist.cmd) is None
     cmd = await prepare_binary(dist, extra_args, release_dir)
     if fresh:
         _remove_other_releases(release_dir)
