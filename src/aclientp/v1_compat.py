@@ -202,7 +202,10 @@ type _InFlightRequest = (
 class _SessionState:
     config_options: list[_JsonRecord] = field(default_factory=list)
     active_prompt_key: _IdKey | None = None
-    turn_seq: int = 0
+    message_seq: int = 0
+    """Number of the last message whose ``messageId`` the bridge made up."""
+    open_message_kind: str | None = None
+    """The kind of chunk that continues that message (``None``: any chunk starts a new one)."""
     suppress_updates_count: int = 0
     token_usage_seen: bool = False
     """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
@@ -1025,6 +1028,8 @@ class _V1CompatBridge:
             suppress_updates=suppress_updates,
             replay=has_replay_from,
         )
+        if session_id:
+            self._get_session(session_id).open_message_kind = None
         if suppress_updates and session_id:
             self._get_session(session_id).suppress_updates_count += 1
 
@@ -1115,7 +1120,7 @@ class _V1CompatBridge:
 
         self.prompt_seq += 1
         turn_seq = self.prompt_seq
-        session.turn_seq = turn_seq
+        session.open_message_kind = None
         session.active_prompt_key = key
         self.in_flight[key] = _InFlightPrompt(session_id=session_id, turn_seq=turn_seq)
         # Enqueue ack + running before forwarding so a fast v1 response can never
@@ -1264,6 +1269,7 @@ class _V1CompatBridge:
         session = self._get_session(req.session_id)
         if session.active_prompt_key == key:
             session.active_prompt_key = None
+        session.open_message_kind = None
         token_usage_seen, session.token_usage_seen = session.token_usage_seen, False
 
         if isinstance(raw_err := msg.get("error"), dict):
@@ -1405,13 +1411,24 @@ class _V1CompatBridge:
 
         if kind in ("agent_message_chunk", "agent_thought_chunk", "user_message_chunk"):
             raw_mid = update.get("messageId")
-            message_id = raw_mid if isinstance(raw_mid, str) else f"v1-{kind}-{session.turn_seq}"
+            if isinstance(raw_mid, str):
+                message_id = raw_mid
+                session.open_message_kind = None
+            else:
+                # Without IDs, chunks of one kind that follow each other are one message
+                if session.open_message_kind != kind:
+                    session.open_message_kind = kind
+                    session.message_seq += 1
+                message_id = f"v1-{kind}-{session.message_seq}"
             v2_update = {**update, "messageId": message_id}
         elif kind in ("tool_call", "tool_call_update"):
+            if kind == "tool_call":  # An update may belong to an earlier call
+                session.open_message_kind = None
             v2_update = {**update, "sessionUpdate": "tool_call_update"}
             if "content" in update and update["content"] is not None:
                 v2_update["content"] = _normalize_tool_call_content(update["content"])
         elif kind == "plan":
+            session.open_message_kind = None
             raw_entries = update.get("entries")
             v2_update = {
                 "sessionUpdate": "plan_update",

@@ -95,6 +95,7 @@ from aclientp.schema.v2 import (
     ToolCallSessionUpdate,
     UnknownReplayFrom,
     UpdateSessionNotification,
+    UserMessageChunk,
     supports,
 )
 from aclientp.v1_adapter import _translate_diff_to_v1_items
@@ -900,7 +901,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert mode_cfg.current_value == "plan"
 
         msg_chunk = next(u for u in updates if isinstance(u, AgentMessageChunk))
-        assert msg_chunk.message_id == "v1-agent_message_chunk-1"
+        assert msg_chunk.message_id == "v1-agent_message_chunk-2"
         assert isinstance(msg_chunk.content, TextContent)
         assert msg_chunk.content.text == "Hello from v1!"
 
@@ -1762,7 +1763,7 @@ async def test_resume_with_replay_from_uses_load_and_forwards_translated_updates
         assert isinstance(client.updates[3].update, IdleStateSessionUpdate)
         msg_update = client.updates[0].update
         assert isinstance(msg_update, AgentMessageChunk)
-        assert msg_update.message_id == "v1-agent_message_chunk-0"
+        assert msg_update.message_id == "v1-agent_message_chunk-1"
         assert isinstance(msg_update.content, TextContent)
         assert msg_update.content.text == "Past message"
         tool_update = client.updates[1].update
@@ -2421,6 +2422,77 @@ async def _initialized_v1(
         "result": {"protocolVersion": 1, **result},
     })
     return conn, peer, await asyncio.wait_for(call, TIMEOUT)
+
+
+async def test_messages_without_ids_get_one_each() -> None:
+    def chunk(kind: str, text: str, **extra: Any) -> dict[str, Any]:
+        content = {"type": "text", "text": text}
+        return {"sessionUpdate": f"{kind}_chunk", "content": content, **extra}
+
+    tool_call = {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}
+    tool_call_update = {"sessionUpdate": "tool_call_update", "toolCallId": "t"}
+    plan = {"sessionUpdate": "plan", "entries": []}
+    history = [
+        chunk("user_message", "question 1"),
+        chunk("agent_message", "answer "),
+        chunk("agent_message", "1"),
+        chunk("user_message", "question 2"),
+        chunk("agent_message", "answer 2"),
+    ]
+    turn = [
+        chunk("agent_message", "Let me "),
+        tool_call_update,
+        chunk("agent_message", "look."),
+        tool_call,
+        chunk("agent_message", "Found it."),
+        plan,
+        chunk("agent_message", "Next."),
+        chunk("agent_message", "Own ID", messageId="m1"),
+        chunk("agent_message", "Done."),
+    ]
+    writer, reader, peer = make_streams()
+
+    async def on_load(params: dict[str, Any], notify: NotifyFn) -> dict[str, Any]:
+        for update in history:
+            await notify("session/update", {"sessionId": params["sessionId"], "update": update})
+        return {}
+
+    async def on_prompt(
+        params: dict[str, Any], notify: NotifyFn, request_client: RequestClientFn
+    ) -> dict[str, Any]:
+        for update in turn:
+            await notify("session/update", {"sessionId": params["sessionId"], "update": update})
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(peer, on_load=on_load, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        resume = ResumeSessionRequest(session_id="s", cwd="/", replay_from=ReplayFromStart())
+        await asyncio.wait_for(conn.resume_session(resume), TIMEOUT)
+        await asyncio.wait_for(conn.resume_session(resume), TIMEOUT)
+        for _ in range(2):
+            client.idle_event.clear()
+            prompt = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+            await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)
+            await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+    finally:
+        await conn.close()
+        await mock.close()
+
+    messages: dict[str, str] = {}
+    for notification in client.updates:
+        match notification.update:
+            case UserMessageChunk(message_id=key, content=TextContent(text=text)):
+                messages[key] = messages.get(key, "") + text
+            case AgentMessageChunk(message_id=key, content=TextContent(text=text)) if key != "m1":
+                messages[key] = messages.get(key, "") + text
+    replayed = ["question 1", "answer 1", "question 2", "answer 2"]
+    said = ["Let me look.", "Found it.", "Next.", "Done."]
+    assert list(messages.values()) == [*replayed, *replayed, *said, *said]
 
 
 @pytest.mark.parametrize("logout", [True, False])

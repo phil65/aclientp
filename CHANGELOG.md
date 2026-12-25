@@ -8,6 +8,9 @@
 - Fixed (`wrap_v1_compat`): login to a v1 agent. `auth/login` and `auth/logout` are sent as
   v1's `authenticate` and `logout` (an agent without `auth.logout` never sees the latter: it
   is answered `-32601`), and terminal auth methods keep their `args` and `env`.
+- Fixed (`wrap_v1_compat`): message chunks of a v1 agent that sends no `messageId` get a new
+  one for each message, not for each turn. Before, a replay joined all user messages and all
+  agent messages, and the text before and after a tool call was one message.
 - `v1_adapter`: a v1 client sees the user messages of others: of another client on the same
   session, or inserted by the agent. Before, every live `user_message` was dropped; now only
   the echo of the client's own prompts is (told by the `messageId` of the prompt's response).
