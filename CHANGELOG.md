@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
+  `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
+  with a `ConnectionError` then.
 - Fixed (`wrap_v1_compat`): the old and new text of a v1 agent's diffs reach the client, as a
   `git_patch` in `Diff.patch`. Before, a tool call or permission request showed only the path
   of the file that changed. The work for a patch is limited: after that, the rest of a very

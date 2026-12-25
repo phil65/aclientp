@@ -620,7 +620,11 @@ class _StdioChannelReadStream(ByteReceiveStream):
 
 
 class _StdioChannelWriteStream(ByteSendStream):
-    """Adapt a framed ``stdiorpc.StdioChannel`` into an anyio ``ByteSendStream``."""
+    """Adapt a framed ``stdiorpc.StdioChannel`` into an anyio ``ByteSendStream``.
+
+    A peer that reads nothing for 5 seconds counts as gone. ``flush()`` raises a
+    ``ChannelClosedError`` for it up to stdiorpc 0.2.0, a ``TimeoutError`` after that.
+    """
 
     def __init__(self, channel: StdioChannel) -> None:
         self._channel = channel
@@ -644,7 +648,7 @@ class _StdioChannelWriteStream(ByteSendStream):
         if sent:
             try:
                 await self._channel.flush()
-            except ChannelClosedError as exc:
+            except (ChannelClosedError, TimeoutError) as exc:
                 raise anyio.BrokenResourceError from exc
 
     async def aclose(self) -> None:
@@ -652,7 +656,7 @@ class _StdioChannelWriteStream(ByteSendStream):
             line = bytes(self._pending).rstrip(b"\r")
             self._pending.clear()
             if line.strip():
-                with contextlib.suppress(ChannelClosedError):
+                with contextlib.suppress(ChannelClosedError, TimeoutError):
                     await self._channel.send(line, flush=True)
         self._channel.end_input()
 
