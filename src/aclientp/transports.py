@@ -695,15 +695,21 @@ class _StdioChannelProcess(Process):
         return 0 if code is None else code
 
     def terminate(self) -> None:
+        if self._channel.returncode is not None:
+            raise ProcessLookupError
         if pid := self._channel.pid:
             os.kill(pid, signal.SIGTERM)
 
     def kill(self) -> None:
+        if self._channel.returncode is not None:
+            raise ProcessLookupError
         if pid := self._channel.pid:
             sig: int = getattr(signal, "SIGKILL", signal.SIGTERM)
             os.kill(pid, sig)
 
     def send_signal(self, signal: Signals) -> None:
+        if self._channel.returncode is not None:
+            raise ProcessLookupError
         if pid := self._channel.pid:
             os.kill(pid, signal)
 

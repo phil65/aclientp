@@ -4,6 +4,8 @@ from typing import Any, Literal, TypeIs
 
 import anyenv
 
+from aclientp._json import decode_object
+
 
 V1_PROTOCOL_VERSION = 1
 V2_PROTOCOL_VERSION = 2
@@ -47,11 +49,8 @@ def try_decode_dict(frame: bytes) -> JsonRecord | None:
         return None
     if not line:
         return None
-    try:
-        parsed = anyenv.load_json(line)
-    except anyenv.JsonLoadError:
-        return None
-    if not isinstance(parsed, dict) or not parsed:
+    parsed = decode_object(line)
+    if not parsed:
         return None
     return parsed
 

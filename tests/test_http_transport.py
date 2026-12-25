@@ -817,3 +817,25 @@ async def test_post_ack_error_after_sse_reply_preserves_connection() -> None:
             )
             assert second.stop_reason == "end_turn"
         await conn.close()
+
+
+async def test_caller_exception_is_not_wrapped_in_exception_group() -> None:
+    """Exceptions raised inside connect_http_transport pass through unwrapped (#40)."""
+    server = FakeServer()
+    root = ValueError("root cause")
+    with pytest.raises(KeyError, match="mine") as exc_info:
+        async with (
+            _client(server) as http,
+            connect_http_transport(URL, client=http),
+        ):
+            raise KeyError("mine") from root
+    assert exc_info.value.__cause__ is root
+    assert exc_info.value.__context__ is None
+
+    with pytest.raises(ExceptionGroup, match="caller group") as eg_info:
+        async with (
+            _client(server) as http,
+            connect_http_transport(URL, client=http),
+        ):
+            raise ExceptionGroup("caller group", [ValueError("a"), KeyError("b")])
+    assert len(eg_info.value.exceptions) == 2

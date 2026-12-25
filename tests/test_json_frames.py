@@ -111,3 +111,40 @@ async def test_ws_bridge_answers_non_object_client_frames() -> None:
     assert forwarded == [{"jsonrpc": "2.0", "method": "x"}]
     error = {"code": -32700, "message": "Parse error"}
     assert socket.sent == [{"jsonrpc": "2.0", "id": None, "error": error}] * 3
+
+
+def test_decode_object_replaces_lone_surrogates_and_preserves_emoji() -> None:
+    """Lone UTF-16 surrogates from JS slices become U+FFFD instead of dropping the frame (#32)."""
+    raw = r'{"title": "Fix \ud83d and \ud83d\ude00", "nested": ["\ude00"], "k\ud83d": 1}'
+    parsed = decode_object(raw)
+    assert parsed == {"title": "Fix \ufffd and \U0001f600", "nested": ["\ufffd"], "k\ufffd": 1}
+    assert decode_object(raw.encode()) == parsed
+    # Non-standard JSON constants stay rejected.
+    assert decode_object('{"x": NaN}') is None
+    assert decode_object('{"x": Infinity}') is None
+
+
+async def test_connection_delivers_response_with_lone_surrogate() -> None:
+    """Connection does not drop a JSON-RPC response containing a lone surrogate (#32)."""
+    from aclientp.connection import Connection
+
+    send_in, recv_in = anyio.create_memory_object_stream[bytes](16)
+    send_out, recv_out = anyio.create_memory_object_stream[bytes](16)
+
+    async def noop(method: str, params: Any, is_notification: bool) -> Any:
+        return {}
+
+    conn = Connection(noop, send_out, recv_in)
+    try:
+        async with asyncio.timeout(TIMEOUT):
+            req_task = asyncio.create_task(conn.send_request("_title", {}))
+            raw_req = await recv_out.receive()
+            req = anyenv.load_json(raw_req, return_type=dict)
+            frame = f'{{"jsonrpc":"2.0","id":{req["id"]},"result":{{"title":"Fix \\ud83d"}}}}\n'
+            await send_in.send(frame.encode())
+            result = await req_task
+        assert result == {"title": "Fix \ufffd"}
+    finally:
+        await conn.close()
+        await send_in.aclose()
+        await recv_out.aclose()
