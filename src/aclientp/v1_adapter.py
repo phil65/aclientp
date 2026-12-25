@@ -267,6 +267,9 @@ type _StoredContentItem = _StaticContentItem | _TerminalRefItem | _SubagentRefIt
 SNAPSHOT_INTERVAL_SECONDS = 0.15
 """Minimum interval between repeated full-snapshot ``tool_call_update`` frames."""
 
+CLOSE_FLUSH_SECONDS = 1.0
+"""How long closing waits for snapshots that are still to be sent."""
+
 MAX_TERMINAL_OUTPUT_BYTES = 64 * 1024
 """Maximum terminal output retained per terminal for v1 snapshot rendering (tail)."""
 
@@ -1661,6 +1664,8 @@ class _V1AdapterBridge:
         self.max_terminal_output_bytes = max_terminal_output_bytes
         self.max_subagent_text_chars = max_subagent_text_chars
         self._clock = clock
+        self._throttled: dict[int, tuple[str, _ToolCallState]] = {}
+        """Tool calls with a snapshot held back, by ``id()``, each with its session."""
 
     def _get_session(self, session_id: str) -> _SessionState:
         state = self.sessions.get(session_id)
@@ -1785,7 +1790,7 @@ class _V1AdapterBridge:
         session.terminal_tool_calls |= history.terminal_tool_calls
         session.compactions |= history.compactions
         self.child_sessions |= history.children
-        return []
+        return self._flush_session_snapshots(history.session_id, session)
 
     def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
         """The session that collects the text of ``child``.
@@ -1877,6 +1882,7 @@ class _V1AdapterBridge:
             and (now - tc.last_snapshot_at) < self.snapshot_interval
         ):
             tc.snapshot_dirty = True
+            self._throttled[id(tc)] = session_id, tc
             return None
         tc.snapshot_dirty = False
         tc.last_snapshot_at = now
@@ -1903,16 +1909,26 @@ class _V1AdapterBridge:
         return frames
 
     def has_dirty_snapshots(self) -> bool:
-        return any(
-            tc.started and tc.snapshot_dirty
-            for session in self.sessions.values()
-            for tc in session.tool_calls.values()
-        )
+        # Called for every message: must not go through all tool calls there have been
+        self._throttled = {
+            key: (session_id, tc)
+            for key, (session_id, tc) in self._throttled.items()
+            if tc.snapshot_dirty
+            and (session := self.sessions.get(session_id)) is not None
+            and session.tool_calls.get(tc.tool_call_id) is tc
+        }
+        return bool(self._throttled)
 
     def flush_dirty_snapshots(self) -> list[bytes]:
+        if not self.has_dirty_snapshots():
+            return []
         frames: list[bytes] = []
-        for session_id, session in self.sessions.items():
-            frames.extend(self._flush_session_snapshots(session_id, session))
+        for session_id, tc in list(self._throttled.values()):
+            session = self.sessions[session_id]
+            frame = self._maybe_emit_tool_call_snapshot(session_id, session, tc, force=True)
+            if frame is not None:
+                frames.append(frame)
+        self._throttled.clear()
         return frames
 
     # --- Incoming (client -> agent) --------------------------------------------------
@@ -3187,34 +3203,40 @@ class _V1AdapterWriter(ByteSendStream):
         self._bridge = bridge
         self._pending: list[bytes] = []
         self._flush_task: asyncio.Task[None] | None = None
+        """Waits for the end of the interval; may be cancelled."""
+        self._flushing: set[asyncio.Task[None]] = set()
+        """Are writing snapshots that count as sent: must not be cancelled."""
         self._closed = False
 
     def _sync_flush_timer(self) -> None:
         if self._closed or self._bridge.snapshot_interval <= 0 or self._bridge.mode == "v2":
             return
         if self._bridge.has_dirty_snapshots():
-            if self._flush_task is None or self._flush_task.done():
+            if self._flush_task is None:
                 self._flush_task = asyncio.create_task(self._flush_after_interval())
-        elif self._flush_task is not None and not self._flush_task.done():
+        elif self._flush_task is not None:
             self._flush_task.cancel()
             self._flush_task = None
 
     async def _flush_after_interval(self) -> None:
+        await asyncio.sleep(self._bridge.snapshot_interval)
+        task = self._flush_task
+        self._flush_task = None
+        assert task is not None
+        self._flushing.add(task)
         try:
-            await asyncio.sleep(self._bridge.snapshot_interval)
-            if self._closed or self._bridge.mode == "v2":
-                return
-            frames = self._bridge.flush_dirty_snapshots()
-            if frames:
+            await self._flush()
+        finally:
+            self._flushing.discard(task)
+        self._sync_flush_timer()
+
+    async def _flush(self) -> None:
+        # Rendered before the lock is there, like all messages: they are sent in this order
+        if frames := self._bridge.flush_dirty_snapshots():
+            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
                 async with self._bridge.write_lock:
                     for out_frame in frames:
                         await self._inner.send(out_frame)
-        except asyncio.CancelledError, anyio.ClosedResourceError, anyio.BrokenResourceError:
-            pass
-        finally:
-            self._flush_task = None
-            if not self._closed and self._bridge.has_dirty_snapshots():
-                self._sync_flush_timer()
 
     async def send(self, item: bytes) -> None:
         if self._bridge.mode == "v2" and not self._pending:
@@ -3248,13 +3270,23 @@ class _V1AdapterWriter(ByteSendStream):
         self._sync_flush_timer()
 
     async def aclose(self) -> None:
-        self._closed = True
         if self._flush_task is not None:
             self._flush_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flush_task
             self._flush_task = None
-        await self._inner.aclose()
+        try:
+            if not self._closed and self._bridge.mode != "v2":
+                self._closed = True
+                # The last output of an agent that ends; a client that doesn't read
+                # must not hold up the end.
+                with anyio.move_on_after(CLOSE_FLUSH_SECONDS):
+                    if self._flushing:
+                        await asyncio.wait(self._flushing)
+                    await self._flush()
+        finally:
+            self._closed = True
+            for task in self._flushing:
+                task.cancel()
+            await self._inner.aclose()
 
 
 class _V1AdapterReader(ByteReceiveStream):

@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyenv
 import anyio
@@ -127,6 +127,10 @@ from aclientp.v2.client import (
     ClientSideConnection as V2ClientSideConnection,
 )
 from tests.streams import TIMEOUT, MemoryReader, MemoryWriter, make_streams
+
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 
 def _pipe() -> tuple[MemoryWriter, MemoryReader]:
@@ -3919,13 +3923,15 @@ async def test_wrap_v1_client_flushes_throttled_output_on_timer_and_idle(
         assert len(sink.frames) == 1
         assert sink.frames[0]["params"]["update"]["content"][0]["content"]["text"] == "first\n"
 
-        await asyncio.sleep(0.1)
-        assert len(sink.frames) == 2
+        async with asyncio.timeout(5):
+            while len(sink.frames) < 2:
+                await asyncio.sleep(0.01)
         assert (
             sink.frames[1]["params"]["update"]["content"][0]["content"]["text"] == "first\nsecond\n"
         )
 
         # Third + fourth chunks: fourth is held, then flushed immediately on state_update: idle.
+        await asyncio.sleep(0.2)  # the interval, with room for coarse timers
         await update(
             sessionUpdate="terminal_output_chunk",
             terminalId="x",
@@ -3944,6 +3950,96 @@ async def test_wrap_v1_client_flushes_throttled_output_on_timer_and_idle(
             == "first\nsecond\nthird\nfourth\n"
         )
     finally:
+        await writer.aclose()
+
+
+class _SlowSink:
+    """Takes a while to write the second half of a message, like a full pipe."""
+
+    def __init__(self) -> None:
+        self.data = b""
+        self.delay = 0.0
+
+    async def send(self, item: bytes) -> None:
+        self.data += item[: len(item) // 2]
+        await asyncio.sleep(self.delay)
+        self.data += item[len(item) // 2 :]
+
+    async def aclose(self) -> None:
+        pass
+
+    def last_output(self) -> str:
+        lines = [anyenv.load_json(line, return_type=dict) for line in self.data.splitlines()]
+        updates = [line["params"]["update"] for line in lines if "params" in line]
+        shown = [u["content"] for u in updates if u["sessionUpdate"] == "tool_call_update"]
+        return shown[-1][0]["content"]["text"]
+
+
+async def _held_back_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_SlowSink, Any, Callable[..., Awaitable[None]]]:
+    """A v1 client that has seen "first", with "second" held back."""
+    monkeypatch.setattr("aclientp.v1_adapter.SNAPSHOT_INTERVAL_SECONDS", 0.2)
+
+    class _Source:
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            params = {"protocolVersion": 1}
+            return _encode({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params})
+
+    sink = _SlowSink()
+    writer, reader = wrap_v1_client(sink, _Source())  # type: ignore[arg-type]
+
+    async def update(kind: str, **fields: Any) -> None:
+        await writer.send(_encode(_update(kind, **fields)))
+
+    await reader.receive()
+    info = {"name": "a", "version": "1"}
+    result = {"protocolVersion": 2, "info": info, "capabilities": {"session": {}}}
+    await writer.send(_encode({"jsonrpc": "2.0", "id": 0, "result": result}))
+    terminal = {"type": "terminal", "terminalId": "x"}
+    await update("tool_call_update", toolCallId="t", title="run", content=[terminal])
+    for text in (b"first\n", b"second\n"):
+        data = base64.b64encode(text).decode()
+        await update("terminal_output_chunk", terminalId="x", data=data)
+    assert sink.last_output() == "first\n"
+    return sink, writer, update
+
+
+async def test_throttled_output_is_written_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another update meanwhile must not stop the message that is being written."""
+    sink, writer, update = await _held_back_output(monkeypatch)
+    sink.delay = 0.3
+    size = len(sink.data)
+    async with asyncio.timeout(5):
+        while len(sink.data) == size:
+            await asyncio.sleep(0.01)
+    await update("plan_removed", planId="p")  # sends nothing to a v1 client
+    await writer.aclose()
+    assert sink.last_output() == "first\nsecond\n"
+
+
+async def test_throttled_output_waits_for_another_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    sink, writer, update = await _held_back_output(monkeypatch)
+    sink.delay = 0.5
+    text = {"type": "text", "text": "x"}
+    await update("agent_message_chunk", messageId="m", content=text)  # past the interval
+    await writer.aclose()
+    assert sink.last_output() == "first\nsecond\n"
+
+
+async def test_throttled_output_is_sent_before_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    sink, writer, _ = await _held_back_output(monkeypatch)
+    await writer.aclose()
+    assert sink.last_output() == "first\nsecond\n"
+
+
+async def test_a_client_that_does_not_read_does_not_hold_up_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("aclientp.v1_adapter.CLOSE_FLUSH_SECONDS", 0.1)
+    sink, writer, _ = await _held_back_output(monkeypatch)
+    sink.delay = 60
+    async with asyncio.timeout(5):
         await writer.aclose()
 
 
