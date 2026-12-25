@@ -12,6 +12,9 @@
   knows, like those of the session itself: their output goes into the tool call of the outer
   subagent (or is sent as messages without one), and their permission requests arrive under
   the client's session. Before, all of it had the ID of a session that the client never saw.
+- `v1_adapter`: a session that a v1 client loads again on the same connection is replayed like
+  the first time. Before, tool calls were not announced (`tool_call`), the text of subagents
+  was there twice, and finished compactions were missing.
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
 - Streamable HTTP client: when a server rejects `initialize` but keeps the connection

@@ -1585,6 +1585,28 @@ class _V1AdapterBridge:
             session_id = child.parent_session_id
         return session_id
 
+    def _children_below(self, session_id: str) -> list[_ChildSessionState]:
+        """All child sessions of a session the client knows, nested ones included."""
+        children = self.child_sessions.items()
+        return [child for key, child in children if self._visible_session(key) == session_id]
+
+    def _forget_history(self, session_id: str) -> None:
+        """What was sent of a session does not count anymore: a replay has it all again."""
+        session = self._get_session(session_id)
+        session.streamed_message_ids.clear()
+        session.tool_calls.clear()
+        session.terminals.clear()
+        session.terminal_tool_calls.clear()
+        session.compactions.clear()
+        for child in self._children_below(session_id):
+            # Still a child: it may send something before the replay announces it again
+            self.child_sessions[child.child_session_id] = _ChildSessionState(
+                child_session_id=child.child_session_id,
+                parent_session_id=child.parent_session_id,
+                parent_tool_call_id=child.parent_tool_call_id,
+                title=child.title,
+            )
+
     def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
         """The session that collects the text of ``child``.
 
@@ -1743,8 +1765,8 @@ class _V1AdapterBridge:
                 to_agent = [encode_frame({**msg, "params": v2_params})]
             case "session/load":
                 sid = params.get("sessionId")
-                if isinstance(sid, str):  # The replay has them all again
-                    self._get_session(sid).streamed_message_ids.clear()
+                if isinstance(sid, str):
+                    self._forget_history(sid)
                 self.in_flight[key] = _InFlightSessionSetup(
                     method="session/load",
                     session_id=sid if isinstance(sid, str) else None,
@@ -2024,8 +2046,8 @@ class _V1AdapterBridge:
                 if not pending.answered:
                     pending.answered = True
                     frames.append(_cancelled_prompt_answer(pending.client_id))
-        for child_id in [c for c in self.child_sessions if self._visible_session(c) == session_id]:
-            del self.child_sessions[child_id]
+        for child in self._children_below(session_id):
+            del self.child_sessions[child.child_session_id]
         frames.append(raw_frame)
         return frames
 

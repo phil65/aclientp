@@ -3428,6 +3428,57 @@ def test_subagents_that_are_each_others_parent_send_nothing() -> None:
     assert _out(bridge, _say("a", "hello")) == []
 
 
+def test_a_second_load_replays_the_same_as_the_first() -> None:
+    bridge = _v1_bridge()
+    output = base64.b64encode(b"a.py").decode()
+    terminal = [{"type": "terminal", "terminalId": "term"}]
+    history = [
+        _update("tool_call_update", toolCallId="t0", title="List", content=terminal),
+        _update("terminal_output_chunk", terminalId="term", data=output),
+        _update("subagent_update", sessionId="child", title="Helper"),
+        _update_in("child", "subagent_update", sessionId="grandchild"),
+        _delegate("t1", "child"),
+        _say("child", "I delegate."),
+        _update_in("child", "tool_call_update", toolCallId="c1", title="Ask", status="completed"),
+        _say("grandchild", "I search."),
+        _update("compaction_update", compactionId="k1", status="completed"),
+        _update("replay_complete"),
+    ]
+    replays = []
+    for req_id in (1, 2):
+        load = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/load",
+            "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+        }
+        bridge.handle_incoming(load, _encode(load))
+        replays.append([frame for msg in history for frame in _out(bridge, msg)])
+        _out(bridge, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+    first, second = replays
+    assert [f["params"]["update"]["sessionUpdate"] for f in first].count("tool_call") == 2
+    assert second == first
+
+
+def test_a_subagent_that_asks_before_the_replay_announces_it_is_known() -> None:
+    bridge = _nested_bridge()
+    load = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    bridge.handle_incoming(load, _encode(load))
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/request_permission",
+        "params": {"sessionId": "grandchild", "title": "Delete", "options": []},
+    }
+    [permission] = _out(bridge, request)
+    assert permission["params"]["sessionId"] == "s1"
+
+
 def _state(state: str, **extra: Any) -> dict[str, Any]:
     update = {"sessionUpdate": "state_update", "state": state, **extra}
     return {
