@@ -29,7 +29,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-"""Largest message accepted from the server (file contents and images can be large)."""
+"""Largest message accepted from the peer, by every transport that has a limit (file
+contents and images can be large)."""
 HEADER_CONNECTION_ID = "acp-connection-id"
 
 

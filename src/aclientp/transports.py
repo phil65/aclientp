@@ -19,6 +19,7 @@ from anyio.abc import ByteReceiveStream, ByteSendStream, Process
 from stdiorpc import ChannelClosedError, Framing, StdioChannel
 
 from aclientp._json import single_line
+from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
 
 if TYPE_CHECKING:
@@ -598,17 +599,17 @@ class _StdioChannelReadStream(ByteReceiveStream):
 
     def __init__(self, channel: StdioChannel) -> None:
         self._channel = channel
-        self._buffer = b""
+        self._buffer = memoryview(b"")  # Slicing bytes would copy a large message each time
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         if self._buffer:
-            data, self._buffer = self._buffer[:max_bytes], self._buffer[max_bytes:]
+            data, self._buffer = bytes(self._buffer[:max_bytes]), self._buffer[max_bytes:]
             return data
         frame = await self._channel.recv()
         if frame is None:
             raise anyio.EndOfStream
         payload = frame + b"\n"
-        self._buffer = payload[max_bytes:]
+        self._buffer = memoryview(payload)[max_bytes:]
         return payload[:max_bytes]
 
     async def aclose(self) -> None:
@@ -719,6 +720,7 @@ async def spawn_stdio_transport(
     stderr_log_level: int = logging.WARNING,
     on_stderr: Callable[[str], object] | None = None,
     inherit_defaults: bool = True,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
 ) -> AsyncGenerator[tuple[ByteReceiveStream, ByteSendStream, Process]]:
     """Launch a subprocess and expose its stdio streams as anyio streams.
 
@@ -740,6 +742,9 @@ async def spawn_stdio_transport(
         stderr_log_level: Log level for stderr output (default WARNING).
         on_stderr: Called with each stderr line (read in background), e.g. to show
             it in a UI.
+        max_message_bytes: Largest message accepted from the subprocess (only with
+            ``stderr=PIPE``, otherwise there is no limit). A larger one ends the
+            transport: it may be a response, and its request would wait forever.
 
     With ``stderr=PIPE`` (the default), stderr is always read in the background, so
     an agent writing a lot to it can never block on a full pipe: lines go to
@@ -752,14 +757,31 @@ async def spawn_stdio_transport(
         stderr_cb = _make_stderr_callback(
             command, log=log_stderr, log_level=stderr_log_level, on_stderr=on_stderr
         )
+        closing: asyncio.Task[object] | None = None
+
+        def on_skipped(reason: str, preview: bytes) -> None:
+            nonlocal closing
+            logger.warning("Skipped a message of %s (%s): %.200r", command, reason, preview)
+            if reason == "oversized" and closing is None:
+                closing = asyncio.create_task(close())
+
+        async def close() -> None:
+            await channel.close(
+                flush_timeout=shutdown_timeout,
+                graceful_timeout=shutdown_timeout,
+                terminate_timeout=shutdown_timeout,
+            )
+
         channel = StdioChannel.spawn(
             [command, *args],
             cwd=cwd,
             env=merged_env,
             clear_env=True,
             framing=Framing.NDJSON,
+            max_frame_bytes=max_message_bytes,
             skip_non_json=False,
             on_stderr=stderr_cb,
+            on_skipped=on_skipped,
             reject_windows_batch=False,
         )
         reader = _StdioChannelReadStream(channel)
@@ -771,11 +793,7 @@ async def spawn_stdio_transport(
             # Shielded: in a cancelled anyio scope every await would be cancelled at once
             # (level-triggered) and the child would keep running.
             with anyio.CancelScope(shield=True):
-                await channel.close(
-                    flush_timeout=shutdown_timeout,
-                    graceful_timeout=shutdown_timeout,
-                    terminate_timeout=shutdown_timeout,
-                )
+                await (closing or close())
         return
 
     process = await anyio.open_process(
