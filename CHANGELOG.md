@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Fixed (`wrap_v1_compat`): the old and new text of a v1 agent's diffs reach the client, as a
+  `git_patch` in `Diff.patch`. Before, a tool call or permission request showed only the path
+  of the file that changed. The work for a patch is limited: after that, the rest of a very
+  large file counts as changed.
+- Fixed (`wrap_v1_compat`): login to a v1 agent. `auth/login` and `auth/logout` are sent as
+  v1's `authenticate` and `logout` (an agent without `auth.logout` never sees the latter: it
+  is answered `-32601`), and terminal auth methods keep their `args` and `env`.
+- Fixed (`wrap_v1_compat`): message chunks of a v1 agent that sends no `messageId` get a new
+  one for each message, not for each turn. Before, a replay joined all user messages and all
+  agent messages, and the text before and after a tool call was one message. The made-up IDs
+  (of prompts, too) differ between connections: after a restart and `session/resume`, new
+  messages no longer replace or extend old ones in the client.
+- Fixed (`wrap_v1_compat`): `session/close` for a v1 agent without it cancels the running
+  prompt and answers after its end (after 10 seconds if the agent does not react). Before,
+  the agent kept working, and its updates still arrived.
 - `v1_adapter`: a v1 client sees the user messages of others: of another client on the same
   session, or inserted by the agent. Before, every live `user_message` was dropped; now only
   the echo of the client's own prompts is (told by the `messageId` of the prompt's response).

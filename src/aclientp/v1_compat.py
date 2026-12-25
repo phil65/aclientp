@@ -24,11 +24,15 @@ extra fields (``-32602`` / ``-32600``) is asked again with the request as writte
 """
 
 import asyncio
-from collections import deque
-from collections.abc import Mapping
+from collections import Counter, deque
+from collections.abc import Iterator, Mapping
 import contextlib
 from dataclasses import dataclass, field
+import difflib
+import itertools
+import re
 from typing import TYPE_CHECKING, Any, Literal, TypeIs
+import uuid
 
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
@@ -58,6 +62,8 @@ if TYPE_CHECKING:
 
 V1_MODEL_CONFIG_ID = "__v1_model__"
 V1_MODE_CONFIG_ID = "__v1_mode__"
+CLOSE_TIMEOUT_SECONDS = 10.0
+"""How long ``session/close`` waits for a v1 agent without it to end the cancelled prompt."""
 V1_COMPAT_META_KEY = "aclientp/v1Compat"
 """``_meta`` key of a translated ``initialize`` response with the v1 agent's real support.
 
@@ -81,7 +87,8 @@ class V1CompatInfo:
       neither the bridge answers ``-32601`` (method not found).
     - ``session/list`` without v1 ``list`` is answered ``-32601``.
     - ``session/close`` without v1 ``close`` is answered with an empty result (nothing to
-      close on the agent).
+      close on the agent). A running prompt is cancelled first (v1 ``session/cancel``), and
+      later updates of the session are dropped until it is resumed or prompted again.
     """
 
     protocol_version: int
@@ -186,6 +193,11 @@ class _InFlightPrompt:
     turn_seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class _InFlightAbandoned:
+    """A prompt whose session was closed without waiting any longer for its end."""
+
+
 type _InFlightRequest = (
     _InFlightInitialize
     | _InFlightSessionNew
@@ -193,6 +205,7 @@ type _InFlightRequest = (
     | _InFlightSessionFork
     | _InFlightSetConfigOption
     | _InFlightPrompt
+    | _InFlightAbandoned
 )
 
 
@@ -200,8 +213,16 @@ type _InFlightRequest = (
 class _SessionState:
     config_options: list[_JsonRecord] = field(default_factory=list)
     active_prompt_key: _IdKey | None = None
-    turn_seq: int = 0
+    message_seq: int = 0
+    """Number of the last message whose ``messageId`` the bridge made up."""
+    open_message_kind: str | None = None
+    """The kind of chunk that continues that message (``None``: any chunk starts a new one)."""
     suppress_updates_count: int = 0
+    close_requests: list[Any] = field(default_factory=list)
+    """IDs of ``session/close`` requests that wait for the end of the cancelled prompt."""
+    close_timer: asyncio.TimerHandle | None = None
+    closed: bool = False
+    """Closed by the bridge: the agent, which cannot close it, may still send updates."""
     token_usage_seen: bool = False
     """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
     reported, so the prompt response's ``usage`` (the same tokens) is not passed on."""
@@ -470,6 +491,15 @@ def _normalize_initialize_result(
                 entry["description"] = desc
             if isinstance(m_meta := method.get("_meta"), dict):
                 entry["_meta"] = m_meta
+            if method_type == "terminal":
+                if isinstance(raw_args := method.get("args"), list):
+                    entry["args"] = [arg for arg in raw_args if isinstance(arg, str)]
+                if isinstance(raw_env := method.get("env"), dict):
+                    entry["env"] = [
+                        {"name": key, "value": value}
+                        for key, value in raw_env.items()
+                        if isinstance(value, str)
+                    ]
             auth_methods.append(entry)
 
     info_src = result.get("info")
@@ -664,6 +694,122 @@ def _normalize_available_commands(raw: object) -> list[_JsonRecord] | None:
     return out
 
 
+_GIT_QUOTED_CHARS = re.compile(r'[\x00-\x1f\x7f"\\]')
+_GIT_ESCAPES = dict(zip('\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True))
+
+
+def _git_path(path: str) -> str:
+    """``path`` as git writes it: in quotes if it has a quote, backslash or control character."""
+
+    def escape(match: re.Match[str]) -> str:
+        char = match[0]
+        return f"\\{_GIT_ESCAPES.get(char) or format(ord(char), '03o')}"
+
+    quoted = _GIT_QUOTED_CHARS.sub(escape, path)
+    return path if quoted == path else f'"{quoted}"'
+
+
+_MAX_DIFF_STEPS = 3_000_000
+"""How many pairs of lines a diff may compare: a few tenths of a second."""
+_MAX_SEARCH_STEPS = 1_000
+"""How many of them one search for the longest equal part may take."""
+
+
+class _BoundedMatcher(difflib.SequenceMatcher[str]):
+    """`difflib.SequenceMatcher` in bounded time, for the event loop.
+
+    With changes all over a file, its work grows with the square of the lines: more than ten
+    seconds for 20,000. So a long part is split at a line that both sides have once, and after
+    ``_MAX_DIFF_STEPS`` whatever is left counts as changed.
+    """
+
+    def __init__(self, old: list[str], new: list[str]) -> None:
+        super().__init__(None, old, new)
+        self.old, self.new = old, new
+        places = {line: at for at, line in enumerate(new)}
+        in_old, in_new = Counter(old), Counter(new)
+        self.once = [places[x] if in_old[x] == in_new[x] == 1 else -1 for x in old]
+        self.steps_left = _MAX_DIFF_STEPS
+        # Each line is compared with every equal one, unless it is very common (`autojunk`)
+        common = len(new) // 100 + 1 if len(new) >= 200 else len(new)  # noqa: PLR2004
+        steps = (1 + (in_new[line] if in_new[line] <= common else 0) for line in old)
+        self.steps_before = list(itertools.accumulate(steps, initial=0))
+
+    def find_longest_match(
+        self, alo: int = 0, ahi: int | None = None, blo: int = 0, bhi: int | None = None
+    ) -> difflib.Match:
+        old, new = self.old, self.new
+        ahi = len(old) if ahi is None else ahi
+        bhi = len(new) if bhi is None else bhi
+        # What both begin or end with costs next to nothing, and most edits change one place
+        size, most = 0, min(ahi - alo, bhi - blo)
+        while size < most and old[alo + size] == new[blo + size]:
+            size += 1
+        if size:
+            return difflib.Match(alo, blo, size)
+        while size < most and old[ahi - size - 1] == new[bhi - size - 1]:
+            size += 1
+        if size:
+            return difflib.Match(ahi - size, bhi - size, size)
+        steps = self.steps_before[ahi] - self.steps_before[alo]
+        if steps > _MAX_SEARCH_STEPS:
+            middle = (alo + ahi) // 2
+            for at in itertools.chain(range(middle, ahi), range(alo, middle)):
+                if blo <= self.once[at] < bhi:
+                    return difflib.Match(at, self.once[at], 1)
+        self.steps_left -= steps
+        if self.steps_left < 0:
+            return difflib.Match(alo, blo, 0)
+        return super().find_longest_match(alo, ahi, blo, bhi)
+
+
+def _hunk_range(start: int, stop: int) -> str:
+    length = stop - start
+    if length == 1:
+        return str(start + 1)
+    return f"{start + 1 if length else start},{length}"
+
+
+def _diff_hunks(old: list[str], new: list[str]) -> Iterator[str]:
+    """The lines of `difflib.unified_diff` without the names of the files, in bounded time."""
+    for group in _BoundedMatcher(old, new).get_grouped_opcodes():
+        (_, i1, _, j1, _), (_, _, i2, _, j2) = group[0], group[-1]
+        yield f"@@ -{_hunk_range(i1, i2)} +{_hunk_range(j1, j2)} @@\n"
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                yield from (f" {line}" for line in old[i1:i2])
+            else:
+                yield from (f"-{line}" for line in old[i1:i2])
+                yield from (f"+{line}" for line in new[j1:j2])
+
+
+def _git_patch(path: str, old_text: str | None, new_text: str) -> str | None:
+    """The change of one file in v2's ``git_patch`` format (``None``: nothing changed).
+
+    ``old_text`` is ``None`` for a new file. Unlike git's, the paths are absolute and have
+    no ``a/`` and ``b/`` prefix.
+    """
+    if old_text == new_text:
+        return None
+    name = _git_path(path)
+    header = f"diff --git {name} {name}\n"
+    if old_text is None:
+        header += "new file mode 100644\n"
+    if not (old_text or new_text):  # An empty file has no hunks
+        return header
+    if " " in path:
+        name += "\t"  # As git does: it ends the path
+    header += f"--- {'/dev/null' if old_text is None else name}\n+++ {name}\n"
+    hunks = _diff_hunks(
+        # Not splitlines(): it also splits at characters that git keeps in the line
+        re.findall(r"[^\n]*\n|[^\n]+", old_text or ""),
+        re.findall(r"[^\n]*\n|[^\n]+", new_text),
+    )
+    return header + "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in hunks
+    )
+
+
 def _normalize_tool_call_content(content: object) -> Any:
     if not isinstance(content, list):
         return content
@@ -675,15 +821,18 @@ def _normalize_tool_call_content(content: object) -> Any:
             and not isinstance(item.get("changes"), list)
             and isinstance(path := item.get("path"), str)
         ):
-            normalized.append({
+            old_text, new_text = item.get("oldText"), item.get("newText")
+            diff: _JsonRecord = {
                 "type": "diff",
-                "changes": [
-                    {
-                        "operation": "add" if item.get("oldText") is None else "modify",
-                        "path": path,
-                    }
-                ],
-            })
+                "changes": [{"operation": "add" if old_text is None else "modify", "path": path}],
+            }
+            if (
+                isinstance(new_text, str)
+                and isinstance(old_text, str | None)
+                and (patch := _git_patch(path, old_text, new_text)) is not None
+            ):
+                diff["patch"] = {"format": "git_patch", "text": patch}
+            normalized.append(diff)
         else:
             normalized.append(item)
     return normalized
@@ -765,8 +914,11 @@ class _V1CompatBridge:
         self.supports_resume = False
         self.supports_list = False
         self.supports_close = False
+        self.supports_logout = False
         self.native_system_prompt = False
         self.antigravity_system_prompt = False
+        self.message_id_prefix = f"v1-{uuid.uuid4().hex[:8]}"
+        """For made-up message IDs: a session outlives the connection, and its IDs stay unique."""
         self.prompt_seq = 0
         self.in_flight: dict[_IdKey, _InFlightRequest] = {}
         self.sessions: dict[str, _SessionState] = {}
@@ -888,6 +1040,20 @@ class _V1CompatBridge:
                         antigravity_system_prompt=self.antigravity_system_prompt,
                     ),
                 }
+            case "auth/login":
+                result = {**msg, "method": "authenticate"}
+            case "auth/logout" if self.supports_logout:
+                result = {**msg, "method": "logout"}
+            case "auth/logout":
+                self.enqueue_message({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": _METHOD_NOT_FOUND,
+                        "message": "auth/logout is not supported by this ACP v1 agent",
+                    },
+                })
+                result = None
             case "session/list" if not self.supports_list:
                 self.enqueue_message({
                     "jsonrpc": "2.0",
@@ -903,9 +1069,48 @@ class _V1CompatBridge:
             case "session/prompt":
                 result = self._handle_outgoing_prompt(msg, key, params)
             case "session/close" if not self.supports_close:
-                self.enqueue_message({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
-                result = None
+                result = self._handle_outgoing_close(msg, params)
         return result
+
+    def _handle_outgoing_close(self, msg: _JsonRecord, params: _JsonRecord) -> _JsonRecord | None:
+        """Close a session of an agent without ``session/close``; may return a cancellation."""
+        raw_sid = params.get("sessionId")
+        session_id = raw_sid if isinstance(raw_sid, str) else ""
+        session = self._get_session(session_id)
+        session.close_requests.append(msg["id"])
+        if session.active_prompt_key is None:
+            self._finish_close(session)
+            return None
+        if session.close_timer is not None:  # Already closing
+            return None
+        session.close_timer = asyncio.get_running_loop().call_later(
+            CLOSE_TIMEOUT_SECONDS, self._abandon_prompt, session_id, session
+        )
+        return {
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id},
+        }
+
+    def _abandon_prompt(self, session_id: str, session: _SessionState) -> None:
+        """The agent does not react to the cancellation: close the session regardless."""
+        if session.active_prompt_key is not None:
+            self.in_flight[session.active_prompt_key] = _InFlightAbandoned()
+            session.active_prompt_key = None
+        self._enqueue_update(
+            session_id,
+            {"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"},
+        )
+        self._finish_close(session)
+
+    def _finish_close(self, session: _SessionState) -> None:
+        if session.close_timer is not None:
+            session.close_timer.cancel()
+            session.close_timer = None
+        session.closed = True
+        for request_id in session.close_requests:
+            self.enqueue_message({"jsonrpc": "2.0", "id": request_id, "result": {}})
+        session.close_requests.clear()
 
     def _handle_outgoing_resume(
         self,
@@ -955,6 +1160,10 @@ class _V1CompatBridge:
             suppress_updates=suppress_updates,
             replay=has_replay_from,
         )
+        if session_id:
+            session = self._get_session(session_id)
+            session.open_message_kind = None
+            session.closed = False
         if suppress_updates and session_id:
             self._get_session(session_id).suppress_updates_count += 1
 
@@ -1045,7 +1254,8 @@ class _V1CompatBridge:
 
         self.prompt_seq += 1
         turn_seq = self.prompt_seq
-        session.turn_seq = turn_seq
+        session.open_message_kind = None
+        session.closed = False
         session.active_prompt_key = key
         self.in_flight[key] = _InFlightPrompt(session_id=session_id, turn_seq=turn_seq)
         # Enqueue ack + running before forwarding so a fast v1 response can never
@@ -1053,7 +1263,7 @@ class _V1CompatBridge:
         self.enqueue_message({
             "jsonrpc": "2.0",
             "id": msg["id"],
-            "result": {"messageId": f"v1-prompt-{turn_seq}"},
+            "result": {"messageId": f"{self.message_id_prefix}-prompt-{turn_seq}"},
         })
         self.enqueue_message({
             "jsonrpc": "2.0",
@@ -1104,6 +1314,11 @@ class _V1CompatBridge:
                 self._handle_initialize_response(msg, raw_frame, key, req)
             case _InFlightPrompt():
                 self._handle_prompt_response(msg, key, req)
+                session = self._get_session(req.session_id)
+                if session.close_requests:
+                    self._finish_close(session)
+            case _InFlightAbandoned():
+                pass
             case _ if "error" in msg and msg["error"] is not None:
                 self.enqueue_bytes(raw_frame)
             case _InFlightSessionNew() | _InFlightSessionResume() | _InFlightSessionFork():
@@ -1157,6 +1372,11 @@ class _V1CompatBridge:
                 isinstance(session_caps, dict)
                 and _to_capability_marker(session_caps.get("close")) is not None
             )
+            auth_caps = agent_caps.get("auth") if isinstance(agent_caps, dict) else None
+            self.supports_logout = (
+                isinstance(auth_caps, dict)
+                and _to_capability_marker(auth_caps.get("logout")) is not None
+            )
             self.native_system_prompt = isinstance(session_caps, dict) and isinstance(
                 session_caps.get("systemPrompt"), dict
             )
@@ -1189,6 +1409,7 @@ class _V1CompatBridge:
         session = self._get_session(req.session_id)
         if session.active_prompt_key == key:
             session.active_prompt_key = None
+        session.open_message_kind = None
         token_usage_seen, session.token_usage_seen = session.token_usage_seen, False
 
         if isinstance(raw_err := msg.get("error"), dict):
@@ -1252,7 +1473,9 @@ class _V1CompatBridge:
         config_options = _normalize_session_config_options(result)
         available_commands = _normalize_available_commands(result.get("availableCommands"))
         if session_id:
-            self._get_session(session_id).config_options = config_options
+            session = self._get_session(session_id)
+            session.config_options = config_options
+            session.closed = False  # The agent may give the ID of a closed session again
         v2_result: _JsonRecord = {"configOptions": config_options}
         if not isinstance(req, _InFlightSessionResume):
             v2_result["sessionId"] = session_id
@@ -1321,7 +1544,7 @@ class _V1CompatBridge:
         update: _JsonRecord,
     ) -> bool:
         session = self._get_session(session_id)
-        if session.suppress_updates_count > 0:
+        if session.suppress_updates_count > 0 or session.closed:
             return True
         kind = update.get("sessionUpdate")
         v2_update: _JsonRecord | None = None
@@ -1330,13 +1553,24 @@ class _V1CompatBridge:
 
         if kind in ("agent_message_chunk", "agent_thought_chunk", "user_message_chunk"):
             raw_mid = update.get("messageId")
-            message_id = raw_mid if isinstance(raw_mid, str) else f"v1-{kind}-{session.turn_seq}"
+            if isinstance(raw_mid, str):
+                message_id = raw_mid
+                session.open_message_kind = None
+            else:
+                # Without IDs, chunks of one kind that follow each other are one message
+                if session.open_message_kind != kind:
+                    session.open_message_kind = kind
+                    session.message_seq += 1
+                message_id = f"{self.message_id_prefix}-{kind}-{session.message_seq}"
             v2_update = {**update, "messageId": message_id}
         elif kind in ("tool_call", "tool_call_update"):
+            if kind == "tool_call":  # An update may belong to an earlier call
+                session.open_message_kind = None
             v2_update = {**update, "sessionUpdate": "tool_call_update"}
             if "content" in update and update["content"] is not None:
                 v2_update["content"] = _normalize_tool_call_content(update["content"])
         elif kind == "plan":
+            session.open_message_kind = None
             raw_entries = update.get("entries")
             v2_update = {
                 "sessionUpdate": "plan_update",

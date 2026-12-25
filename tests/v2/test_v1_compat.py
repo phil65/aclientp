@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import difflib
 from typing import TYPE_CHECKING, Any
 
 import anyenv
@@ -46,6 +47,7 @@ from aclientp.schema import (
 from aclientp.schema.v2 import (
     AgentMessageChunk,
     AgentThoughtChunk,
+    AuthMethodTerminal,
     AvailableCommandsUpdate,
     BooleanSessionConfigOption,
     CancelSessionNotification,
@@ -54,12 +56,16 @@ from aclientp.schema.v2 import (
     Command,
     ConfigOptionUpdate,
     Diff,
+    DiffPatch,
+    EnvVariable,
     ForkSessionRequest,
     IdleStateSessionUpdate,
     Implementation,
     InitializeRequest,
     InitializeResponse,
     ListSessionsRequest,
+    LoginAuthRequest,
+    LogoutAuthRequest,
     McpServerAcp,
     McpServerStdio,
     MessageMcpRequest,
@@ -90,13 +96,16 @@ from aclientp.schema.v2 import (
     ToolCallSessionUpdate,
     UnknownReplayFrom,
     UpdateSessionNotification,
+    UserMessageChunk,
     supports,
 )
+from aclientp.v1_adapter import _translate_diff_to_v1_items
 from aclientp.v1_compat import (
     V1_COMPAT_META_KEY,
     V1_MODE_CONFIG_ID,
     V1_MODEL_CONFIG_ID,
     V1CompatInfo,
+    _normalize_tool_call_content,
     _to_v1_client_capabilities,
     format_rpc_error_detail,
 )
@@ -115,6 +124,14 @@ INFO = Implementation(name="v2-test-client", version="1.0.0")
 def _pipe() -> tuple[MemoryWriter, MemoryReader]:
     send, receive = anyio.create_memory_object_stream[bytes](100)
     return MemoryWriter(send), MemoryReader(receive)
+
+
+def _made_up(message_id: str) -> str:
+    """A message ID of the bridge without the part that differs per connection."""
+    prefix, connection, rest = message_id.split("-", 2)
+    assert prefix == "v1"
+    assert len(connection) == 8
+    return rest
 
 
 # --- Helper unit tests ---------------------------------------------------------------
@@ -852,7 +869,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
             ),
             TIMEOUT,
         )
-        assert prompt_resp.message_id == "v1-prompt-1"
+        assert _made_up(prompt_resp.message_id) == "prompt-1"
 
         await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
         updates = [n.update for n in client.updates]
@@ -860,7 +877,7 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert isinstance(updates[0], RunningStateSessionUpdate)
 
         thought = next(u for u in updates if isinstance(u, AgentThoughtChunk))
-        assert thought.message_id == "v1-agent_thought_chunk-1"
+        assert _made_up(thought.message_id) == "agent_thought_chunk-1"
         assert isinstance(thought.content, TextContent)
         assert thought.content.text == "Thinking..."
 
@@ -882,13 +899,18 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert len(diff_content.changes) == 1
         assert isinstance(diff_content.changes[0], ModifyDiffChange)
         assert diff_content.changes[0].path == "/notes.md"
+        assert isinstance(diff_content.patch, DiffPatch)
+        assert diff_content.patch.text == (
+            "diff --git /notes.md /notes.md\n--- /notes.md\n+++ /notes.md\n@@ -1 +1 @@\n"
+            "-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+        )
 
         cfg_update = next(u for u in updates if isinstance(u, ConfigOptionUpdate))
         mode_cfg = next(o for o in cfg_update.config_options if o.config_id == "mode")
         assert mode_cfg.current_value == "plan"
 
         msg_chunk = next(u for u in updates if isinstance(u, AgentMessageChunk))
-        assert msg_chunk.message_id == "v1-agent_message_chunk-1"
+        assert _made_up(msg_chunk.message_id) == "agent_message_chunk-2"
         assert isinstance(msg_chunk.content, TextContent)
         assert msg_chunk.content.text == "Hello from v1!"
 
@@ -985,7 +1007,7 @@ async def test_rejects_concurrent_steering_prompt_with_method_not_found() -> Non
             ),
             TIMEOUT,
         )
-        assert first.message_id == "v1-prompt-1"
+        assert _made_up(first.message_id) == "prompt-1"
         await asyncio.wait_for(prompt_started.wait(), TIMEOUT)
 
         with pytest.raises(RequestError) as exc_info:
@@ -1395,7 +1417,7 @@ async def test_e2e_v2_client_drives_real_v1_agent() -> None:
             ),
             TIMEOUT,
         )
-        assert prompt_resp.message_id == "v1-prompt-1"
+        assert _made_up(prompt_resp.message_id) == "prompt-1"
 
         await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
         updates = [n.update for n in client.updates]
@@ -1649,7 +1671,17 @@ async def test_native_system_prompt_preserved_and_split_chunk_framing() -> None:
     perm_msg = anyenv.load_json(perm_line.decode(), return_type=dict)
     assert perm_msg["params"]["title"] == "Permission required"
     assert perm_msg["params"]["subject"]["toolCall"]["content"] == [
-        {"type": "diff", "changes": [{"operation": "modify", "path": "/a.py"}]}
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/a.py"}],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "diff --git /a.py /a.py\n--- /a.py\n+++ /a.py\n@@ -1 +1 @@\n"
+                    "-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n"
+                ),
+            },
+        }
     ]
 
     await wrapped_writer.aclose()
@@ -1740,7 +1772,7 @@ async def test_resume_with_replay_from_uses_load_and_forwards_translated_updates
         assert isinstance(client.updates[3].update, IdleStateSessionUpdate)
         msg_update = client.updates[0].update
         assert isinstance(msg_update, AgentMessageChunk)
-        assert msg_update.message_id == "v1-agent_message_chunk-0"
+        assert _made_up(msg_update.message_id) == "agent_message_chunk-1"
         assert isinstance(msg_update.content, TextContent)
         assert msg_update.content.text == "Past message"
         tool_update = client.updates[1].update
@@ -2196,6 +2228,82 @@ V1_RESULT = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name"
 V2_RESULT = {"protocolVersion": 2, "info": {"name": "v2", "version": "2"}, "capabilities": {}}
 
 
+def test_diff_texts_become_a_git_patch() -> None:
+    lines = [f"line {n}\n" for n in range(1, 21)]
+    old, new = "".join(lines), "".join([*lines[:9], "changed\n", *lines[10:]])
+    content = [
+        {"type": "diff", "path": "/work/a b.py", "oldText": old, "newText": new},
+        {"type": "diff", "path": "/work/new.py", "oldText": None, "newText": "one\r\ntwo\x0c2\n"},
+        {"type": "diff", "path": 'C:\\a\t"b".py', "newText": ""},
+        {"type": "diff", "path": "/work/same.py", "oldText": "x\n", "newText": "x\n"},
+    ]
+    diffs = _normalize_tool_call_content(content)
+    assert [diff["changes"][0]["operation"] for diff in diffs] == ["modify", "add", "add", "modify"]
+    assert [diff.get("patch", {}).get("text") for diff in diffs] == [
+        (
+            "diff --git /work/a b.py /work/a b.py\n--- /work/a b.py\t\n+++ /work/a b.py\t\n"
+            "@@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n-line 10\n+changed\n"
+            " line 11\n line 12\n line 13\n"
+        ),
+        (
+            "diff --git /work/new.py /work/new.py\nnew file mode 100644\n--- /dev/null\n"
+            "+++ /work/new.py\n@@ -0,0 +1,2 @@\n+one\r\n+two\x0c2\n"
+        ),
+        'diff --git "C:\\\\a\\t\\"b\\".py" "C:\\\\a\\t\\"b\\".py"\nnew file mode 100644\n',
+        None,
+    ]
+
+
+@pytest.mark.parametrize("limit", [None, 0])
+def test_a_large_diff_does_not_block_for_long(
+    limit: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if limit is not None:
+        monkeypatch.setattr("aclientp.v1_compat._MAX_DIFF_STEPS", limit)
+    searched = 0
+    search = difflib.SequenceMatcher[str].find_longest_match
+
+    def count(
+        self: difflib.SequenceMatcher[str], alo: int, ahi: int, blo: int, bhi: int
+    ) -> difflib.Match:
+        nonlocal searched
+        searched += ahi - alo
+        return search(self, alo, ahi, blo, bhi)
+
+    monkeypatch.setattr(difflib.SequenceMatcher, "find_longest_match", count)
+    old = [f"line {n}\n" for n in range(3000)]
+    new = [f"changed {n}\n" if n % 3 == 1 else line for n, line in enumerate(old)]
+    # Without lines to split it at, the limit is what ends the search
+    repeated = [f"{n % 7}\n" for n in range(190)]
+    repeated_new = ["new\n" if n % 3 == 1 else line for n, line in enumerate(repeated)]
+    for before, after in ((old, new), (repeated, repeated_new)):
+        item = {
+            "type": "diff",
+            "path": "/a",
+            "oldText": "".join(before),
+            "newText": "".join(after),
+        }
+        [diff] = _normalize_tool_call_content([item])
+        _, _, _, hunk, *lines = diff["patch"]["text"].splitlines(keepends=True)
+        assert hunk == f"@@ -1,{len(before)} +1,{len(after)} @@\n"
+        assert [line[1:] for line in lines if line[0] in " -"] == before
+        assert [line[1:] for line in lines if line[0] in " +"] == after
+        if before is old and limit is None:
+            assert sum(line[0] == "-" for line in lines) == 1000
+    assert searched < (200_000 if limit is None else 1)
+
+
+def test_v1_adapter_reads_the_git_patch_back() -> None:
+    items = [
+        {"type": "diff", "path": "/a b.py", "oldText": "x\n\ny", "newText": "x\n\nz\n"},
+        {"type": "diff", "path": '/ü".py', "oldText": None, "newText": "--- a\n+++ b\n"},
+        {"type": "diff", "path": "C:\\a.py", "oldText": "-x\n", "newText": ""},
+    ]
+    for item in items:
+        [diff] = _normalize_tool_call_content([item])
+        assert _translate_diff_to_v1_items(diff) == [item]
+
+
 def test_to_v1_client_capabilities() -> None:
     assert _to_v1_client_capabilities(None) == V1_BASE_CLIENT_CAPS
     assert _to_v1_client_capabilities({}) == V1_BASE_CLIENT_CAPS
@@ -2345,6 +2453,253 @@ async def test_the_repeated_initialize_waits_for_a_write_in_progress() -> None:
     answer = anyenv.load_json((await asyncio.wait_for(reading, TIMEOUT)).decode())
     assert answer["result"]["info"]["name"] == "v2"  # not the refusal
     await compat_reader.aclose()
+
+
+async def _initialized_v1(
+    result: dict[str, Any], client: V2Client | None = None
+) -> tuple[V2ClientSideConnection, Peer, InitializeResponse]:
+    """A v2 client connected to a v1 agent (``Peer``) that answered with ``result``."""
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(client or V2Client(), *wrap_v1_compat(writer, reader))
+    request = InitializeRequest(protocol_version=2, info=INFO)
+    call = asyncio.create_task(conn.initialize(request))
+    message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+    await peer.send({
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "result": {"protocolVersion": 1, **result},
+    })
+    return conn, peer, await asyncio.wait_for(call, TIMEOUT)
+
+
+async def test_messages_without_ids_get_one_each() -> None:
+    def chunk(kind: str, text: str, **extra: Any) -> dict[str, Any]:
+        content = {"type": "text", "text": text}
+        return {"sessionUpdate": f"{kind}_chunk", "content": content, **extra}
+
+    tool_call = {"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}
+    tool_call_update = {"sessionUpdate": "tool_call_update", "toolCallId": "t"}
+    plan = {"sessionUpdate": "plan", "entries": []}
+    history = [
+        chunk("user_message", "question 1"),
+        chunk("agent_message", "answer "),
+        chunk("agent_message", "1"),
+        chunk("user_message", "question 2"),
+        chunk("agent_message", "answer 2"),
+    ]
+    turn = [
+        chunk("agent_message", "Let me "),
+        tool_call_update,
+        chunk("agent_message", "look."),
+        tool_call,
+        chunk("agent_message", "Found it."),
+        plan,
+        chunk("agent_message", "Next."),
+        chunk("agent_message", "Own ID", messageId="m1"),
+        chunk("agent_message", "Done."),
+    ]
+    writer, reader, peer = make_streams()
+
+    async def on_load(params: dict[str, Any], notify: NotifyFn) -> dict[str, Any]:
+        for update in history:
+            await notify("session/update", {"sessionId": params["sessionId"], "update": update})
+        return {}
+
+    async def on_prompt(
+        params: dict[str, Any], notify: NotifyFn, request_client: RequestClientFn
+    ) -> dict[str, Any]:
+        for update in turn:
+            await notify("session/update", {"sessionId": params["sessionId"], "update": update})
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(peer, on_load=on_load, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        resume = ResumeSessionRequest(session_id="s", cwd="/", replay_from=ReplayFromStart())
+        await asyncio.wait_for(conn.resume_session(resume), TIMEOUT)
+        await asyncio.wait_for(conn.resume_session(resume), TIMEOUT)
+        for _ in range(2):
+            client.idle_event.clear()
+            prompt = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+            await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)
+            await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+    finally:
+        await conn.close()
+        await mock.close()
+
+    messages: dict[str, str] = {}
+    for notification in client.updates:
+        match notification.update:
+            case UserMessageChunk(message_id=key, content=TextContent(text=text)):
+                messages[key] = messages.get(key, "") + text
+            case AgentMessageChunk(message_id=key, content=TextContent(text=text)) if key != "m1":
+                messages[key] = messages.get(key, "") + text
+    replayed = ["question 1", "answer 1", "question 2", "answer 2"]
+    said = ["Let me look.", "Found it.", "Next.", "Done."]
+    assert list(messages.values()) == [*replayed, *replayed, *said, *said]
+
+
+async def test_made_up_message_ids_differ_between_connections() -> None:
+    answer = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"}}
+
+    async def on_prompt(
+        params: dict[str, Any], notify: NotifyFn, request_client: RequestClientFn
+    ) -> dict[str, Any]:
+        await notify("session/update", {"sessionId": params["sessionId"], "update": answer})
+        return {"stopReason": "end_turn"}
+
+    prompt_ids: set[str | None] = set()
+    answer_ids: set[str] = set()
+    for _ in range(2):
+        writer, reader, peer = make_streams()
+        mock = MockV1Agent(peer, on_prompt=on_prompt)
+        client = RecordingV2Client()
+        conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+        try:
+            request = InitializeRequest(protocol_version=2, info=INFO)
+            await asyncio.wait_for(conn.initialize(request), TIMEOUT)
+            prompt = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+            prompt_ids.add((await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)).message_id)
+            await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        finally:
+            await conn.close()
+            await mock.close()
+        updates = [n.update for n in client.updates]
+        answer_ids |= {u.message_id for u in updates if isinstance(u, AgentMessageChunk)}
+    assert len(prompt_ids) == len(answer_ids) == 2
+
+
+@pytest.mark.parametrize("logout", [True, False])
+async def test_login_and_logout_use_the_v1_methods(logout: bool) -> None:
+    capabilities = {"auth": {"logout": {}}} if logout else {}
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": capabilities})
+    try:
+        login = asyncio.create_task(conn.login(LoginAuthRequest(method_id="browser")))
+        message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert (message["method"], message["params"]) == ("authenticate", {"methodId": "browser"})
+        await peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        await asyncio.wait_for(login, TIMEOUT)
+
+        if not logout:
+            with pytest.raises(RequestError, match="auth/logout is not supported by this ACP v1"):
+                await asyncio.wait_for(conn.logout(LogoutAuthRequest()), TIMEOUT)
+            return
+        call = asyncio.create_task(conn.logout(LogoutAuthRequest()))
+        message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert message["method"] == "logout"
+        await peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        await asyncio.wait_for(call, TIMEOUT)
+    finally:
+        await conn.close()
+
+
+def _text_chunk(text: str) -> dict[str, Any]:
+    update = {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    }
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "s", "update": update},
+    }
+
+
+@pytest.mark.parametrize("agent_reacts", [True, False])
+async def test_close_ends_the_running_prompt(
+    agent_reacts: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not agent_reacts:
+        monkeypatch.setattr("aclientp.v1_compat.CLOSE_TIMEOUT_SECONDS", 0.0)
+    client = RecordingV2Client()
+    capabilities = {"loadSession": True}
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": capabilities}, client)
+    try:
+        request = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+        await asyncio.wait_for(conn.prompt(request), TIMEOUT)
+        prompt = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        closing = [
+            asyncio.create_task(conn.close_session(CloseSessionRequest(session_id="s")))
+            for _ in range(2)
+        ]
+        cancel = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert cancel == {
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": "s"},
+        }
+        end = {"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}
+        if agent_reacts:
+            await peer.send(_text_chunk("last words"))
+            await peer.send(end)
+        await asyncio.wait_for(asyncio.gather(*closing), TIMEOUT)
+        updates = [notification.update for notification in client.updates]
+        assert isinstance(updates[-1], IdleStateSessionUpdate)
+        assert updates[-1].stop_reason == "cancelled"
+        assert len(updates) == (3 if agent_reacts else 2)
+
+        # Nothing more is sent for the session, until it is resumed.
+        if not agent_reacts:
+            await peer.send(end)
+        await peer.send(_text_chunk("too late"))
+        # Answered once the bridge has seen all of the above
+        await peer.send({"jsonrpc": "2.0", "id": "ping", "method": "_ping", "params": {}})
+        assert (await asyncio.wait_for(peer.receive(), TIMEOUT))["id"] == "ping"
+        resume = ResumeSessionRequest(session_id="s", cwd="/", replay_from=ReplayFromStart())
+        resuming = asyncio.create_task(conn.resume_session(resume))
+        load = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert load["method"] == "session/load"
+        await peer.send(_text_chunk("replay"))
+        await peer.send({"jsonrpc": "2.0", "id": load["id"], "result": {}})
+        await asyncio.wait_for(resuming, TIMEOUT)
+        after_close = [notification.update for notification in client.updates[len(updates) :]]
+        texts = [
+            update.content.text
+            for update in after_close
+            if isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContent)
+        ]
+        assert texts == ["replay"]
+        assert len(after_close) == 3  # with `replay_complete` and `idle`
+    finally:
+        await conn.close()
+
+
+async def test_a_new_session_with_the_id_of_a_closed_one_is_open() -> None:
+    client = RecordingV2Client()
+    conn, peer, _ = await _initialized_v1({}, client)
+    try:
+        await asyncio.wait_for(conn.close_session(CloseSessionRequest(session_id="s")), TIMEOUT)
+        creating = asyncio.create_task(conn.new_session(NewSessionRequest(cwd="/")))
+        request = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "s"}})
+        await asyncio.wait_for(creating, TIMEOUT)
+        await peer.send(_text_chunk("welcome"))
+        await peer.send({"jsonrpc": "2.0", "id": "ping", "method": "_ping", "params": {}})
+        assert (await asyncio.wait_for(peer.receive(), TIMEOUT))["id"] == "ping"
+        assert [type(notification.update) for notification in client.updates] == [AgentMessageChunk]
+    finally:
+        await conn.close()
+
+
+async def test_terminal_auth_methods_keep_args_and_env() -> None:
+    method = {"type": "terminal", "id": "tui", "name": "Terminal"}
+    conn, _, init = await _initialized_v1({
+        "authMethods": [{**method, "args": ["login"], "env": {"A": "1"}}, method]
+    })
+    await conn.close()
+    assert init.auth_methods == [
+        AuthMethodTerminal(
+            method_id="tui",
+            name="Terminal",
+            args=["login"],
+            env=[EnvVariable(name="A", value="1")],
+        ),
+        AuthMethodTerminal(method_id="tui", name="Terminal"),
+    ]
 
 
 @pytest.mark.parametrize("codes", [(-32000,), (-32602, -32602)])
