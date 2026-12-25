@@ -2,10 +2,29 @@
 
 from typing import TYPE_CHECKING, Any, Self
 
+import anyenv
+
 
 if TYPE_CHECKING:
     from pydantic import ValidationError
     from pydantic_core import ErrorDetails
+
+
+MAX_REPORTED_ERRORS = 20
+"""The most validation errors that a response lists."""
+
+
+def validation_error_data(exc: ValidationError) -> dict[str, Any]:
+    """The JSON ``data`` of the ``-32602`` answer to params that fail validation.
+
+    A long list with many invalid items gives an error for each of them. Only the first
+    :data:`MAX_REPORTED_ERRORS` are sent, with the number of all of them as ``errorCount``.
+    """
+    # pydantic's own JSON: `input` may hold any object, which `errors()` keeps as is
+    errors = anyenv.load_json(exc.json(include_url=False, include_context=False), return_type=list)
+    if len(errors) <= MAX_REPORTED_ERRORS:
+        return {"errors": errors}
+    return {"errors": errors[:MAX_REPORTED_ERRORS], "errorCount": len(errors)}
 
 
 class RequestError(Exception):

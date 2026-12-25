@@ -2,9 +2,19 @@
 
 import base64
 from collections.abc import Sequence  # noqa: TC003
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import Discriminator, Field, Tag
+from pydantic import (
+    Discriminator,
+    Field,
+    ModelWrapValidatorHandler,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    Tag,
+    model_serializer,
+    model_validator,
+)
+from pydantic.alias_generators import to_camel
 
 from aclientp.schema.agent_plan import PlanEntry, PlanId, PlanUpdateContent  # noqa: TC001
 from aclientp.schema.base import AnnotatedObject
@@ -500,8 +510,42 @@ class TokenUsage(AnnotatedObject):
     update then covers calls to that model only. ``None``: not reported."""
 
 
-class UsageUpdate(AnnotatedObject):
+class _PatchUpdate(AnnotatedObject):
+    """An update with patch fields: omitted leaves the value unchanged, ``null`` clears it.
+
+    Both read as ``None``, told apart by ``model_fields_set``. So a patch field explicitly
+    set to ``None`` is sent as ``null`` (also with ``exclude_none``), and one that was
+    replaced by its default because the peer sent an invalid value counts as omitted.
+    """
+
+    _patch_fields: ClassVar[tuple[str, ...]] = ()
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _forget_invalid_patches(cls, value: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        update = handler(value)
+        if isinstance(value, dict):
+            for name in cls._patch_fields:
+                raw = value.get(to_camel(name), value.get(name))
+                if raw is not None and getattr(update, name) is None:
+                    update.model_fields_set.discard(name)
+        return update
+
+    @model_serializer(mode="wrap")
+    def _keep_cleared(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, Any]:
+        data = handler(self)
+        for name in self._patch_fields:
+            if name in self.model_fields_set and getattr(self, name) is None:
+                data[to_camel(name) if info.by_alias else name] = None
+        return data
+
+
+class UsageUpdate(_PatchUpdate):
     """Context window and cost update for a session."""
+
+    _patch_fields = ("cumulative_usage",)
 
     session_update: Literal["usage_update"] = Field(default="usage_update", init=False)
 
@@ -521,24 +565,27 @@ class UsageUpdate(AnnotatedObject):
     ``"cumulative_usage" in update.model_fields_set``."""
 
 
-class SessionInfoUpdate(AnnotatedObject):
+class SessionInfoUpdate(_PatchUpdate):
     """Incremental update to session metadata.
 
     Used to notify clients of changes to session info (title, timestamps)
     without requiring a full session list refresh.
 
-    Fields that are None are not changed. To update a field, set it to a value.
+    Fields left out are not changed, a field set to ``None`` is cleared (told apart by
+    ``model_fields_set``). To update a field, set it to a value.
     """
+
+    _patch_fields = ("title", "updated_at")
 
     session_update: Literal["session_info_update"] = Field(
         default="session_info_update", init=False
     )
 
     title: DefaultOnError[str | None] = None
-    """New title for the session, or None to leave unchanged."""
+    """New title for the session, or ``None`` to clear it. Leave it out to keep it."""
 
     updated_at: DefaultOnError[str | None] = None
-    """New ISO 8601 timestamp, or None to leave unchanged."""
+    """ISO 8601 time of the last activity, or ``None`` to clear it. Leave it out to keep it."""
 
 
 NoticeSeverity = Literal["info", "warning", "error"] | str

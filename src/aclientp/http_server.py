@@ -85,6 +85,7 @@ SHUTDOWN_TIMEOUT_SECONDS = 5
 """How long a shutdown waits for a client that does not take the end of its streams."""
 
 SESSION_SCOPED_METHODS = frozenset({
+    "session/archive",
     "session/cancel",
     "session/close",
     "session/delete",
@@ -92,9 +93,15 @@ SESSION_SCOPED_METHODS = frozenset({
     "session/load",
     "session/prompt",
     "session/resume",
+    "session/rewind",
     "session/set_config_option",
     "session/set_mode",
     "session/set_model",
+    "session/set_title",
+    "session/status",
+    "session/unarchive",
+    "terminal/cancel",
+    "tool_call/cancel",
 })
 """Client methods whose POST must carry ``Acp-Session-Id``."""
 

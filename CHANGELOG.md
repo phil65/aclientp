@@ -16,6 +16,15 @@
   the first time. Before, tool calls were not announced (`tool_call`), the text of subagents
   was there twice, and finished compactions were missing. If the agent refuses the load, a
   running turn goes on with everything it has sent, also between the load and the refusal.
+- v1 agents can clear a session's title and `updatedAt` and the `cumulativeUsage`: a field
+  explicitly set to `None` in `SessionInfoUpdate` or `UsageUpdate` is sent as `null`. Before, it
+  was left out, which means "unchanged". Leave a field out to keep its value. A received field
+  with an invalid value is no longer in `model_fields_set`, so it doesn't read as cleared.
+- The error for invalid params lists at most 20 validation errors, plus their number as
+  `errorCount`. Before, a list with 100,000 invalid items gave an answer of 14 MB.
+- `HttpTransport`: a request that needs a session but names none, neither in the header nor in
+  the params, is answered with 400 for `session/set_title`, `session/rewind`, `tool_call/cancel`
+  and the other newer methods too, as in the TypeScript and Python SDKs.
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
 - `spawn_stdio_transport`: messages of the agent may have 64 MiB (`max_message_bytes`), before
