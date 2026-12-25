@@ -54,6 +54,7 @@ from aclientp.schema.v2 import (
     Command,
     ConfigOptionUpdate,
     Diff,
+    DiffPatch,
     ForkSessionRequest,
     IdleStateSessionUpdate,
     Implementation,
@@ -92,11 +93,13 @@ from aclientp.schema.v2 import (
     UpdateSessionNotification,
     supports,
 )
+from aclientp.v1_adapter import _translate_diff_to_v1_items
 from aclientp.v1_compat import (
     V1_COMPAT_META_KEY,
     V1_MODE_CONFIG_ID,
     V1_MODEL_CONFIG_ID,
     V1CompatInfo,
+    _normalize_tool_call_content,
     _to_v1_client_capabilities,
     format_rpc_error_detail,
 )
@@ -882,6 +885,11 @@ async def test_complete_v1_turn_with_chunks_plan_diff_permission_mode_system_pro
         assert len(diff_content.changes) == 1
         assert isinstance(diff_content.changes[0], ModifyDiffChange)
         assert diff_content.changes[0].path == "/notes.md"
+        assert isinstance(diff_content.patch, DiffPatch)
+        assert diff_content.patch.text == (
+            "diff --git /notes.md /notes.md\n--- /notes.md\n+++ /notes.md\n@@ -1 +1 @@\n"
+            "-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+        )
 
         cfg_update = next(u for u in updates if isinstance(u, ConfigOptionUpdate))
         mode_cfg = next(o for o in cfg_update.config_options if o.config_id == "mode")
@@ -1649,7 +1657,17 @@ async def test_native_system_prompt_preserved_and_split_chunk_framing() -> None:
     perm_msg = anyenv.load_json(perm_line.decode(), return_type=dict)
     assert perm_msg["params"]["title"] == "Permission required"
     assert perm_msg["params"]["subject"]["toolCall"]["content"] == [
-        {"type": "diff", "changes": [{"operation": "modify", "path": "/a.py"}]}
+        {
+            "type": "diff",
+            "changes": [{"operation": "modify", "path": "/a.py"}],
+            "patch": {
+                "format": "git_patch",
+                "text": (
+                    "diff --git /a.py /a.py\n--- /a.py\n+++ /a.py\n@@ -1 +1 @@\n"
+                    "-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n"
+                ),
+            },
+        }
     ]
 
     await wrapped_writer.aclose()
@@ -2194,6 +2212,43 @@ V1_BASE_CLIENT_CAPS: dict[str, Any] = {
 }
 V1_RESULT = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "v1"}}
 V2_RESULT = {"protocolVersion": 2, "info": {"name": "v2", "version": "2"}, "capabilities": {}}
+
+
+def test_diff_texts_become_a_git_patch() -> None:
+    lines = [f"line {n}\n" for n in range(1, 21)]
+    old, new = "".join(lines), "".join([*lines[:9], "changed\n", *lines[10:]])
+    content = [
+        {"type": "diff", "path": "/work/a b.py", "oldText": old, "newText": new},
+        {"type": "diff", "path": "/work/new.py", "oldText": None, "newText": "one\r\ntwo\x0c2\n"},
+        {"type": "diff", "path": 'C:\\a\t"b".py', "newText": ""},
+        {"type": "diff", "path": "/work/same.py", "oldText": "x\n", "newText": "x\n"},
+    ]
+    diffs = _normalize_tool_call_content(content)
+    assert [diff["changes"][0]["operation"] for diff in diffs] == ["modify", "add", "add", "modify"]
+    assert [diff.get("patch", {}).get("text") for diff in diffs] == [
+        (
+            "diff --git /work/a b.py /work/a b.py\n--- /work/a b.py\t\n+++ /work/a b.py\t\n"
+            "@@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n-line 10\n+changed\n"
+            " line 11\n line 12\n line 13\n"
+        ),
+        (
+            "diff --git /work/new.py /work/new.py\nnew file mode 100644\n--- /dev/null\n"
+            "+++ /work/new.py\n@@ -0,0 +1,2 @@\n+one\r\n+two\x0c2\n"
+        ),
+        'diff --git "C:\\\\a\\t\\"b\\".py" "C:\\\\a\\t\\"b\\".py"\nnew file mode 100644\n',
+        None,
+    ]
+
+
+def test_v1_adapter_reads_the_git_patch_back() -> None:
+    items = [
+        {"type": "diff", "path": "/a b.py", "oldText": "x\n\ny", "newText": "x\n\nz\n"},
+        {"type": "diff", "path": '/ü".py', "oldText": None, "newText": "--- a\n+++ b\n"},
+        {"type": "diff", "path": "C:\\a.py", "oldText": "-x\n", "newText": ""},
+    ]
+    for item in items:
+        [diff] = _normalize_tool_call_content([item])
+        assert _translate_diff_to_v1_items(diff) == [item]
 
 
 def test_to_v1_client_capabilities() -> None:

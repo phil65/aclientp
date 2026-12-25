@@ -28,6 +28,8 @@ from collections import deque
 from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass, field
+import difflib
+import re
 from typing import TYPE_CHECKING, Any, Literal, TypeIs
 
 import anyio
@@ -664,6 +666,47 @@ def _normalize_available_commands(raw: object) -> list[_JsonRecord] | None:
     return out
 
 
+_GIT_QUOTED_CHARS = re.compile(r'[\x00-\x1f\x7f"\\]')
+_GIT_ESCAPES = dict(zip('\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True))
+
+
+def _git_path(path: str) -> str:
+    """``path`` as git writes it: in quotes if it has a quote, backslash or control character."""
+
+    def escape(match: re.Match[str]) -> str:
+        char = match[0]
+        return f"\\{_GIT_ESCAPES.get(char) or format(ord(char), '03o')}"
+
+    quoted = _GIT_QUOTED_CHARS.sub(escape, path)
+    return path if quoted == path else f'"{quoted}"'
+
+
+def _git_patch(path: str, old_text: str | None, new_text: str) -> str | None:
+    """The change of one file in v2's ``git_patch`` format (``None``: nothing changed).
+
+    ``old_text`` is ``None`` for a new file. Unlike git's, the paths are absolute and have
+    no ``a/`` and ``b/`` prefix.
+    """
+    if old_text == new_text:
+        return None
+    name = _git_path(path)
+    header = f"diff --git {name} {name}\n"
+    if old_text is None:
+        header += "new file mode 100644\n"
+    if " " in path:
+        name += "\t"  # As git does: it ends the path
+    hunks = difflib.unified_diff(
+        # Not splitlines(): it also splits at characters that git keeps in the line
+        re.findall(r"[^\n]*\n|[^\n]+", old_text or ""),
+        re.findall(r"[^\n]*\n|[^\n]+", new_text),
+        fromfile="/dev/null" if old_text is None else name,
+        tofile=name,
+    )
+    return header + "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in hunks
+    )
+
+
 def _normalize_tool_call_content(content: object) -> Any:
     if not isinstance(content, list):
         return content
@@ -675,15 +718,18 @@ def _normalize_tool_call_content(content: object) -> Any:
             and not isinstance(item.get("changes"), list)
             and isinstance(path := item.get("path"), str)
         ):
-            normalized.append({
+            old_text, new_text = item.get("oldText"), item.get("newText")
+            diff: _JsonRecord = {
                 "type": "diff",
-                "changes": [
-                    {
-                        "operation": "add" if item.get("oldText") is None else "modify",
-                        "path": path,
-                    }
-                ],
-            })
+                "changes": [{"operation": "add" if old_text is None else "modify", "path": path}],
+            }
+            if (
+                isinstance(new_text, str)
+                and isinstance(old_text, str | None)
+                and (patch := _git_patch(path, old_text, new_text)) is not None
+            ):
+                diff["patch"] = {"format": "git_patch", "text": patch}
+            normalized.append(diff)
         else:
             normalized.append(item)
     return normalized
