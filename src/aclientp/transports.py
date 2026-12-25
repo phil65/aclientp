@@ -395,9 +395,7 @@ async def _serve_http(
     shutdown_event: asyncio.Event | None,
 ) -> None:
     """Run agent as a Streamable HTTP & WebSocket server."""
-    import uvicorn
-
-    from aclientp.http_server import AcpHttpServer
+    from aclientp.http_server import AcpHttpServer, uvicorn_server
     from aclientp.server_auth import check_exposure
 
     check_exposure(
@@ -418,21 +416,20 @@ async def _serve_http(
         max_buffered_bytes=transport.max_buffered_bytes,
         max_output_stall=transport.max_output_stall,
     )
-    config = uvicorn.Config(
-        server.app(), host=transport.host, port=transport.port, log_level="warning"
+    http = uvicorn_server(
+        server, server.app(), host=transport.host, port=transport.port, log_level="warning"
     )
-    uvicorn_server = uvicorn.Server(config)
 
     async def stop_on_shutdown() -> None:
         if shutdown_event is not None:
             await shutdown_event.wait()
-            uvicorn_server.should_exit = True
+            http.should_exit = True
 
     stopper = asyncio.create_task(stop_on_shutdown())
     url = f"http://{transport.host}:{transport.port}{transport.path}"
     logger.info("ACP Streamable HTTP / WebSocket server on %s", url)
     try:
-        await uvicorn_server.serve()
+        await http.serve()
     finally:
         with anyio.CancelScope(shield=True):
             stopper.cancel()

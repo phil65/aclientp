@@ -13,6 +13,8 @@
 - `spawn_stdio_transport`: messages of the agent may have 64 MiB (`max_message_bytes`), before
   16 MiB. A larger one ends the connection with a warning in the log, so waiting requests fail;
   before, it was dropped silently, and the request it answered hung.
+- `HttpTransport` and `aclientp-bridge` shut down while clients are attached: the shutdown ends
+  their streams instead of waiting until they leave.
 - Streamable HTTP client: when a server rejects `initialize` but keeps the connection
   (`Acp-Connection-Id` on the error, as the TypeScript SDK 2.16 server does), a repeated
   `initialize` is sent on that connection, and closing ends it. Before, the retry opened a

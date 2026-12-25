@@ -57,6 +57,7 @@ from aclientp.server_auth import bearer_token_auth, normalize_origin, origin_all
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
+    import socket
 
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from starlette.applications import Starlette
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from starlette.responses import Response
     from starlette.types import Receive, Scope, Send
     from starlette.websockets import WebSocket
+    import uvicorn
 
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,8 @@ DEFAULT_MAX_BUFFERED_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_STALL_SECONDS = 60.0
 """How long a client may take nothing while over the limit before the connection closes."""
 INITIALIZE_TIMEOUT_SECONDS = 60.0
+SHUTDOWN_TIMEOUT_SECONDS = 5
+"""How long a shutdown waits for a client that does not take the end of its streams."""
 
 SESSION_SCOPED_METHODS = frozenset({
     "session/cancel",
@@ -443,8 +447,7 @@ class AcpHttpServer:
 
     async def close(self) -> None:
         """End all connections."""
-        for connection in list(self.connections.values()):
-            await self._remove(connection)
+        await asyncio.gather(*(self._remove(c) for c in list(self.connections.values())))
         # Wait for any stall-triggered removals that already popped their connection.
         if pending := list(self._background):
             await asyncio.gather(*pending, return_exceptions=True)
@@ -756,3 +759,31 @@ class AcpHttpServer:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await sender
                 await self._remove(connection)
+
+
+def uvicorn_server(
+    acp: AcpHttpServer, app: Starlette, *, host: str, port: int, log_level: str
+) -> uvicorn.Server:
+    """A uvicorn server for ``app`` (of ``acp``) that ends the connections on shutdown.
+
+    uvicorn's shutdown waits for open responses, and a client keeps its SSE streams open
+    all the time: only :meth:`AcpHttpServer.close` ends them.
+    """
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            closing = asyncio.create_task(acp.close())
+            try:
+                await super().shutdown(sockets)
+            finally:
+                await closing
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level=log_level,
+        timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
+    )
+    return Server(config)

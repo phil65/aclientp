@@ -309,6 +309,78 @@ async def test_bridge_relays_a_stdio_agent(tmp_path: Path) -> None:
             await task
 
 
+async def test_shutdown_does_not_wait_for_an_attached_client() -> None:
+    port = _free_port()
+    shutdown = asyncio.Event()
+    transport = HttpTransport(host="127.0.0.1", port=port)
+    task = asyncio.create_task(serve(EchoAgent, transport, shutdown_event=shutdown))
+    base = f"http://127.0.0.1:{port}"
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    async with httpx2.AsyncClient(timeout=TIMEOUT) as http:
+        await _wait_until_served(http, base)
+        response = await http.post(f"{base}/acp", json=init)
+        headers = {
+            "Acp-Connection-Id": response.headers["acp-connection-id"],
+            "Accept": "text/event-stream",
+        }
+        async with http.stream("GET", f"{base}/acp", headers=headers) as stream:
+            chunks = stream.aiter_raw()
+            assert await anext(chunks) == b":\n\n"
+            shutdown.set()
+            assert [chunk async for chunk in chunks] == []  # Ended by the server, not cut off
+            await asyncio.wait_for(task, TIMEOUT)
+
+
+EOF_AGENT = """
+import json, pathlib, sys
+
+for line in sys.stdin:
+    answer = {"jsonrpc": "2.0", "id": json.loads(line)["id"], "result": {"protocolVersion": 1}}
+    print(json.dumps(answer), flush=True)
+pathlib.Path(sys.argv[1]).write_text("clean")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM kills on Windows")
+async def test_bridge_ends_on_sigterm_while_a_client_is_attached(tmp_path: Path) -> None:
+    script = tmp_path / "agent.py"
+    script.write_text(EOF_AGENT)
+    marker = tmp_path / "marker"
+    port = _free_port()
+    agent = [sys.executable, str(script), str(marker)]
+    bridge = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "aclientp.bridge", "--port", str(port), "--", *agent
+    )
+    base = f"http://127.0.0.1:{port}"
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    try:
+        async with httpx2.AsyncClient(timeout=TIMEOUT) as http:
+            await _wait_until_served(http, base)
+            response = await http.post(f"{base}/acp", json=init)
+            headers = {
+                "Acp-Connection-Id": response.headers["acp-connection-id"],
+                "Accept": "text/event-stream",
+            }
+            async with http.stream("GET", f"{base}/acp", headers=headers):
+                bridge.terminate()
+                await asyncio.wait_for(bridge.wait(), TIMEOUT)
+    finally:
+        if bridge.returncode is None:
+            bridge.kill()
+            await bridge.wait()
+    assert marker.read_text() == "clean"  # The agent was shut down too
+
+
+async def _wait_until_served(http: httpx2.AsyncClient, url: str) -> None:
+    async with asyncio.timeout(TIMEOUT):
+        while True:
+            try:
+                await http.get(url)
+                break
+            except httpx2.ConnectError:
+                await asyncio.sleep(0.05)
+
+
 async def test_websocket_client_rejected_without_token(url: str) -> None:
     ws_url = url.replace("http://", "ws://")
     with pytest.raises(WebSocketTransportError, match=r"rejected \(401\): Unauthorized"):
