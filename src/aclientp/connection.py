@@ -12,7 +12,7 @@ import anyio
 from pydantic import BaseModel, ValidationError
 import structlog
 
-from aclientp.exceptions import RequestError
+from aclientp.exceptions import RequestError, validation_error_data
 from aclientp.task import (
     DefaultMessageDispatcher,
     InMemoryMessageQueue,
@@ -523,9 +523,9 @@ class Connection:
         except RequestError as exc:
             payload["error"] = exc.to_error_obj()
         except ValidationError as exc:
-            # pydantic's own JSON: `input` may hold any object, which `errors()` keeps as is
-            errors = anyenv.load_json(exc.json(include_url=False, include_context=False))
-            payload["error"] = RequestError.invalid_params({"errors": errors}).to_error_obj()
+            payload["error"] = RequestError.invalid_params(
+                validation_error_data(exc)
+            ).to_error_obj()
         except Exception as exc:
             logger.exception("Unhandled error while handling request", method=method)
             payload["error"] = RequestError.internal_error(_error_data(exc)).to_error_obj()

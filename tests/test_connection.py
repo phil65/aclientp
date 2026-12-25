@@ -13,18 +13,18 @@ import pydantic
 import pytest
 
 from aclientp import RequestError
+from aclientp.agent.connection import AgentSideConnection
 from aclientp.client.connection import ClientSideConnection
 from aclientp.client.implementations.noop_client import NoOpClient
 from aclientp.connection import Connection, StreamEvent
-from aclientp.schema import PromptRequest, TextContentBlock
+from aclientp.schema import PromptRequest, SessionNotification, TextContentBlock
+from aclientp.schema.session_updates import SessionInfoUpdate, UsageUpdate
 from aclientp.task import RpcTask, TaskSupervisor
 from tests.streams import TIMEOUT, Peer, make_streams
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-    from aclientp.schema import SessionNotification
 
 
 async def _noop_handler(method: str, params: Any, is_notification: bool) -> Any:
@@ -641,6 +641,18 @@ async def test_validation_error_with_non_json_input_is_answered() -> None:
     assert isinstance(error["input"], str)
 
 
+@pytest.mark.parametrize(("count", "listed"), [(20, 20), (1000, 20)])
+async def test_validation_errors_of_a_long_list_are_limited(count: int, listed: int) -> None:
+    async def handler(method: str, params: Any, is_notification: bool) -> Any:
+        return PromptRequest.model_validate({"sessionId": "s", "prompt": [0] * count})
+
+    answer = await _answer_of(handler)
+    assert answer["error"]["code"] == -32602
+    data = answer["error"]["data"]
+    assert [error["loc"] for error in data["errors"]] == [["prompt", i] for i in range(listed)]
+    assert data.get("errorCount") == (count if count > listed else None)
+
+
 async def test_observer_returning_a_future_keeps_the_connection_alive() -> None:
     def observer(event: StreamEvent) -> Any:
         future = asyncio.get_running_loop().create_future()
@@ -787,3 +799,34 @@ async def test_client_class_is_used_as_factory() -> None:
 
     assert made == [conn]
     await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("update", "wire"),
+    [
+        (SessionInfoUpdate(title=None), {"title": None}),
+        (SessionInfoUpdate(title="Fix", updated_at=None), {"title": "Fix", "updatedAt": None}),
+        (SessionInfoUpdate(title="Fix"), {"title": "Fix"}),
+        # An invalid value counts as left out, not as cleared
+        (SessionInfoUpdate.model_validate({"title": 5, "updatedAt": None}), {"updatedAt": None}),
+        (
+            UsageUpdate(used=1, size=2, cumulative_usage=None),
+            {"used": 1, "size": 2, "cumulativeUsage": None},
+        ),
+        (
+            UsageUpdate.model_validate({"used": 1, "size": 2, "cumulativeUsage": {}, "cost": None}),
+            {"used": 1, "size": 2},
+        ),
+    ],
+)
+async def test_v1_agent_sends_null_for_cleared_fields(
+    update: SessionInfoUpdate | UsageUpdate, wire: dict[str, Any]
+) -> None:
+    writer, reader, peer = make_streams()
+    conn = AgentSideConnection(lambda _: object(), writer, reader)  # type: ignore[arg-type]
+    try:
+        await conn.session_update(SessionNotification(session_id="s", update=update))
+        sent = (await peer.receive())["params"]["update"]
+    finally:
+        await conn.close()
+    assert sent == {"sessionUpdate": update.session_update, **wire}

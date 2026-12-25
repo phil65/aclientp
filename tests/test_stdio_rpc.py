@@ -385,6 +385,8 @@ async def test_jsonrpc_handler_errors_and_validation_errors_are_answered() -> No
             return {"bad": object()}
         if method == "validate":
             return _Model(x=object())  # type: ignore[arg-type]
+        if method == "validate_list":
+            return pydantic.TypeAdapter(list[int]).validate_python(["x"] * 1000)
         raise ValueError("boom")
 
     async with _pipe_pair(handler) as (_conn, peer):
@@ -396,6 +398,11 @@ async def test_jsonrpc_handler_errors_and_validation_errors_are_answered() -> No
         r2 = await peer.receive()
         assert r2["error"]["code"] == -32602
         assert r2["error"]["data"]["errors"][0]["loc"] == ["x"]
+        assert "errorCount" not in r2["error"]["data"]
+
+        peer.send({"jsonrpc": "2.0", "id": 5, "method": "validate_list"})
+        many = (await peer.receive())["error"]["data"]
+        assert (len(many["errors"]), many["errorCount"]) == (20, 1000)
 
         peer.send({"jsonrpc": "2.0", "id": 3, "method": "explode"})
         r3 = await peer.receive()

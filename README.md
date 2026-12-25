@@ -499,7 +499,7 @@ and claude-agent-acp) by commit; `refs` lists the upstream commits since each pi
 a compare link.
 
 The official Python SDK is pinned in `schema/references.toml` as well (last reviewed
-`a354c78`, 2026-12-23): `refs` lists its commits since, so check them for bug fixes
+`fe8b042`, 2026-12-25): `refs` lists its commits since, so check them for bug fixes
 (transport, connection lifecycle, deserialization) when moving schema pins. Moving the
 pin with `refs --update python-sdk` records the next review.
 

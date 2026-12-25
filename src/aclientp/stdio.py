@@ -30,7 +30,7 @@ from aclientp.connection import (
     _error_data,
     current_request_id,
 )
-from aclientp.exceptions import RequestError
+from aclientp.exceptions import RequestError, validation_error_data
 from aclientp.transports import (
     _make_stderr_callback,
     _merge_environment,
@@ -235,11 +235,7 @@ class StdioRpcConnection:
                         ) from exc
                     raise RpcError(exc.code, str(exc), data=data) from exc
                 except ValidationError as exc:
-                    data = (
-                        b'{"errors":'
-                        + exc.json(include_url=False, include_context=False).encode()
-                        + b"}"
-                    )
+                    data = _encode_json_bytes(validation_error_data(exc))
                     raise RpcError.invalid_params(data=data) from exc
                 except Exception as exc:
                     logger.exception("Unhandled error while handling request %s", msg.method)

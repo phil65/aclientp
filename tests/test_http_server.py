@@ -226,6 +226,9 @@ async def test_protocol_errors_and_auth(url: str) -> None:
         }
         missing = await http.post(url, json=prompt, headers=conn_headers)
         assert (missing.status_code, missing.text) == (400, "Missing Acp-Session-Id")
+        rewind = {**prompt, "method": "session/rewind", "params": {}}
+        missing = await http.post(url, json=rewind, headers=conn_headers)
+        assert (missing.status_code, missing.text) == (400, "Missing Acp-Session-Id")
         bad_type = await http.post(url, content="{}", headers=conn_headers)
         assert bad_type.status_code == 415
         # One receiver per stream; unknown connections are 404
