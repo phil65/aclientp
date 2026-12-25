@@ -53,6 +53,7 @@ from anyio.abc import ByteReceiveStream, ByteSendStream
 
 from aclientp._json import decode_object
 from aclientp.server_auth import bearer_token_auth, normalize_origin, origin_allowed
+from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
 
 if TYPE_CHECKING:
@@ -784,6 +785,7 @@ def uvicorn_server(
         host=host,
         port=port,
         log_level=log_level,
+        ws_max_size=MAX_MESSAGE_BYTES,
         timeout_graceful_shutdown=SHUTDOWN_TIMEOUT_SECONDS,
     )
     return Server(config)

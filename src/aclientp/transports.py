@@ -380,7 +380,9 @@ async def _serve_websocket(
             logger.info("WebSocket client disconnected")
 
     logger.info("Starting WebSocket server on ws://%s:%d", host, port)
-    async with websockets.serve(handle_client, host, port, process_request=guard):
+    async with websockets.serve(
+        handle_client, host, port, process_request=guard, max_size=MAX_MESSAGE_BYTES
+    ):
         logger.info("WebSocket server running on ws://%s:%d", host, port)
         await shutdown.wait()
 
@@ -443,12 +445,12 @@ class _WebSocketReadStream(ByteReceiveStream):
 
     def __init__(self, websocket: Any) -> None:
         self._websocket = websocket
-        self._buffer = b""
+        self._buffer = memoryview(b"")  # Slicing bytes would copy a large message each time
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         # If we have buffered data, return it
         if self._buffer:
-            data = self._buffer[:max_bytes]
+            data = bytes(self._buffer[:max_bytes])
             self._buffer = self._buffer[max_bytes:]
             return data
 
@@ -459,7 +461,7 @@ class _WebSocketReadStream(ByteReceiveStream):
                 message = message.decode(errors="replace")
             # One frame is one message: one line of the JSON-RPC line protocol
             message = single_line(message).encode() + b"\n"
-            self._buffer = message[max_bytes:]
+            self._buffer = memoryview(message)[max_bytes:]
             return message[:max_bytes]
         except Exception as e:
             raise anyio.EndOfStream from e

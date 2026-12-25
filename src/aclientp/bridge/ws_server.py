@@ -19,6 +19,7 @@ import websockets
 from aclientp._json import decode_object
 from aclientp.server_auth import check_exposure
 from aclientp.transports import spawn_stdio_transport, websocket_handshake_guard
+from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
 
 if TYPE_CHECKING:
@@ -175,7 +176,11 @@ class ACPWebSocketServer:
             forward_task = asyncio.create_task(self._agent_to_websocket())
             try:
                 async with websockets.serve(
-                    self._handle_client, self.host, self.port, process_request=guard
+                    self._handle_client,
+                    self.host,
+                    self.port,
+                    process_request=guard,
+                    max_size=MAX_MESSAGE_BYTES,
                 ):
                     logger.info("WebSocket server running on ws://%s:%d", self.host, self.port)
                     await self._shutdown.wait()
