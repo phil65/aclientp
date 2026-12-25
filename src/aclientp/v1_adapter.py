@@ -75,10 +75,15 @@ from collections import deque
 import contextlib
 from dataclasses import dataclass, field
 import re
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from aclientp._v1_common import (
     INTERNAL_ERROR,
@@ -259,12 +264,28 @@ class _SubagentRefItem:
 type _StoredContentItem = _StaticContentItem | _TerminalRefItem | _SubagentRefItem
 
 
+SNAPSHOT_INTERVAL_SECONDS = 0.15
+"""Minimum interval between repeated full-snapshot ``tool_call_update`` frames."""
+
+MAX_TERMINAL_OUTPUT_BYTES = 64 * 1024
+"""Maximum terminal output retained per terminal for v1 snapshot rendering (tail)."""
+
+MAX_SUBAGENT_TEXT_CHARS = 64 * 1024
+"""Maximum subagent text retained per parent tool call for v1 snapshot rendering (tail)."""
+
+_TRUNCATED_PREFIX = "[... output truncated ...]\n"
+_UTF8_CONT_MASK = 0xC0
+_UTF8_CONT_VALUE = 0x80
+
+
 @dataclass(slots=True)
 class _ToolCallState:
     tool_call_id: str
     started: bool = False
     title: str | None = None
     items: list[_StoredContentItem] = field(default_factory=list)
+    last_snapshot_at: float | None = None
+    snapshot_dirty: bool = False
 
 
 @dataclass(slots=True)
@@ -273,7 +294,34 @@ class _TerminalState:
     command: str | None = None
     cwd: str | None = None
     output_bytes: bytearray = field(default_factory=bytearray)
+    output_truncated: bool = False
     exit_status: JsonRecord | None = None
+
+    def append_output(self, data: bytes, max_bytes: int) -> None:
+        if not data:
+            return
+        if len(data) >= max_bytes:
+            self.output_bytes = bytearray(data[-max_bytes:])
+            self.output_truncated = True
+        else:
+            self.output_bytes.extend(data)
+            if len(self.output_bytes) > max_bytes:
+                del self.output_bytes[:-max_bytes]
+                self.output_truncated = True
+        if self.output_truncated:
+            trim = 0
+            while (
+                trim < len(self.output_bytes)
+                and (self.output_bytes[trim] & _UTF8_CONT_MASK) == _UTF8_CONT_VALUE
+            ):
+                trim += 1
+            if trim:
+                del self.output_bytes[:trim]
+
+    def set_output(self, data: bytes, max_bytes: int) -> None:
+        self.output_bytes.clear()
+        self.output_truncated = False
+        self.append_output(data, max_bytes)
 
 
 _CHILD_TOOL_END_PREFIXES: dict[str, str] = {
@@ -295,7 +343,9 @@ class _ChildSessionState:
     parent_session_id: str
     parent_tool_call_id: str | None = None
     title: str | None = None
-    text_parts: list[str] = field(default_factory=list)
+    text_parts: deque[str] = field(default_factory=deque)
+    text_len: int = 0
+    text_truncated: bool = False
     streamed_message_ids: set[str] = field(default_factory=set)
     tool_calls: dict[str, _ChildToolCallState] = field(default_factory=dict)
     in_thought: bool = False
@@ -303,22 +353,49 @@ class _ChildSessionState:
     writer: str | None = None
     """The session the last text is from: this one, or a child of it."""
 
-    def turn_to(self, writer: str) -> None:
+    def _append_text(self, delta: str, max_chars: int) -> None:
+        if not delta:
+            return
+        self.text_parts.append(delta)
+        self.text_len += len(delta)
+        if self.text_len > max_chars:
+            self.text_truncated = True
+            excess = self.text_len - max_chars
+            while self.text_parts and excess > 0:
+                head = self.text_parts[0]
+                if len(head) <= excess:
+                    self.text_parts.popleft()
+                    self.text_len -= len(head)
+                    excess -= len(head)
+                else:
+                    self.text_parts[0] = head[excess:]
+                    self.text_len -= excess
+                    excess = 0
+
+    def render_text(self) -> str:
+        if not self.text_parts and not self.text_truncated:
+            return ""
+        text = "".join(self.text_parts)
+        return (_TRUNCATED_PREFIX + text) if self.text_truncated else text
+
+    def turn_to(self, writer: str, max_chars: int = MAX_SUBAGENT_TEXT_CHARS) -> None:
         """The next text is from session ``writer``: on a new line if it is another one."""
         if self.writer not in (None, writer):
             self.in_thought = False
             self.thought_line_open = False
             if not self._ends_with_newline():
-                self.text_parts.append("\n")
+                self._append_text("\n", max_chars)
         self.writer = writer
 
     def _ends_with_newline(self) -> bool:
         return not self.text_parts or self.text_parts[-1].endswith("\n")
 
-    def append_message(self, text: str, writer: str) -> str:
+    def append_message(
+        self, text: str, writer: str, max_chars: int = MAX_SUBAGENT_TEXT_CHARS
+    ) -> str:
         if not text:
             return ""
-        self.turn_to(writer)
+        self.turn_to(writer, max_chars)
         parts: list[str] = []
         if self.in_thought:
             self.in_thought = False
@@ -327,13 +404,15 @@ class _ChildSessionState:
                 parts.append("\n")
         parts.append(text)
         delta = "".join(parts)
-        self.text_parts.append(delta)
+        self._append_text(delta, max_chars)
         return delta
 
-    def append_thought(self, text: str, writer: str) -> str:
+    def append_thought(
+        self, text: str, writer: str, max_chars: int = MAX_SUBAGENT_TEXT_CHARS
+    ) -> str:
         if not text:
             return ""
-        self.turn_to(writer)
+        self.turn_to(writer, max_chars)
         parts: list[str] = []
         ends_nl = self._ends_with_newline()
         for segment in text.splitlines(keepends=True):
@@ -354,18 +433,18 @@ class _ChildSessionState:
                 ends_nl = False
         self.in_thought = True
         delta = "".join(parts)
-        self.text_parts.append(delta)
+        self._append_text(delta, max_chars)
         return delta
 
-    def append_line(self, line: str, writer: str) -> str:
+    def append_line(self, line: str, writer: str, max_chars: int = MAX_SUBAGENT_TEXT_CHARS) -> str:
         if not line:
             return ""
-        self.turn_to(writer)
+        self.turn_to(writer, max_chars)
         self.in_thought = False
         self.thought_line_open = False
         prefix = "" if self._ends_with_newline() else "\n"
         delta = f"{prefix}{line}\n"
-        self.text_parts.append(delta)
+        self._append_text(delta, max_chars)
         return delta
 
 
@@ -1398,8 +1477,11 @@ def _render_terminal(term: _TerminalState) -> str:
     parts: list[str] = []
     if term.command:
         parts.append(f"$ {term.command}")
-    if term.output_bytes:
-        parts.append(term.output_bytes.decode("utf-8", errors="replace"))
+    if term.output_bytes or term.output_truncated:
+        text = term.output_bytes.decode("utf-8", errors="replace")
+        if term.output_truncated:
+            text = _TRUNCATED_PREFIX + text
+        parts.append(text)
     if term.exit_status is not None:
         raw_code = term.exit_status.get("exitCode")
         raw_sig = term.exit_status.get("signal")
@@ -1559,7 +1641,14 @@ def _looks_like(updates: list[JsonRecord], prompt: Any) -> bool:
 class _V1AdapterBridge:
     """Shared protocol state and bidirectional translator for a v2 agent serving v1 clients."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        snapshot_interval: float = 0.0,
+        max_terminal_output_bytes: int = MAX_TERMINAL_OUTPUT_BYTES,
+        max_subagent_text_chars: int = MAX_SUBAGENT_TEXT_CHARS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.mode: CompatMode = "pending"
         self.client_supports_prompt_suggestions = False
         self.client_supports_token_usage = False
@@ -1568,6 +1657,10 @@ class _V1AdapterBridge:
         self.child_sessions: dict[str, _ChildSessionState] = {}
         self._perm_seq = 0
         self.write_lock = asyncio.Lock()
+        self.snapshot_interval = snapshot_interval
+        self.max_terminal_output_bytes = max_terminal_output_bytes
+        self.max_subagent_text_chars = max_subagent_text_chars
+        self._clock = clock
 
     def _get_session(self, session_id: str) -> _SessionState:
         state = self.sessions.get(session_id)
@@ -1685,6 +1778,7 @@ class _V1AdapterBridge:
                 # Text without a tool call was sent as a message already
                 if child is None or self._text_owner(child).parent_tool_call_id is not None:
                     frames += translated
+            frames.extend(self._flush_session_snapshots(history.session_id, session))
             return frames
         session.tool_calls |= history.tool_calls
         session.terminals |= history.terminals
@@ -1760,12 +1854,66 @@ class _V1AdapterBridge:
                 })
             elif isinstance(item, _SubagentRefItem):
                 child = self.child_sessions.get(item.child_session_id)
-                if child is not None and child.text_parts:
+                if child is not None and (text := child.render_text()):
                     rendered.append({
                         "type": "content",
-                        "content": {"type": "text", "text": "".join(child.text_parts)},
+                        "content": {"type": "text", "text": text},
                     })
         return rendered
+
+    def _maybe_emit_tool_call_snapshot(
+        self,
+        session_id: str,
+        session: _SessionState,
+        tc: _ToolCallState,
+        *,
+        force: bool,
+    ) -> bytes | None:
+        now = self._clock()
+        if (
+            not force
+            and self.snapshot_interval > 0
+            and tc.last_snapshot_at is not None
+            and (now - tc.last_snapshot_at) < self.snapshot_interval
+        ):
+            tc.snapshot_dirty = True
+            return None
+        tc.snapshot_dirty = False
+        tc.last_snapshot_at = now
+        return self._encode_session_update(
+            session_id,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tc.tool_call_id,
+                "content": self._render_tool_call_items(session, tc.items),
+            },
+        )
+
+    def _flush_session_snapshots(
+        self,
+        session_id: str,
+        session: _SessionState,
+    ) -> list[bytes]:
+        frames: list[bytes] = []
+        for tc in session.tool_calls.values():
+            if tc.started and tc.snapshot_dirty:
+                frame = self._maybe_emit_tool_call_snapshot(session_id, session, tc, force=True)
+                if frame is not None:
+                    frames.append(frame)
+        return frames
+
+    def has_dirty_snapshots(self) -> bool:
+        return any(
+            tc.started and tc.snapshot_dirty
+            for session in self.sessions.values()
+            for tc in session.tool_calls.values()
+        )
+
+    def flush_dirty_snapshots(self) -> list[bytes]:
+        frames: list[bytes] = []
+        for session_id, session in self.sessions.items():
+            frames.extend(self._flush_session_snapshots(session_id, session))
+        return frames
 
     # --- Incoming (client -> agent) --------------------------------------------------
 
@@ -2170,7 +2318,10 @@ class _V1AdapterBridge:
         if isinstance(meta := result.get("_meta"), dict):
             v1_result["_meta"] = meta
 
-        frames = [encode_frame({"jsonrpc": "2.0", "id": msg["id"], "result": v1_result})]
+        frames: list[bytes] = []
+        if session_id and (session := self.sessions.get(session_id)) is not None:
+            frames.extend(self._flush_session_snapshots(session_id, session))
+        frames.append(encode_frame({"jsonrpc": "2.0", "id": msg["id"], "result": v1_result}))
 
         # v1 setup responses do not carry availableCommands; deliver via session/update.
         if (
@@ -2230,7 +2381,7 @@ class _V1AdapterBridge:
             case "agent_message" | "agent_thought":
                 frames = self._translate_message_upsert(session_id, session, update)
             case "state_update":
-                frames = self._translate_state_update(session, update)
+                frames = self._translate_state_update(session_id, session, update)
             case "tool_call_update":
                 frames = self._translate_tool_call_update(session_id, session, update)
             case "tool_call_content_chunk":
@@ -2271,6 +2422,8 @@ class _V1AdapterBridge:
                 # Same shape in both versions; v1 agents must not send it unasked.
                 session.token_usage_sent = True
                 frames = [self._encode_session_update(session_id, update)]
+            case "replay_complete":
+                frames = self._flush_session_snapshots(session_id, session)
             case _:
                 # replay_complete, plan_removed, session_message, session_message_chunk,
                 # cursor_update, session_rewound, compaction_summary_chunk, unadvertised
@@ -2389,6 +2542,7 @@ class _V1AdapterBridge:
 
     def _translate_state_update(
         self,
+        session_id: str,
         session: _SessionState,
         update: JsonRecord,
     ) -> list[bytes]:
@@ -2403,11 +2557,13 @@ class _V1AdapterBridge:
             # An agent in transition sends both; the client must not count them twice.
             session.token_usage_sent = False
             update = {k: v for k, v in update.items() if k != "usage"}
+        frames: list[bytes] = []
         if state == "idle":
             session.idles += 1
             session.last_idle = update
+            frames.extend(self._flush_session_snapshots(session_id, session))
         if state != "idle" or not session.pending_prompts:
-            return []
+            return frames
         # `idle` means no foreground work is left: every prompt the agent accepted
         # before it is done, whether it got a turn of its own (queued) or was folded
         # into the running one (steered). Prompts not accepted yet stay held; if work
@@ -2417,7 +2573,6 @@ class _V1AdapterBridge:
                 held.early_idle = update
         done = [held for held in session.pending_prompts if held.accepted]
         session.pending_prompts = deque(h for h in session.pending_prompts if not h.accepted)
-        frames: list[bytes] = []
         for held in done:
             if not held.answered:
                 held.answered = True
@@ -2510,8 +2665,15 @@ class _V1AdapterBridge:
                                 linked_child_title = child.title
                 tc.items = new_items
                 rendered = self._render_tool_call_items(session, tc.items)
+                tc.snapshot_dirty = False
                 if rendered or not new_items:
                     v1_update["content"] = rendered
+        elif tc.snapshot_dirty and (
+            update.get("status") in ("completed", "failed", "cancelled") or "rawOutput" in update
+        ):
+            tc.snapshot_dirty = False
+            tc.last_snapshot_at = self._clock()
+            v1_update["content"] = self._render_tool_call_items(session, tc.items)
 
         if isinstance(meta := update.get("_meta"), dict):
             v1_update["_meta"] = meta
@@ -2595,6 +2757,8 @@ class _V1AdapterBridge:
         session_id: str,
         session: _SessionState,
         terminal_id: str,
+        *,
+        force: bool = True,
     ) -> list[bytes]:
         refs = session.terminal_tool_calls.get(terminal_id)
         if not refs:
@@ -2604,16 +2768,9 @@ class _V1AdapterBridge:
             tc = session.tool_calls.get(tool_call_id)
             if tc is None or not tc.started:
                 continue
-            frames.append(
-                self._encode_session_update(
-                    session_id,
-                    {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": tool_call_id,
-                        "content": self._render_tool_call_items(session, tc.items),
-                    },
-                )
-            )
+            frame = self._maybe_emit_tool_call_snapshot(session_id, session, tc, force=force)
+            if frame is not None:
+                frames.append(frame)
         return frames
 
     def _translate_terminal_update(
@@ -2634,13 +2791,14 @@ class _V1AdapterBridge:
             raw_out = update["output"]
             if raw_out is None:
                 term.output_bytes.clear()
+                term.output_truncated = False
             elif isinstance(raw_out, dict) and isinstance(data := raw_out.get("data"), str):
                 with contextlib.suppress(ValueError):
-                    term.output_bytes = bytearray(base64.b64decode(data))
+                    term.set_output(base64.b64decode(data), self.max_terminal_output_bytes)
         if "exitStatus" in update:
             raw_exit = update["exitStatus"]
             term.exit_status = dict(raw_exit) if isinstance(raw_exit, dict) else None
-        return self._emit_terminal_tool_call_updates(session_id, session, terminal_id)
+        return self._emit_terminal_tool_call_updates(session_id, session, terminal_id, force=True)
 
     def _translate_terminal_output_chunk(
         self,
@@ -2654,10 +2812,20 @@ class _V1AdapterBridge:
             return []
         term = self._get_terminal(session, terminal_id)
         try:
-            term.output_bytes.extend(base64.b64decode(data))
+            term.append_output(base64.b64decode(data), self.max_terminal_output_bytes)
         except ValueError:
             return []
-        return self._emit_terminal_tool_call_updates(session_id, session, terminal_id)
+        return self._emit_terminal_tool_call_updates(session_id, session, terminal_id, force=False)
+
+    def _flush_owner_snapshot(self, visible: str, owner: _ChildSessionState) -> list[bytes]:
+        if owner.parent_tool_call_id is None:
+            return []
+        parent = self._get_session(visible)
+        tc = parent.tool_calls.get(owner.parent_tool_call_id)
+        if tc is not None and tc.started and tc.snapshot_dirty:
+            frame = self._maybe_emit_tool_call_snapshot(visible, parent, tc, force=True)
+            return [frame] if frame is not None else []
+        return []
 
     def _translate_subagent_update(
         self,
@@ -2688,9 +2856,13 @@ class _V1AdapterBridge:
                     "toolCallId": tc.tool_call_id,
                     "title": child.title,
                 }
-                if child.text_parts:
+                if child.text_parts or child.text_truncated:
+                    tc.snapshot_dirty = False
+                    tc.last_snapshot_at = self._clock()
                     v1_upd["content"] = self._render_tool_call_items(parent, tc.items)
                 return [self._encode_session_update(visible, v1_upd)]
+        if update.get("state") == "idle" and (visible := self._visible_session(child_id)):
+            return self._flush_owner_snapshot(visible, self._text_owner(child))
         return []
 
     def _translate_child_token_usage(
@@ -2720,6 +2892,11 @@ class _V1AdapterBridge:
         if kind == "token_usage":
             return self._translate_child_token_usage(visible, update)
         owner = self._text_owner(child)
+        if kind == "state_update":
+            return (
+                self._flush_owner_snapshot(visible, owner) if update.get("state") == "idle" else []
+            )
+        max_chars = self.max_subagent_text_chars
         delta = ""
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -2731,14 +2908,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = owner.append_message(text, writer)
+                delta = owner.append_message(text, writer, max_chars)
         elif kind == "agent_message":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        owner.append_message(text, writer)
+                        owner.append_message(text, writer, max_chars)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2757,14 +2934,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = owner.append_thought(text, writer)
+                delta = owner.append_thought(text, writer, max_chars)
         elif kind == "agent_thought":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        owner.append_thought(text, writer)
+                        owner.append_thought(text, writer, max_chars)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2793,15 +2970,15 @@ class _V1AdapterBridge:
                     child.tool_calls[tc_id] = tc_state
                     if end_icon is not None:
                         tc_state.ended = True
-                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer, max_chars)
                     else:
-                        delta = owner.append_line(f"🔧 {tc_state.title}", writer)
+                        delta = owner.append_line(f"🔧 {tc_state.title}", writer, max_chars)
                 else:
                     if isinstance(raw_title, str) and raw_title:
                         tc_state.title = raw_title
                     if end_icon is not None and not tc_state.ended:
                         tc_state.ended = True
-                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer, max_chars)
 
         if not delta:
             return []
@@ -2817,18 +2994,12 @@ class _V1AdapterBridge:
             ]
         parent = self._get_session(visible)
         tc = parent.tool_calls.get(owner.parent_tool_call_id)
-        if tc is None or not tc.started:
-            return []
-        return [
-            self._encode_session_update(
-                visible,
-                {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": tc.tool_call_id,
-                    "content": self._render_tool_call_items(parent, tc.items),
-                },
-            )
-        ]
+        frame = (
+            self._maybe_emit_tool_call_snapshot(visible, parent, tc, force=False)
+            if tc is not None and tc.started
+            else None
+        )
+        return [frame] if frame is not None else []
 
     def _translate_notice_update(self, session_id: str, update: JsonRecord) -> list[bytes]:
         text = _format_notice_text(update)
@@ -3013,6 +3184,35 @@ class _V1AdapterWriter(ByteSendStream):
         self._inner = inner
         self._bridge = bridge
         self._pending: list[bytes] = []
+        self._flush_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def _sync_flush_timer(self) -> None:
+        if self._closed or self._bridge.snapshot_interval <= 0 or self._bridge.mode == "v2":
+            return
+        if self._bridge.has_dirty_snapshots():
+            if self._flush_task is None or self._flush_task.done():
+                self._flush_task = asyncio.create_task(self._flush_after_interval())
+        elif self._flush_task is not None and not self._flush_task.done():
+            self._flush_task.cancel()
+            self._flush_task = None
+
+    async def _flush_after_interval(self) -> None:
+        try:
+            await asyncio.sleep(self._bridge.snapshot_interval)
+            if self._closed or self._bridge.mode == "v2":
+                return
+            frames = self._bridge.flush_dirty_snapshots()
+            if frames:
+                async with self._bridge.write_lock:
+                    for out_frame in frames:
+                        await self._inner.send(out_frame)
+        except asyncio.CancelledError, anyio.ClosedResourceError, anyio.BrokenResourceError:
+            pass
+        finally:
+            self._flush_task = None
+            if not self._closed and self._bridge.has_dirty_snapshots():
+                self._sync_flush_timer()
 
     async def send(self, item: bytes) -> None:
         if self._bridge.mode == "v2" and not self._pending:
@@ -3039,13 +3239,19 @@ class _V1AdapterWriter(ByteSendStream):
                 await self._inner.send(raw_line)
             return
         outgoing = self._bridge.handle_outgoing(msg, raw_line)
-        if not outgoing:
-            return
-        async with self._bridge.write_lock:
-            for out_frame in outgoing:
-                await self._inner.send(out_frame)
+        if outgoing:
+            async with self._bridge.write_lock:
+                for out_frame in outgoing:
+                    await self._inner.send(out_frame)
+        self._sync_flush_timer()
 
     async def aclose(self) -> None:
+        self._closed = True
+        if self._flush_task is not None:
+            self._flush_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._flush_task
+            self._flush_task = None
         await self._inner.aclose()
 
 
@@ -3153,7 +3359,7 @@ def _wrap_v1_client_with_bridge(
     writer: ByteSendStream,
     reader: ByteReceiveStream,
 ) -> tuple[ByteSendStream, ByteReceiveStream, _V1AdapterBridge]:
-    bridge = _V1AdapterBridge()
+    bridge = _V1AdapterBridge(snapshot_interval=SNAPSHOT_INTERVAL_SECONDS)
     return _V1AdapterWriter(writer, bridge), _V1AdapterReader(reader, writer, bridge), bridge
 
 
