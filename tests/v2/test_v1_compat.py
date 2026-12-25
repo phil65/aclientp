@@ -46,6 +46,7 @@ from aclientp.schema import (
 from aclientp.schema.v2 import (
     AgentMessageChunk,
     AgentThoughtChunk,
+    AuthMethodTerminal,
     AvailableCommandsUpdate,
     BooleanSessionConfigOption,
     CancelSessionNotification,
@@ -55,12 +56,15 @@ from aclientp.schema.v2 import (
     ConfigOptionUpdate,
     Diff,
     DiffPatch,
+    EnvVariable,
     ForkSessionRequest,
     IdleStateSessionUpdate,
     Implementation,
     InitializeRequest,
     InitializeResponse,
     ListSessionsRequest,
+    LoginAuthRequest,
+    LogoutAuthRequest,
     McpServerAcp,
     McpServerStdio,
     MessageMcpRequest,
@@ -2400,6 +2404,64 @@ async def test_the_repeated_initialize_waits_for_a_write_in_progress() -> None:
     answer = anyenv.load_json((await asyncio.wait_for(reading, TIMEOUT)).decode())
     assert answer["result"]["info"]["name"] == "v2"  # not the refusal
     await compat_reader.aclose()
+
+
+async def _initialized_v1(
+    result: dict[str, Any],
+) -> tuple[V2ClientSideConnection, Peer, InitializeResponse]:
+    """A v2 client connected to a v1 agent (``Peer``) that answered with ``result``."""
+    writer, reader, peer = make_streams()
+    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    request = InitializeRequest(protocol_version=2, info=INFO)
+    call = asyncio.create_task(conn.initialize(request))
+    message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+    await peer.send({
+        "jsonrpc": "2.0",
+        "id": message["id"],
+        "result": {"protocolVersion": 1, **result},
+    })
+    return conn, peer, await asyncio.wait_for(call, TIMEOUT)
+
+
+@pytest.mark.parametrize("logout", [True, False])
+async def test_login_and_logout_use_the_v1_methods(logout: bool) -> None:
+    capabilities = {"auth": {"logout": {}}} if logout else {}
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": capabilities})
+    try:
+        login = asyncio.create_task(conn.login(LoginAuthRequest(method_id="browser")))
+        message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert (message["method"], message["params"]) == ("authenticate", {"methodId": "browser"})
+        await peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        await asyncio.wait_for(login, TIMEOUT)
+
+        if not logout:
+            with pytest.raises(RequestError, match="auth/logout is not supported by this ACP v1"):
+                await asyncio.wait_for(conn.logout(LogoutAuthRequest()), TIMEOUT)
+            return
+        call = asyncio.create_task(conn.logout(LogoutAuthRequest()))
+        message = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert message["method"] == "logout"
+        await peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+        await asyncio.wait_for(call, TIMEOUT)
+    finally:
+        await conn.close()
+
+
+async def test_terminal_auth_methods_keep_args_and_env() -> None:
+    method = {"type": "terminal", "id": "tui", "name": "Terminal"}
+    conn, _, init = await _initialized_v1({
+        "authMethods": [{**method, "args": ["login"], "env": {"A": "1"}}, method]
+    })
+    await conn.close()
+    assert init.auth_methods == [
+        AuthMethodTerminal(
+            method_id="tui",
+            name="Terminal",
+            args=["login"],
+            env=[EnvVariable(name="A", value="1")],
+        ),
+        AuthMethodTerminal(method_id="tui", name="Terminal"),
+    ]
 
 
 @pytest.mark.parametrize("codes", [(-32000,), (-32602, -32602)])

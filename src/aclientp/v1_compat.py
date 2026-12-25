@@ -472,6 +472,15 @@ def _normalize_initialize_result(
                 entry["description"] = desc
             if isinstance(m_meta := method.get("_meta"), dict):
                 entry["_meta"] = m_meta
+            if method_type == "terminal":
+                if isinstance(raw_args := method.get("args"), list):
+                    entry["args"] = [arg for arg in raw_args if isinstance(arg, str)]
+                if isinstance(raw_env := method.get("env"), dict):
+                    entry["env"] = [
+                        {"name": key, "value": value}
+                        for key, value in raw_env.items()
+                        if isinstance(value, str)
+                    ]
             auth_methods.append(entry)
 
     info_src = result.get("info")
@@ -811,6 +820,7 @@ class _V1CompatBridge:
         self.supports_resume = False
         self.supports_list = False
         self.supports_close = False
+        self.supports_logout = False
         self.native_system_prompt = False
         self.antigravity_system_prompt = False
         self.prompt_seq = 0
@@ -934,6 +944,20 @@ class _V1CompatBridge:
                         antigravity_system_prompt=self.antigravity_system_prompt,
                     ),
                 }
+            case "auth/login":
+                result = {**msg, "method": "authenticate"}
+            case "auth/logout" if self.supports_logout:
+                result = {**msg, "method": "logout"}
+            case "auth/logout":
+                self.enqueue_message({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": _METHOD_NOT_FOUND,
+                        "message": "auth/logout is not supported by this ACP v1 agent",
+                    },
+                })
+                result = None
             case "session/list" if not self.supports_list:
                 self.enqueue_message({
                     "jsonrpc": "2.0",
@@ -1202,6 +1226,11 @@ class _V1CompatBridge:
             self.supports_close = (
                 isinstance(session_caps, dict)
                 and _to_capability_marker(session_caps.get("close")) is not None
+            )
+            auth_caps = agent_caps.get("auth") if isinstance(agent_caps, dict) else None
+            self.supports_logout = (
+                isinstance(auth_caps, dict)
+                and _to_capability_marker(auth_caps.get("logout")) is not None
             )
             self.native_system_prompt = isinstance(session_caps, dict) and isinstance(
                 session_caps.get("systemPrompt"), dict

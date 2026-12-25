@@ -5,6 +5,9 @@
 - Fixed (`wrap_v1_compat`): the old and new text of a v1 agent's diffs reach the client, as a
   `git_patch` in `Diff.patch`. Before, a tool call or permission request showed only the path
   of the file that changed.
+- Fixed (`wrap_v1_compat`): login to a v1 agent. `auth/login` and `auth/logout` are sent as
+  v1's `authenticate` and `logout` (an agent without `auth.logout` never sees the latter: it
+  is answered `-32601`), and terminal auth methods keep their `args` and `env`.
 - `v1_adapter`: a v1 client sees the user messages of others: of another client on the same
   session, or inserted by the agent. Before, every live `user_message` was dropped; now only
   the echo of the client's own prompts is (told by the `messageId` of the prompt's response).
