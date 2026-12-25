@@ -167,6 +167,8 @@ class _InFlightInitialize:
 class _InFlightSessionSetup:
     method: str  # "session/new", "session/load", "session/resume", "session/fork"
     session_id: str | None = None
+    history: _History | None = None
+    """What a ``session/load`` made the adapter forget, for the case that it is refused."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +400,18 @@ class _SessionState:
     def unanswered(self) -> list[_HeldPrompt]:
         """The client's prompts whose ``messageId`` is not known yet."""
         return [held for held in self.pending_prompts if not held.accepted]
+
+
+@dataclass(frozen=True, slots=True)
+class _History:
+    """What was sent of a session and its child sessions, see ``_forget_history``."""
+
+    streamed_message_ids: set[str]
+    tool_calls: dict[str, _ToolCallState]
+    terminals: dict[str, _TerminalState]
+    terminal_tool_calls: dict[str, set[str]]
+    compactions: dict[str, str]
+    children: dict[str, _ChildSessionState]
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -1590,15 +1604,27 @@ class _V1AdapterBridge:
         children = self.child_sessions.items()
         return [child for key, child in children if self._visible_session(key) == session_id]
 
-    def _forget_history(self, session_id: str) -> None:
-        """What was sent of a session does not count anymore: a replay has it all again."""
+    def _forget_history(self, session_id: str) -> _History:
+        """What was sent of a session does not count anymore: a replay has it all again.
+
+        Returns what was forgotten, for ``_restore_history``.
+        """
         session = self._get_session(session_id)
-        session.streamed_message_ids.clear()
-        session.tool_calls.clear()
-        session.terminals.clear()
-        session.terminal_tool_calls.clear()
-        session.compactions.clear()
-        for child in self._children_below(session_id):
+        children = self._children_below(session_id)
+        history = _History(
+            streamed_message_ids=session.streamed_message_ids,
+            tool_calls=session.tool_calls,
+            terminals=session.terminals,
+            terminal_tool_calls=session.terminal_tool_calls,
+            compactions=session.compactions,
+            children={child.child_session_id: child for child in children},
+        )
+        session.streamed_message_ids = set()
+        session.tool_calls = {}
+        session.terminals = {}
+        session.terminal_tool_calls = {}
+        session.compactions = {}
+        for child in children:
             # Still a child: it may send something before the replay announces it again
             self.child_sessions[child.child_session_id] = _ChildSessionState(
                 child_session_id=child.child_session_id,
@@ -1606,6 +1632,17 @@ class _V1AdapterBridge:
                 parent_tool_call_id=child.parent_tool_call_id,
                 title=child.title,
             )
+        return history
+
+    def _restore_history(self, session_id: str, history: _History) -> None:
+        """The agent refused the load: no replay comes, and a running turn goes on."""
+        session = self._get_session(session_id)
+        session.streamed_message_ids |= history.streamed_message_ids
+        session.tool_calls |= history.tool_calls
+        session.terminals |= history.terminals
+        session.terminal_tool_calls |= history.terminal_tool_calls
+        session.compactions |= history.compactions
+        self.child_sessions |= history.children
 
     def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
         """The session that collects the text of ``child``.
@@ -1765,11 +1802,10 @@ class _V1AdapterBridge:
                 to_agent = [encode_frame({**msg, "params": v2_params})]
             case "session/load":
                 sid = params.get("sessionId")
-                if isinstance(sid, str):
-                    self._forget_history(sid)
                 self.in_flight[key] = _InFlightSessionSetup(
                     method="session/load",
                     session_id=sid if isinstance(sid, str) else None,
+                    history=self._forget_history(sid) if isinstance(sid, str) else None,
                 )
                 if isinstance(sid, str):
                     self._get_session(sid).loads += 1
@@ -1913,6 +1949,8 @@ class _V1AdapterBridge:
             session.loads = max(0, session.loads - 1)
             if not has_error:
                 session.undecided.clear()  # The replay had them
+            elif req.history is not None:
+                self._restore_history(req.session_id, req.history)
 
         match req:
             case _InFlightInitialize(is_v1=is_v1):

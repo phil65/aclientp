@@ -3460,6 +3460,43 @@ def test_a_second_load_replays_the_same_as_the_first() -> None:
     assert second == first
 
 
+def test_a_refused_load_changes_nothing_for_the_running_turn() -> None:
+    def chunk(text: str) -> dict[str, Any]:
+        data = base64.b64encode(text.encode()).decode()
+        return _update("terminal_output_chunk", terminalId="term", data=data)
+
+    bridge = _v1_bridge()
+    terminal = [{"type": "terminal", "terminalId": "term"}]
+    before = [
+        _update("tool_call_update", toolCallId="t0", title="Run tests", content=terminal),
+        chunk("one "),
+        _update("subagent_update", sessionId="child", title="Helper"),
+        _delegate("t1", "child"),
+        _say("child", "I look. "),
+    ]
+    for msg in before:
+        _out(bridge, msg)
+    load = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/load",
+        "params": {"sessionId": "s1", "cwd": "/w", "mcpServers": []},
+    }
+    bridge.handle_incoming(load, _encode(load))
+    refused = {"jsonrpc": "2.0", "id": 50, "error": {"code": -32602, "message": "busy"}}
+    assert _out(bridge, refused) == [refused]
+
+    for msg, tool_call_id, text in (
+        (chunk("two"), "t0", "one two"),
+        (_say("child", "Found it."), "t1", "I look. Found it."),
+    ):
+        [frame] = _out(bridge, msg)
+        update = frame["params"]["update"]
+        assert (update["sessionUpdate"], update["toolCallId"]) == ("tool_call_update", tool_call_id)
+        [content] = update["content"]
+        assert content["content"]["text"] == text
+
+
 def test_a_subagent_that_asks_before_the_replay_announces_it_is_known() -> None:
     bridge = _nested_bridge()
     load = {
