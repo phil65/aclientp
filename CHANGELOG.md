@@ -63,6 +63,9 @@
     like `cursor_update`: a v1 client behind it gets no cursors.
   - `QuotaPool.url` (unstable, v1 and v2): the page where the user can see or manage the
     pool's usage. A link from the agent: open it only on a user action, safe schemes only.
+- `HeadlessACPClient`, `DefaultACPClient` and `NoOpClient` grant a permission with
+  `allow_once` if it is offered, else `allow_always`, and answer `cancelled` without either.
+  Before, the first two selected the first option, even a reject.
 - Token usage ahead of its schema release (unstable, v1 and v2; upstream #3129, merged
   after `schema-v1.38.0` / `schema-v2.0.0-beta.7`, listed as known differences in
   `schema/v*/conformance.toml`):

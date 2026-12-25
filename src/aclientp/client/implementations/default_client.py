@@ -11,6 +11,7 @@ import structlog
 
 from aclientp.client import Client
 from aclientp.client.implementations._lines import select_lines
+from aclientp.client.implementations._permissions import grant_permission
 from aclientp.schema import (
     AllowedOutcome,
     DeniedOutcome,
@@ -92,13 +93,7 @@ class DefaultACPClient(Client):
                 outcome = inner  # The old annotation's `{"outcome": <model>}`
             return RequestPermissionResponse.model_validate({"outcome": outcome})
 
-        # Default: grant permission for the first option
-        if params.options:
-            id_ = params.options[0].option_id
-            return RequestPermissionResponse.allowed(id_)
-
-        # No options - deny
-        return RequestPermissionResponse.denied()
+        return grant_permission(params)
 
     async def session_update(self, params: SessionNotification) -> None:
         """Handle session update notifications."""

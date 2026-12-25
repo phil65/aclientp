@@ -7,7 +7,7 @@ import pytest
 
 from aclientp.agent.acp_requests import ACPRequests, OutputTruncatedError
 from aclientp.agent.notifications import ACPNotifications
-from aclientp.client.implementations import DefaultACPClient, NoOpClient
+from aclientp.client.implementations import DefaultACPClient, HeadlessACPClient, NoOpClient
 from aclientp.schema import (
     AllowedOutcome,
     PermissionOption,
@@ -127,17 +127,29 @@ def _permission_request(*kinds: str) -> RequestPermissionRequest:
     )
 
 
-async def test_noop_client_selects_an_offered_allow_option() -> None:
-    response = await NoOpClient().request_permission(
-        _permission_request("reject_once", "allow_always")
-    )
-    assert isinstance(response.outcome, AllowedOutcome)
-    assert response.outcome.option_id == "o-allow_always"
-
-
-async def test_noop_client_without_options_cancels() -> None:
-    response = await NoOpClient().request_permission(_permission_request())
-    assert response.outcome.outcome == "cancelled"
+@pytest.mark.parametrize("client_type", [DefaultACPClient, HeadlessACPClient, NoOpClient])
+@pytest.mark.parametrize(
+    ("offered", "selected"),
+    [
+        (["reject_once", "allow_once"], "o-allow_once"),
+        (["reject_always", "allow_always", "allow_once"], "o-allow_once"),
+        (["reject_once", "allow_always"], "o-allow_always"),
+        (["reject_once", "reject_always"], None),
+        ([], None),
+    ],
+)
+async def test_bundled_clients_grant_permission_whatever_the_order(
+    client_type: type[DefaultACPClient | HeadlessACPClient | NoOpClient],
+    offered: list[str],
+    selected: str | None,
+) -> None:
+    response = await client_type().request_permission(_permission_request(*offered))
+    match response.outcome:
+        case AllowedOutcome(option_id=option_id):
+            assert option_id == selected
+        case outcome:
+            assert selected is None
+            assert outcome.outcome == "cancelled"
 
 
 @pytest.mark.parametrize(
