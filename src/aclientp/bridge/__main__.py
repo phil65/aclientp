@@ -82,6 +82,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=600.0,
+        metavar="SECONDS",
+        help=(
+            "HTTP: stop the agent of a client that is gone (no open stream, no request) for "
+            "this long; 0: never. Default: 600"
+        ),
+    )
+    parser.add_argument(
         "--cwd",
         default=None,
         help="Working directory for the agent subprocess.",
@@ -140,6 +150,7 @@ def main() -> None:
             log_level=parsed.log_level,
             allow_origins=parsed.allow_origin if parsed.allow_origin else None,
             token=parsed.token,
+            idle_timeout=parsed.idle_timeout or None,
         )
 
         bridge = ACPBridge(

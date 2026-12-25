@@ -67,6 +67,7 @@ class ACPBridge:
             self._serve_connection,
             authenticate=bearer_token_auth(token) if token else None,
             allow_origins=self.settings.allow_origins or [],
+            idle_timeout=self.settings.idle_timeout,
         )
 
     async def _serve_connection(self, reader: ByteReceiveStream, writer: ByteSendStream) -> None:

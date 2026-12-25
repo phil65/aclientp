@@ -31,6 +31,10 @@ Backpressure (like the TypeScript SDK): once a connection holds ``max_buffered_b
 output its client has not taken, the agent's writes wait; a client that takes nothing for
 ``max_output_stall`` seconds meanwhile is dropped (HTTP and WebSocket alike).
 
+A client that crashed or lost its network sends no ``DELETE``. So an HTTP connection ends
+once it had neither an open SSE stream nor a ``POST`` for ``idle_timeout`` seconds, which
+leaves a client the time to come back. A WebSocket connection ends with its socket.
+
 Each connection runs its own agent connection, like the WebSocket transport.
 
 Security (see :mod:`aclientp.server_auth`): ``authenticate`` checks every request and
@@ -77,6 +81,8 @@ DEFAULT_MAX_BUFFERED_BYTES = 64 * 1024 * 1024
 """Output a connection may hold for its client before the agent has to wait."""
 DEFAULT_MAX_OUTPUT_STALL_SECONDS = 60.0
 """How long a client may take nothing while over the limit before the connection closes."""
+DEFAULT_IDLE_TIMEOUT_SECONDS = 600.0
+"""How long a client may be gone (no open stream, no POST) before its connection closes."""
 INITIALIZE_TIMEOUT_SECONDS = 60.0
 
 SESSION_SCOPED_METHODS = frozenset({
@@ -293,9 +299,39 @@ class _Connection:
     task: asyncio.Task[None] | None = None
     websocket: bool = False
     closed: bool = False
+    idle_timeout: float | None = None
+    on_idle: Callable[[], None] | None = None
+    """Called once the client was gone for ``idle_timeout`` seconds."""
+    open_streams: int = 0
+    """SSE streams the client is reading."""
+    idle_timer: asyncio.TimerHandle | None = None
+    """Runs only while there are none."""
 
     def __post_init__(self) -> None:
         self.connection_stream = _Mailbox(self.backlog)
+
+    def seen(self) -> None:
+        """The client is there: the time without it starts over (with its last stream's end)."""
+        if self.idle_timer is not None:
+            self.idle_timer.cancel()
+            self.idle_timer = None
+        if self.idle_timeout is None or self.on_idle is None or self.open_streams or self.closed:
+            return
+        loop = asyncio.get_running_loop()
+        self.idle_timer = loop.call_later(self.idle_timeout, self.on_idle)
+
+    def open_stream(self, stream: _Mailbox) -> Callable[[], None]:
+        """The client starts to read ``stream``; returns what to call when it stops."""
+        stream.has_receiver = True
+        self.open_streams += 1
+        self.seen()
+
+        def close() -> None:
+            stream.has_receiver = False
+            self.open_streams -= 1
+            self.seen()
+
+        return close
 
     def session_stream(self, session_id: str) -> _Mailbox:
         if (stream := self.session_streams.get(session_id)) is None:
@@ -341,6 +377,7 @@ class _Connection:
 
     def finish(self) -> None:
         self.closed = True
+        self.seen()  # Stops the timer
         self.backlog.close()
         self.connection_stream.finish()
         for stream in self.session_streams.values():
@@ -355,7 +392,7 @@ def _text(body: str, status: int) -> Response:
     return PlainTextResponse(body, status_code=status)
 
 
-def _event_stream(stream: _Mailbox) -> Response:
+def _event_stream(stream: _Mailbox, on_end: Callable[[], None]) -> Response:
     """The SSE response of an outbound stream whose receiver slot the caller has taken."""
     from starlette.responses import StreamingResponse
 
@@ -372,7 +409,7 @@ def _event_stream(stream: _Mailbox) -> Response:
             try:
                 await super().__call__(scope, receive, send)
             finally:
-                stream.has_receiver = False
+                on_end()
 
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     return EventStream(events(), media_type=EVENT_STREAM_MIME_TYPE, headers=headers)
@@ -403,6 +440,9 @@ class AcpHttpServer:
     """Output a connection may hold for its client before the agent has to wait."""
     max_output_stall: float = DEFAULT_MAX_OUTPUT_STALL_SECONDS
     """Seconds a client may take nothing while over the limit before it is dropped."""
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SECONDS
+    """Seconds an HTTP client may be gone (no open stream, no POST) before its connection
+    ends, also during a prompt. None keeps such connections until the server stops."""
     connections: dict[str, _Connection] = field(default_factory=dict)
     _background: set[asyncio.Task[None]] = field(default_factory=set, init=False, repr=False)
     """Removals started from sync callbacks; referenced so they aren't garbage-collected."""
@@ -463,8 +503,26 @@ class AcpHttpServer:
             backlog=backlog,
             websocket=websocket,
         )
+        if not websocket:
+
+            def on_idle() -> None:
+                logger.info(
+                    "Closing ACP connection %s: the client was gone for %ss",
+                    connection.connection_id,
+                    self.idle_timeout,
+                )
+                self._remove_soon(connection)
+
+            connection.idle_timeout = self.idle_timeout
+            connection.on_idle = on_idle
         self.connections[connection.connection_id] = connection
         return connection, receive
+
+    def _remove_soon(self, connection: _Connection) -> None:
+        """Remove a connection from a sync callback."""
+        task = asyncio.get_running_loop().create_task(self._remove(connection))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def _output(
         self, connection: _Connection, deliver: Callable[[JsonMessage], None]
@@ -477,9 +535,7 @@ class AcpHttpServer:
                 connection.connection_id,
                 self.max_output_stall,
             )
-            task = asyncio.get_running_loop().create_task(self._remove(connection))
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
+            self._remove_soon(connection)
 
         return _AgentOutput(deliver, connection.backlog, on_stall)
 
@@ -596,6 +652,7 @@ class AcpHttpServer:
         connection = self._owned(connection_id, owner)
         if connection is None or connection.closed:
             return _text("Unknown Acp-Connection-Id", 404)
+        connection.seen()
         header_session = request.headers.get(HEADER_SESSION_ID)
         if _is_response(message):
             error = self._route_client_response(connection, message, header_session)
@@ -667,6 +724,7 @@ class AcpHttpServer:
             if "error" in response:
                 return JSONResponse(response, status_code=200)
             committed = True
+            connection.seen()
             headers = {"Acp-Connection-Id": connection.connection_id}
             return JSONResponse(response, status_code=200, headers=headers)
         finally:
@@ -693,8 +751,7 @@ class AcpHttpServer:
         )
         if stream.has_receiver:
             return _text("Outbound stream already has an active receiver", 409)
-        stream.has_receiver = True
-        return _event_stream(stream)
+        return _event_stream(stream, connection.open_stream(stream))
 
     # --- WebSocket --------------------------------------------------------------------
 

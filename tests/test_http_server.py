@@ -651,6 +651,121 @@ async def test_stream_can_be_opened_again_after_a_client_that_left_before_the_he
         await server.close()
 
 
+async def _answer_initialize(reader: Any, writer: Any) -> None:
+    async for line in reader:
+        request = anyenv.load_json(line.decode())
+        result = {"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}
+        await writer.send((anyenv.dump_json(result) + "\n").encode())
+
+
+INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+
+
+async def test_a_client_that_never_comes_back_loses_its_connection() -> None:
+    ended = asyncio.Event()
+
+    async def agent(reader: Any, writer: Any) -> None:
+        await _answer_initialize(reader, writer)
+        ended.set()
+
+    server = AcpHttpServer(agent, idle_timeout=0.01)
+    response = await server._initialize(INITIALIZE, "anonymous")
+    assert response.status_code == 200
+    await asyncio.wait_for(ended.wait(), TIMEOUT)
+    assert server.connections == {}
+
+
+async def test_an_open_stream_keeps_the_connection() -> None:
+    server = AcpHttpServer(_answer_initialize)
+    response = await server._initialize(INITIALIZE, "anonymous")
+    connection = server.connections[response.headers["acp-connection-id"]]
+    after_initialize = connection.idle_timer
+    assert after_initialize is not None
+
+    reading, gone = asyncio.Event(), asyncio.Event()
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/acp",
+        "query_string": b"",
+        "headers": [
+            (b"accept", b"text/event-stream"),
+            (b"acp-connection-id", connection.connection_id.encode()),
+        ],
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+    }
+
+    async def receive() -> dict[str, Any]:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            reading.set()
+
+    client = asyncio.create_task(server.app()(scope, receive, send))
+    await asyncio.wait_for(reading.wait(), TIMEOUT)
+    assert after_initialize.cancelled()
+    assert connection.idle_timer is None
+    connection.seen()  # A POST meanwhile
+    assert connection.idle_timer is None
+
+    connection.idle_timeout = 0.01
+    gone.set()
+    await asyncio.wait_for(client, TIMEOUT)
+    assert connection.task is not None
+    await asyncio.wait_for(connection.task, TIMEOUT)
+    assert server.connections == {}
+
+
+async def test_each_post_starts_the_time_without_client_again() -> None:
+    server = AcpHttpServer(_answer_initialize)
+    response = await server._initialize(INITIALIZE, "anonymous")
+    connection_id = response.headers["acp-connection-id"]
+    connection = server.connections[connection_id]
+    after_initialize = connection.idle_timer
+    transport = httpx2.ASGITransport(app=server.app())
+    async with httpx2.AsyncClient(transport=transport, base_url="http://test") as http:
+        headers = {"Acp-Connection-Id": connection_id}
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "_ping"}
+        assert (await http.post("/acp", json=ping, headers=headers)).status_code == 202
+        assert after_initialize is not None
+        assert after_initialize.cancelled()
+        after_post = connection.idle_timer
+        assert after_post is not None
+        assert not after_post.cancelled()
+        assert (await http.delete("/acp", headers=headers)).status_code == 202
+    assert after_post.cancelled()
+
+
+async def test_connections_without_an_idle_time() -> None:
+    server = AcpHttpServer(_answer_initialize, idle_timeout=None)
+    response = await server._initialize(INITIALIZE, "anonymous")
+    assert server.connections[response.headers["acp-connection-id"]].idle_timer is None
+    await server.close()
+
+    websocket, _ = AcpHttpServer(_answer_initialize)._open("anonymous", websocket=True)
+    websocket.seen()
+    assert websocket.idle_timer is None
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [([], 600.0), (["--idle-timeout", "5"], 5.0), (["--idle-timeout=0"], None)],
+)
+def test_bridge_idle_timeout_option(
+    options: list[str], expected: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aclientp.bridge import __main__ as cli
+
+    started: list[Any] = []
+    monkeypatch.setattr(cli.anyio, "run", started.append)
+    monkeypatch.setattr(sys, "argv", ["aclientp-bridge", *options, "my-agent"])
+    cli.main()
+    [run] = started
+    assert run.__self__._server.idle_timeout == expected
+
+
 def test_cors_gets_origins_in_the_form_browsers_send() -> None:
     from starlette.middleware.cors import CORSMiddleware
 
