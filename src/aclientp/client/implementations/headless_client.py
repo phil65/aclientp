@@ -15,6 +15,7 @@ from anyenv import ProcessManager
 import structlog
 
 from aclientp.client.implementations._lines import select_lines
+from aclientp.client.implementations._permissions import grant_permission
 from aclientp.client.protocol import Client
 from aclientp.schema import (
     CreateTerminalResponse,
@@ -91,11 +92,9 @@ class HeadlessACPClient(Client):
         self.permission_requests.append(params)
         tool_name = params.tool_call.title or "operation"
         logger.info("Permission requested", tool_name=tool_name)
-        if self.auto_grant_permissions and params.options:
-            # Grant permission using first available option
-            option_id = params.options[0].option_id
+        if self.auto_grant_permissions:
             logger.debug("Auto-granting permission", tool_name=tool_name)
-            return RequestPermissionResponse.allowed(option_id)
+            return grant_permission(params)
         logger.debug("Denying permission", tool_name=tool_name)
         return RequestPermissionResponse.denied()
 

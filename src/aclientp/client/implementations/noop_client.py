@@ -8,6 +8,7 @@ an agent to a different transport).
 
 from typing import TYPE_CHECKING, Any
 
+from aclientp.client.implementations._permissions import grant_permission
 from aclientp.client.protocol import Client
 
 
@@ -49,14 +50,8 @@ class NoOpClient(Client):
     async def request_permission(
         self, params: RequestPermissionRequest
     ) -> RequestPermissionResponse:
-        """Grant permission using the first offered "allow" option (else the first one)."""
-        from aclientp.schema import AllowedOutcome, DeniedOutcome, RequestPermissionResponse
-
-        if not params.options:
-            return RequestPermissionResponse(outcome=DeniedOutcome())
-        allowing = [o for o in params.options if o.kind in {"allow_once", "allow_always"}]
-        option = (allowing or params.options)[0]
-        return RequestPermissionResponse(outcome=AllowedOutcome(option_id=option.option_id))
+        """Grant permission, once if the agent offers that."""
+        return grant_permission(params)
 
     async def session_update(self, params: SessionNotification) -> None:
         """Ignore session updates."""
