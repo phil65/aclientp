@@ -1239,6 +1239,7 @@ def test_plan_usage_session_info_and_dropped_v2_updates() -> None:
     assert out_info[0]["params"]["update"] == {
         "sessionUpdate": "session_info_update",
         "title": "Chat",
+        "updatedAt": None,  # Cleared: a patch in v1 too
     }
 
     # Dropped v2 updates without baseline v1 equivalent

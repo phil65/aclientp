@@ -532,12 +532,16 @@ class _PatchUpdate(AnnotatedObject):
         return update
 
     @model_serializer(mode="wrap")
-    def _keep_cleared(
-        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
-    ) -> dict[str, Any]:
-        data = handler(self)
+    def _keep_cleared(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        # No return type: pydantic would take it for the JSON schema of the model
+        data: dict[str, Any] = handler(self)
         for name in self._patch_fields:
-            if name in self.model_fields_set and getattr(self, name) is None:
+            if (
+                name in self.model_fields_set
+                and getattr(self, name) is None
+                and (info.include is None or name in info.include)
+                and (info.exclude is None or name not in info.exclude)
+            ):
                 data[to_camel(name) if info.by_alias else name] = None
         return data
 

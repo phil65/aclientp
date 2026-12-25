@@ -830,3 +830,15 @@ async def test_v1_agent_sends_null_for_cleared_fields(
     finally:
         await conn.close()
     assert sent == {"sessionUpdate": update.session_update, **wire}
+
+
+def test_cleared_fields_respect_include_and_exclude() -> None:
+    update = SessionInfoUpdate(title=None)
+    assert "title" in update.model_dump(exclude_none=True)
+    assert "title" not in update.model_dump(exclude={"title"})
+    assert "title" not in update.model_dump(include={"session_update"})
+
+
+def test_cleared_fields_are_in_the_json_schema() -> None:
+    schema = SessionInfoUpdate.model_json_schema(mode="serialization")
+    assert {"title", "updatedAt", "sessionUpdate"} <= schema["properties"].keys()
