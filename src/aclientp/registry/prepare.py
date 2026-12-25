@@ -5,6 +5,7 @@ For binary distributions the archive is downloaded and extracted if needed.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -13,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from typing import TYPE_CHECKING
 
 import httpx2
@@ -32,6 +34,9 @@ DEFAULT_BIN_DIR = platformdirs.user_cache_path("aclientp") / "agents"
 
 _RELEASE_FILES = "files"
 """Subdirectory of a release's cache directory with the extracted archive."""
+
+_KEEP_UNUSED_SECONDS = 14 * 24 * 60 * 60
+"""How long a release that is not started anymore stays in the cache."""
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -53,12 +58,19 @@ def binary_cache_dir(agent_id: str, version: str, archive: str, root: Path) -> P
     return root / _path_part(agent_id) / f"{_path_part(version)}-{digest}"
 
 
-def _remove_other_releases(release_dir: Path) -> None:
-    """Best effort: delete the agent's other cached releases next to *release_dir*."""
+def _remove_unused_releases(release_dir: Path) -> None:
+    """Best effort: delete the agent's other releases that were not started for a while.
+
+    Not right after an update: an agent that still runs may load more of its files. The
+    modification time of a release's directory tells its last start (or installation).
+    """
+    with contextlib.suppress(OSError):
+        os.utime(release_dir)
+    oldest = time.time() - _KEEP_UNUSED_SECONDS
     for sibling in release_dir.parent.iterdir():
-        if sibling != release_dir and sibling.is_dir():
-            # A binary that is still running cannot be deleted on Windows; skip it.
-            shutil.rmtree(sibling, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            if sibling != release_dir and sibling.is_dir() and sibling.stat().st_mtime < oldest:
+                shutil.rmtree(sibling, ignore_errors=True)
 
 
 def _which(name: str) -> str | None:
@@ -159,11 +171,9 @@ async def prepare_registry_binary(
     """Resolve a binary agent of the registry to a command, downloading it if needed.
 
     The binary is cached per release under *root* (see :func:`binary_cache_dir`).
-    After a new release is installed, the agent's older releases are removed.
+    The agent's other releases are removed once they were not started for two weeks.
     """
     release_dir = binary_cache_dir(agent_id, version, dist.archive, root)
-    fresh = find_command(release_dir / _RELEASE_FILES, dist.cmd) is None
     cmd = await prepare_binary(dist, extra_args, release_dir)
-    if fresh:
-        _remove_other_releases(release_dir)
+    _remove_unused_releases(release_dir)
     return cmd

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from typing import Any
 import zipfile
 
@@ -210,7 +211,7 @@ def _binary_agent(version: str, archive: str, agent_id: str = "agent-x") -> Any:
     )
 
 
-async def test_registry_upgrade_replaces_the_cached_binary(
+async def test_registry_upgrade_installs_the_new_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     v1, v2 = "https://example.test/v1/agent", "https://example.test/v2/agent"
@@ -226,9 +227,27 @@ async def test_registry_upgrade_replaces_the_cached_binary(
     assert new != old
     assert Path(new[0]).read_bytes() == b"release 2"
     assert len(fetched) == 2
-    # The older release is removed after the upgrade.
-    assert not Path(old[0]).exists()
-    assert [p.name for p in (tmp_path / "agent-x").iterdir()] == [Path(new[0]).parents[1].name]
+    # The older release may still be running and load more of its files.
+    assert Path(old[0]).read_bytes() == b"release 1"
+
+
+async def test_releases_that_are_not_started_anymore_are_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    urls = [f"https://example.test/v{n}/agent" for n in range(3)]
+    fetched = _serve_archives(monkeypatch, {url: url.encode() for url in urls})
+    agents = [_binary_agent(f"{n}.0.0", url) for n, url in enumerate(urls)]
+    paths = [Path((await agent.prepare(bin_dir=tmp_path))[0]) for agent in agents]
+    three_weeks_ago = time.time() - 21 * 24 * 60 * 60
+    for path in paths:
+        os.utime(path.parents[1], (three_weeks_ago, three_weeks_ago))
+
+    # Starting a cached release counts as using it.
+    await agents[1].prepare(bin_dir=tmp_path)
+    assert [path.exists() for path in paths] == [False, True, False]
+    await agents[2].prepare(bin_dir=tmp_path)
+    assert [path.exists() for path in paths] == [False, True, True]
+    assert len(fetched) == 4
 
 
 async def test_republished_archive_under_the_same_version_is_downloaded(

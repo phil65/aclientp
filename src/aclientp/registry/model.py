@@ -138,9 +138,9 @@ class RegistryAgent(BaseModel):
 
         Binary agents are cached per release under *bin_dir*
         (``<bin_dir>/<id>/<version>-<archive hash>/files/<cmd>``, with the other files of
-        the archive); a new registry version downloads the new release and removes the
-        older ones. *python* pins the interpreter of uvx agents (default: uv picks one that
-        fits the package).
+        the archive); a new registry version downloads the new release, and older ones are
+        removed once they were not started for two weeks. *python* pins the interpreter of
+        uvx agents (default: uv picks one that fits the package).
 
         The distribution's environment variables are not part of the command: use
         :meth:`prepare_launch` to get both.
