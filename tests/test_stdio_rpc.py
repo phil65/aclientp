@@ -7,16 +7,20 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import anyenv
+import anyio
 import pydantic
 import pytest
 
 from aclientp.connection import Connection, StreamEvent, current_request_id
 from aclientp.exceptions import RequestError
 from aclientp.stdio import StdioRpcConnection, spawn_stdio_connection
+from aclientp.transports import _StdioChannelWriteStream, spawn_stdio_transport
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from stdiorpc import JsonRpcChannel, StdioChannel
 
 
 TIMEOUT = 3.0
@@ -429,3 +433,61 @@ async def test_jsonrpc_cancel_in_same_chunk_matches_acp_spec() -> None:
         assert by_id["queued"]["error"]["code"] == -32800
         assert by_id["later"]["result"] == {"ok": True}
         assert called == ["ok"]
+
+
+class _NextFlushTimeoutError(TimeoutError):
+    """As `stdiorpc.FlushTimeoutError`, which 0.2.0 doesn't have: no `ConnectionError`."""
+
+
+NOT_READING = "import time; time.sleep(60)"
+
+
+def _shorten_flush(
+    monkeypatch: pytest.MonkeyPatch, channel: StdioChannel | JsonRpcChannel, *, simulated: bool
+) -> None:
+    """Let `flush()` give up early, as the installed stdiorpc does or as the next one."""
+    flush = channel.flush
+
+    async def give_up_early(timeout: float = 0.0) -> None:
+        if simulated:
+            raise _NextFlushTimeoutError("Flush timed out")
+        await flush(timeout=0.05)
+
+    monkeypatch.setattr(channel, "flush", give_up_early)
+
+
+@pytest.mark.parametrize("simulated", [False, True])
+async def test_notification_to_a_peer_that_does_not_read(
+    monkeypatch: pytest.MonkeyPatch, *, simulated: bool
+) -> None:
+    async with (
+        asyncio.timeout(SPAWN_TIMEOUT),
+        spawn_stdio_connection(
+            lambda *_: None, sys.executable, "-c", NOT_READING, shutdown_timeout=0.1
+        ) as (conn, _process),
+    ):
+        assert isinstance(conn, StdioRpcConnection)
+        _shorten_flush(monkeypatch, conn.channel, simulated=simulated)
+        with pytest.raises(ConnectionError, match="Flush timed out"):
+            await conn.send_notification("n", {"data": "x" * 1_000_000})
+
+
+@pytest.mark.parametrize("simulated", [False, True])
+async def test_stream_to_a_peer_that_does_not_read(
+    monkeypatch: pytest.MonkeyPatch, *, simulated: bool
+) -> None:
+    async with (
+        asyncio.timeout(SPAWN_TIMEOUT),
+        spawn_stdio_transport(sys.executable, "-c", NOT_READING, shutdown_timeout=0.1) as (
+            _reader,
+            writer,
+            _process,
+        ),
+    ):
+        assert isinstance(writer, _StdioChannelWriteStream)
+        _shorten_flush(monkeypatch, writer._channel, simulated=simulated)
+        line = b'"' + b"x" * 1_000_000 + b'"'
+        with pytest.raises(anyio.BrokenResourceError):
+            await writer.send(line + b"\n")
+        await writer.send(line)  # kept until the line ends or the stream is closed
+        await writer.aclose()
