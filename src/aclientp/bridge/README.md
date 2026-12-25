@@ -112,6 +112,8 @@ Response:
 - `port` (int): Port to serve on. Default: `8080`
 - `log_level` (str): Logging level. Default: `"INFO"`
 - `allow_origins` (list[str] | None): CORS allowed origins. Default: `None`
+- `idle_timeout` (float | None): Seconds a client may be gone (no open stream, no request)
+  before its agent is stopped, `None` or `0`: never (`--idle-timeout`). Default: `600`
 
 ### ACPBridge
 

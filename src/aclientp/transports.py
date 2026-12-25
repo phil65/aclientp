@@ -110,6 +110,8 @@ class HttpTransport:
             writes wait.
         max_output_stall: Seconds a client may take no output while over that limit
             before its connection is closed.
+        idle_timeout: Seconds an HTTP client may be gone (no open SSE stream, no POST)
+            before its connection is closed; None or 0: never.
     """
 
     host: str = "localhost"
@@ -119,6 +121,7 @@ class HttpTransport:
     allow_origins: list[str] = field(default_factory=list)
     max_buffered_bytes: int = 64 * 1024 * 1024
     max_output_stall: float = 60.0
+    idle_timeout: float | None = 600.0
     allow_unauthenticated: bool = False
 
 
@@ -415,6 +418,7 @@ async def _serve_http(
         path=transport.path,
         authenticate=transport.authenticate,
         allow_origins=transport.allow_origins,
+        idle_timeout=transport.idle_timeout,
         max_buffered_bytes=transport.max_buffered_bytes,
         max_output_stall=transport.max_output_stall,
     )

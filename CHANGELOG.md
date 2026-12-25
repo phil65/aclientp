@@ -29,6 +29,10 @@
   (`Acp-Connection-Id` on the error, as the TypeScript SDK 2.16 server does), a repeated
   `initialize` is sent on that connection, and closing ends it. Before, the retry opened a
   second connection and the first one stayed open on the server.
+- `AcpHttpServer`, `HttpTransport` and `aclientp-bridge`: the connection of an HTTP client that
+  is gone without a `DELETE` ends after `idle_timeout` seconds (600; `None` or 0: never;
+  bridge: `--idle-timeout`) without an open SSE stream or a `POST`, also during a prompt.
+  Before, its agent ran until the server stopped.
 - Schema sync to `schema-v1.39.0` and `schema-v2.0.0-beta.8`:
   - **Breaking**: session rewind is v2-only (upstream #3138: a v1 client cannot tell
     rewind positions apart, because a v1 agent may omit live user messages). Gone from
