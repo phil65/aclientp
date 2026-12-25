@@ -315,7 +315,7 @@ class _Connection:
         if self.idle_timer is not None:
             self.idle_timer.cancel()
             self.idle_timer = None
-        if self.idle_timeout is None or self.on_idle is None or self.open_streams or self.closed:
+        if not self.idle_timeout or self.on_idle is None or self.open_streams or self.closed:
             return
         loop = asyncio.get_running_loop()
         self.idle_timer = loop.call_later(self.idle_timeout, self.on_idle)
@@ -442,7 +442,7 @@ class AcpHttpServer:
     """Seconds a client may take nothing while over the limit before it is dropped."""
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SECONDS
     """Seconds an HTTP client may be gone (no open stream, no POST) before its connection
-    ends, also during a prompt. None keeps such connections until the server stops."""
+    ends, also during a prompt. None or 0 keeps such connections until the server stops."""
     connections: dict[str, _Connection] = field(default_factory=dict)
     _background: set[asyncio.Task[None]] = field(default_factory=set, init=False, repr=False)
     """Removals started from sync callbacks; referenced so they aren't garbage-collected."""

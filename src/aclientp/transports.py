@@ -110,7 +110,7 @@ class HttpTransport:
         max_output_stall: Seconds a client may take no output while over that limit
             before its connection is closed.
         idle_timeout: Seconds an HTTP client may be gone (no open SSE stream, no POST)
-            before its connection is closed; None: never.
+            before its connection is closed; None or 0: never.
     """
 
     host: str = "localhost"

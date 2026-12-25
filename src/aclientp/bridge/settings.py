@@ -17,4 +17,4 @@ class BridgeSettings:
     """Serve without a token off loopback anyway (e.g. behind an authenticating proxy)."""
     idle_timeout: float | None = 600.0
     """Seconds a client may be gone (no open stream, no POST) before its agent is stopped;
-    None: never."""
+    None or 0: never."""

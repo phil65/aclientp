@@ -738,8 +738,9 @@ async def test_each_post_starts_the_time_without_client_again() -> None:
     assert after_post.cancelled()
 
 
-async def test_connections_without_an_idle_time() -> None:
-    server = AcpHttpServer(_answer_initialize, idle_timeout=None)
+@pytest.mark.parametrize("never", [None, 0])
+async def test_connections_without_an_idle_time(never: float | None) -> None:
+    server = AcpHttpServer(_answer_initialize, idle_timeout=never)
     response = await server._initialize(INITIALIZE, "anonymous")
     assert server.connections[response.headers["acp-connection-id"]].idle_timer is None
     await server.close()
