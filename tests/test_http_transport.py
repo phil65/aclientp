@@ -15,6 +15,8 @@ from aclientp.exceptions import RequestError
 from aclientp.http_relay import parse_header
 from aclientp.http_transport import _iter_sse_lines, connect_http_transport
 from aclientp.schema import (
+    CloseSessionRequest,
+    DeleteSessionRequest,
     InitializeRequest,
     NewSessionRequest,
     PromptRequest,
@@ -253,6 +255,21 @@ async def test_posts_have_a_read_timeout_and_sse_streams_none(
     assert set(timeouts["POST"]) == {7}
     assert timeouts["GET"]
     assert set(timeouts["GET"]) == {None}
+
+
+async def test_own_client_has_no_limit_of_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over HTTP/1.1 every session keeps one, and a POST must not wait for them."""
+    limits: list[httpx2.Limits] = []
+    real_client = httpx2.AsyncClient
+
+    def owned_client(**kwargs: Any) -> httpx2.AsyncClient:
+        limits.append(kwargs["limits"])
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", owned_client)
+    async with connect_http_transport(URL):
+        pass
+    assert [limit.max_connections for limit in limits] == [None]
 
 
 async def test_request_before_initialize_returns_invalid_request_and_allows_init() -> None:
@@ -648,6 +665,89 @@ async def test_ended_session_sse_fails_pending_and_next_prompt_reopens() -> None
             )
             assert res1.stop_reason == "end_turn"
             assert server.streams.count(SESSION) == 2
+        await conn.close()
+
+
+@dataclass
+class ClosingServer(FakeServer):
+    """Answers `session/close` and `session/delete`, and a prompt only with `answer_prompt`."""
+
+    prompt_started: asyncio.Event = field(default_factory=asyncio.Event)
+    stream_ended: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def _post(self, request: httpx2.Request) -> httpx2.Response:
+        message = anyenv.load_json(request.content, return_type=dict)
+        match message.get("method"):
+            case "session/prompt":
+                self.pending_prompt = message["id"]
+                self.prompt_started.set()
+            case "session/close" | "session/delete":
+                await self.answer(message["id"], {})
+            case _:
+                return await super()._post(request)
+        return httpx2.Response(202)
+
+    async def answer(self, request_id: object, result: dict[str, Any]) -> None:
+        response = {"jsonrpc": "2.0", "id": request_id, "result": result}
+        await self._session_queue(SESSION).put(response)
+
+    def _get(self, request: httpx2.Request) -> httpx2.Response:
+        response = super()._get(request)
+        if request.headers.get("acp-session-id") != SESSION:
+            return response
+
+        async def events() -> Any:
+            try:
+                async for chunk in response.aiter_raw():
+                    yield chunk
+            finally:
+                self.stream_ended.set()
+
+        return httpx2.Response(200, headers=response.headers, content=events())
+
+
+async def test_stream_of_a_closed_session_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    grace = 0.01
+    monkeypatch.setattr("aclientp.http_transport.SESSION_END_GRACE_SECONDS", grace)
+    server = ClosingServer()
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            prompt = PromptRequest(session_id=SESSION, prompt=[TextContentBlock(text="1")])
+            in_flight = asyncio.create_task(conn.prompt(prompt))
+            await server.prompt_started.wait()
+            await conn.close_session(CloseSessionRequest(session_id=SESSION))
+            # The answer of the cancelled prompt can come after that of session/close
+            await asyncio.sleep(5 * grace)
+            await server.answer(server.pending_prompt, {"stopReason": "cancelled"})
+            assert (await in_flight).stop_reason == "cancelled"
+            await server.stream_ended.wait()
+
+            # A later request of the session gets a new stream
+            await conn.delete_session(DeleteSessionRequest(session_id=SESSION))
+        assert server.streams == [None, SESSION, SESSION]
+        await conn.close()
+
+
+async def test_session_deleted_right_after_it_was_closed_keeps_its_stream() -> None:
+    """The server would refuse a second one until it has noticed the end of the first."""
+    server = ClosingServer()
+    async with (
+        _client(server) as http,
+        connect_http_transport(URL, client=http) as (reader, writer),
+    ):
+        conn = ClientSideConnection(lambda _agent: NoOpClient(), writer, reader)
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(InitializeRequest(protocol_version=1))
+            await conn.new_session(NewSessionRequest(cwd="/tmp", mcp_servers=[]))
+            await conn.close_session(CloseSessionRequest(session_id=SESSION))
+            await conn.delete_session(DeleteSessionRequest(session_id=SESSION))
+        assert server.streams == [None, SESSION]
         await conn.close()
 
 

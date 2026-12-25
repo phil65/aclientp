@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Streamable HTTP client: a connection no longer ends with the 99th session. The stream of a
+  session is ended 5 seconds after its `session/close` or `session/delete` was answered, and
+  the transport's own HTTP client has no limit of 100 connections anymore (over HTTP/1.1 every
+  open session keeps one). A client passed in keeps its limits.
 - Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
   `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
   with a `ConnectionError` then.
