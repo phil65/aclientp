@@ -365,6 +365,68 @@ async def test_a_failing_lifespan_fails_start() -> None:
         await handler.start()
 
 
+@dataclass
+class SlowLifespan:
+    """A server whose lifespan waits for the test before the server is ready."""
+
+    starting: asyncio.Event
+    release: asyncio.Event
+    events: list[str]
+
+    @classmethod
+    def handler(cls) -> tuple[SlowLifespan, FastMCPHandler]:
+        from contextlib import asynccontextmanager
+
+        from fastmcp import FastMCP
+
+        state = cls(asyncio.Event(), asyncio.Event(), [])
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[Any]) -> AsyncIterator[None]:
+            state.starting.set()
+            try:
+                await state.release.wait()
+                state.events.append("up")
+                yield
+            finally:
+                state.events.append("down")
+
+        return state, FastMCPHandler(FastMCP("slow", lifespan=lifespan))
+
+
+async def test_a_request_cancelled_during_the_start_does_not_stop_the_server() -> None:
+    state, handler = SlowLifespan.handler()
+    try:
+        async with asyncio.timeout(TIMEOUT):
+            first = asyncio.create_task(handler.start())
+            await state.starting.wait()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(handler.start())
+            await asyncio.sleep(0)
+            assert not second.done()  # waits for the start that goes on
+            state.release.set()
+            await second
+            assert handler._write is not None
+            await handler.start()
+        assert state.events == ["up"]
+    finally:
+        await handler.aclose()
+    assert state.events == ["up", "down"]
+
+
+async def test_cancelled_while_entering_the_handler_stops_the_server() -> None:
+    state, handler = SlowLifespan.handler()
+    async with asyncio.timeout(TIMEOUT):
+        entering = asyncio.create_task(handler.__aenter__())
+        await state.starting.wait()
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+    assert state.events == ["down"]
+
+
 async def test_lazy_start_does_not_inherit_the_callers_context() -> None:
     from contextvars import ContextVar
 
