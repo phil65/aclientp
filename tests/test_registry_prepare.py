@@ -3,14 +3,19 @@
 import io
 import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 from typing import Any
 import zipfile
 
 import httpx2
 import pytest
 
+from aclientp.registry import archive as archives
 from aclientp.registry.model import BinaryDistribution
 from aclientp.registry.prepare import prepare_binary
 
@@ -36,14 +41,14 @@ async def test_prepare_binary_closes_temp_file_before_extraction(
 
     from aclientp.registry import prepare as prepare_mod
 
-    real_extract = prepare_mod.extract_binary
+    real_extract = prepare_mod.extract_release
     closed_during_extract: list[bool] = []
 
     def checking_extract(**kwargs: Any) -> Path:
         closed_during_extract.append(captured[-1].closed)
         return real_extract(**kwargs)
 
-    monkeypatch.setattr(prepare_mod, "extract_binary", checking_extract)
+    monkeypatch.setattr(prepare_mod, "extract_release", checking_extract)
 
     real_client = httpx2.AsyncClient
 
@@ -53,68 +58,126 @@ async def test_prepare_binary_closes_temp_file_before_extraction(
 
     monkeypatch.setattr(httpx2, "AsyncClient", mock_client)
 
-    dist = BinaryDistribution(archive="https://example.test/agent.zip", cmd="./my-agent")
+    dist = BinaryDistribution(archive="https://example.test/agent.zip", cmd="./bin/my-agent")
     cmd = await prepare_binary(dist, ["--flag"], bin_dir=tmp_path)
-    assert cmd == [str(tmp_path / "my-agent"), "--flag"]
+    installed = tmp_path / "files" / "bin" / "my-agent"
+    assert cmd == [str(installed), "--flag"]
     assert closed_during_extract == [True]
     assert not Path(captured[-1].name).exists()
-    assert (tmp_path / "my-agent").read_bytes() == b"#!/bin/sh\necho hi\n"
+    assert installed.read_bytes() == b"#!/bin/sh\necho hi\n"
 
 
-def test_extract_binary_rejects_traversal_and_invalid_names(tmp_path: Path) -> None:
-    import pytest
-
-    from aclientp.registry.archive import extract_binary
-
-    raw = tmp_path / "raw.bin"
-    raw.write_bytes(b"binary")
-    dest = tmp_path / "bin"
-    for bad in ("", ".", "..", "../evil", "/tmp/evil", "sub/name", "sub\\name"):
-        with pytest.raises(ValueError, match="Invalid binary name"):
-            extract_binary(raw, bad, dest)
-
-
-async def test_prepare_binary_rejects_invalid_cmd_names(tmp_path: Path) -> None:
-    import pytest
-
-    for bad_cmd in ("", ".", "..", "foo/..", "/"):
+async def test_prepare_binary_rejects_commands_outside_the_archive(tmp_path: Path) -> None:
+    bad_commands = ("", ".", "..", "foo/..", "/", "/tmp/evil", "../evil", "..\\evil", "C:\\evil")
+    for bad_cmd in bad_commands:
         dist = BinaryDistribution(archive="https://example.test/a.zip", cmd=bad_cmd)
         with pytest.raises(ValueError, match="Invalid binary name"):
             await prepare_binary(dist, [], bin_dir=tmp_path)
 
 
-def test_extract_from_zip_skips_unix_symlinks(tmp_path: Path) -> None:
-    import stat
-
-    from aclientp.registry.archive import extract_binary
-
-    archive = tmp_path / "release.zip"
-    with zipfile.ZipFile(archive, "w") as zf:
-        link = zipfile.ZipInfo("bin/my-agent")
-        link.create_system = 3  # Unix
-        link.external_attr = (stat.S_IFLNK | 0o777) << 16
-        zf.writestr(link, "../libexec/my-agent")
-        zf.writestr("libexec/my-agent", b"REAL_BINARY")
-
-    dest = tmp_path / "out"
-    result = extract_binary(archive, "my-agent", dest)
-    assert result.read_bytes() == b"REAL_BINARY"
+def _zip(path: Path, files: dict[str, str], links: dict[str, str] | None = None) -> Path:
+    """A ZIP as made on Unix: executable ``files`` and symlinks (name -> target)."""
+    with zipfile.ZipFile(path, "w") as archive:
+        entries = [(files, stat.S_IFREG | 0o755), (links or {}, stat.S_IFLNK | 0o777)]
+        for contents, mode in entries:
+            for name, content in contents.items():
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3  # Unix
+                info.external_attr = mode << 16
+                archive.writestr(info, content)
+    return path
 
 
-def test_extract_binary_is_atomic_on_failure(tmp_path: Path) -> None:
-    import pytest
+def _tar(path: Path, files: dict[str, str], links: dict[str, str] | None = None) -> Path:
+    with tarfile.open(path, "w:gz") as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(content.encode()))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            archive.addfile(info)
+    return path
 
-    from aclientp.registry.archive import extract_binary
 
-    archive = tmp_path / "empty.zip"
-    with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("other-file", b"hello")
+@pytest.mark.parametrize("pack", [_zip, _tar])
+def test_extract_release_keeps_all_files(pack: Any, tmp_path: Path) -> None:
+    files = {
+        "completions/bash/agent": "# bash completion",
+        "app/bin/agent": '#!/bin/sh\nexec "$(dirname "$0")/../lib/runtime"\n',
+        "app/lib/runtime": "#!/bin/sh\necho agent runs\n",
+    }
+    archive = pack(tmp_path / "release", files)
+    command = archives.extract_release(archive, "./app/bin/agent", tmp_path / "out")
+    assert command == tmp_path / "out" / "app" / "bin" / "agent"
+    for name, content in files.items():
+        assert (tmp_path / "out" / name).read_text() == content
+    if sys.platform != "win32":
+        result = subprocess.run([command], capture_output=True, text=True, check=True)
+        assert result.stdout == "agent runs\n"
 
-    dest = tmp_path / "out"
+
+def test_extract_release_accepts_windows_separators(tmp_path: Path) -> None:
+    archive = _zip(tmp_path / "release", {"bin/agent.exe": "MZ", "bin/lib.dll": "MZ"})
+    command = archives.extract_release(archive, ".\\bin\\agent.exe", tmp_path / "out")
+    assert command == tmp_path / "out" / "bin" / "agent.exe"
+
+
+def test_extract_release_finds_a_command_at_another_path(tmp_path: Path) -> None:
+    archive = _zip(tmp_path / "release", {"a/b/c/agent": "other", "agent-1.0/agent": "real"})
+    command = archives.extract_release(archive, "./agent", tmp_path / "out")
+    assert command.read_text() == "real"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symlinks need a privilege on Windows")
+@pytest.mark.parametrize("pack", [_zip, _tar])
+def test_extract_release_keeps_symlinks(pack: Any, tmp_path: Path) -> None:
+    links = {"bin/my-agent": "../libexec/my-agent"}
+    archive = pack(tmp_path / "release", {"libexec/my-agent": "REAL_BINARY"}, links)
+    command = archives.extract_release(archive, "bin/my-agent", tmp_path / "out")
+    assert command.is_symlink()
+    assert command.read_text() == "REAL_BINARY"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Symlinks need a privilege on Windows")
+@pytest.mark.parametrize(
+    ("pack", "links"),
+    [
+        (_tar, {"data": "/usr/bin/python3"}),
+        (_tar, {"data": "../../outside"}),
+        (_zip, {"data": "/usr/bin/python3"}),
+        (_zip, {"data": "../../outside"}),
+        # Inside, as long as the second link does not exist
+        (_zip, {"data": "here/../outside", "here": "."}),
+    ],
+)
+def test_extract_release_leaves_out_links_out_of_the_archive(
+    pack: Any, links: dict[str, str], tmp_path: Path
+) -> None:
+    archive = pack(tmp_path / "release", {"agent": "binary"}, links)
+    command = archives.extract_release(archive, "agent", tmp_path / "out")
+    assert command.read_text() == "binary"
+    assert not (tmp_path / "out" / "data").is_symlink()
+
+
+def test_extract_release_is_atomic_on_failure(tmp_path: Path) -> None:
+    archive = _zip(tmp_path / "release", {"other-file": "hello"})
     with pytest.raises(FileNotFoundError):
-        extract_binary(archive, "missing-agent", dest)
-    # Neither target nor leftover temp files remain.
-    assert list(dest.iterdir()) == []
+        archives.extract_release(archive, "missing-agent", tmp_path / "out")
+    # Neither the target nor leftover temp files remain.
+    assert list(tmp_path.iterdir()) == [archive]
+
+
+def test_extract_release_keeps_what_another_process_installed(tmp_path: Path) -> None:
+    archive = _zip(tmp_path / "release", {"agent": "mine"})
+    installed = tmp_path / "out" / "agent"
+    installed.parent.mkdir()
+    installed.write_text("theirs")
+    assert archives.extract_release(archive, "agent", tmp_path / "out") == installed
+    assert installed.read_text() == "theirs"
 
 
 def _serve_archives(monkeypatch: pytest.MonkeyPatch, archives: dict[str, bytes]) -> list[str]:
@@ -148,7 +211,7 @@ def _binary_agent(version: str, archive: str, agent_id: str = "agent-x") -> Any:
     )
 
 
-async def test_registry_upgrade_replaces_the_cached_binary(
+async def test_registry_upgrade_installs_the_new_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     v1, v2 = "https://example.test/v1/agent", "https://example.test/v2/agent"
@@ -164,9 +227,27 @@ async def test_registry_upgrade_replaces_the_cached_binary(
     assert new != old
     assert Path(new[0]).read_bytes() == b"release 2"
     assert len(fetched) == 2
-    # The older release is removed after the upgrade.
-    assert not Path(old[0]).exists()
-    assert [p.name for p in (tmp_path / "agent-x").iterdir()] == [Path(new[0]).parent.name]
+    # The older release may still be running and load more of its files.
+    assert Path(old[0]).read_bytes() == b"release 1"
+
+
+async def test_releases_that_are_not_started_anymore_are_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    urls = [f"https://example.test/v{n}/agent" for n in range(3)]
+    fetched = _serve_archives(monkeypatch, {url: url.encode() for url in urls})
+    agents = [_binary_agent(f"{n}.0.0", url) for n, url in enumerate(urls)]
+    paths = [Path((await agent.prepare(bin_dir=tmp_path))[0]) for agent in agents]
+    three_weeks_ago = time.time() - 21 * 24 * 60 * 60
+    for path in paths:
+        os.utime(path.parents[1], (three_weeks_ago, three_weeks_ago))
+
+    # Starting a cached release counts as using it.
+    await agents[1].prepare(bin_dir=tmp_path)
+    assert [path.exists() for path in paths] == [False, True, False]
+    await agents[2].prepare(bin_dir=tmp_path)
+    assert [path.exists() for path in paths] == [False, True, True]
+    assert len(fetched) == 4
 
 
 async def test_republished_archive_under_the_same_version_is_downloaded(
@@ -178,6 +259,25 @@ async def test_republished_archive_under_the_same_version_is_downloaded(
     second = await _binary_agent("1.0.0", "https://example.test/b").prepare(bin_dir=tmp_path)
     assert first != second
     assert Path(second[0]).read_bytes() == b"rebuild"
+
+
+@pytest.mark.parametrize("old_cache", [False, True])
+async def test_the_whole_release_is_installed(
+    old_cache: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aclientp.registry.prepare import binary_cache_dir
+
+    url = "https://example.test/a.zip"
+    files = {"completions/my-agent": "completion", "my-agent": "launcher", "runtime": "runtime"}
+    _serve_archives(monkeypatch, {url: _zip(tmp_path / "release", files).read_bytes()})
+    if old_cache:
+        # Earlier versions kept the binary only, directly in the release directory.
+        release = binary_cache_dir("agent-x", "1.0.0", url, tmp_path)
+        release.mkdir(parents=True)
+        (release / "my-agent").write_text("launcher")
+    cmd = await _binary_agent("1.0.0", url).prepare(bin_dir=tmp_path)
+    assert Path(cmd[0]).read_text() == "launcher"
+    assert Path(cmd[0]).with_name("runtime").read_text() == "runtime"
 
 
 async def test_an_unrelated_binary_of_the_same_name_is_not_used(

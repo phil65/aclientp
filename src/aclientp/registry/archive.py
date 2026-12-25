@@ -1,8 +1,9 @@
 """Binary archive extraction utilities."""
 
-import contextlib
+import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tarfile
@@ -10,84 +11,104 @@ import tempfile
 import zipfile
 
 
-def validate_binary_name(binary_name: str) -> str:
-    """Validate that ``binary_name`` is a single safe filename."""
-    if (
-        not binary_name
-        or binary_name in {".", ".."}
-        or "/" in binary_name
-        or "\\" in binary_name
-        or Path(binary_name).name != binary_name
-    ):
-        msg = f"Invalid binary name: {binary_name!r}"
-        raise ValueError(msg)
-    return binary_name
+logger = logging.getLogger(__name__)
 
 
-def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
-    return stat.S_ISLNK(member.external_attr >> 16)
+def command_parts(cmd: str) -> list[str]:
+    r"""Split a registry ``cmd`` (a path inside the archive, ``/`` or ``\``) into its parts.
 
-
-def _extract_from_zip(archive_path: Path, binary_name: str, dest_path: Path) -> Path:
-    """Extract a binary from a ZIP archive."""
-    with zipfile.ZipFile(archive_path, "r") as zip_ref:
-        for member in zip_ref.infolist():
-            if member.is_dir() or _is_zip_symlink(member):
-                continue
-            if Path(member.filename).name != binary_name:
-                continue
-            with zip_ref.open(member, "r") as source, dest_path.open("wb") as target:
-                shutil.copyfileobj(source, target)
-            return dest_path
-    raise FileNotFoundError(f"Binary {binary_name!r} not found in ZIP archive {archive_path!r}")
-
-
-def _extract_from_tar(archive_path: Path, binary_name: str, dest_path: Path) -> Path:
-    """Extract a binary from a TAR archive."""
-    with tarfile.open(archive_path, "r:*") as tar_ref:
-        for member in tar_ref.getmembers():
-            if not member.isfile():
-                continue
-            if Path(member.name).name != binary_name:
-                continue
-            source = tar_ref.extractfile(member)
-            if source is None:
-                continue
-            with source, dest_path.open("wb") as target:
-                shutil.copyfileobj(source, target)
-            return dest_path
-    raise FileNotFoundError(f"Binary {binary_name!r} not found in TAR archive {archive_path!r}")
-
-
-def extract_binary(archive_path: Path, binary_name: str, dest_dir: Path) -> Path:
-    """Extract a named binary from an archive, or copy it if not an archive.
-
-    Supports ZIP and TAR (gz/bz2/xz) archives. If *archive_path* is not a
-    recognised archive format the file is copied directly to *dest_dir*.
-
-    Writes to a temporary file in *dest_dir*, marks it executable, and moves it
-    atomically into place so interrupted extractions never leave a partial binary.
-
-    Returns the path to the extracted/copied binary.
+    Raises:
+        ValueError: *cmd* names no file, or can be outside the archive.
     """
-    validate_binary_name(binary_name)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_dir / binary_name
-    fd, tmp_name = tempfile.mkstemp(dir=dest_dir, prefix=f".{binary_name}.")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    parts = [part for part in re.split(r"[/\\]", cmd) if part not in {"", "."}]
+    if not parts or cmd.startswith(("/", "\\")) or any(p == ".." or ":" in p for p in parts):
+        msg = f"Invalid binary name: {cmd!r}"
+        raise ValueError(msg)
+    return parts
+
+
+def find_command(root: Path, cmd: str) -> Path | None:
+    """The file *cmd* names in the extracted release *root*, if it is there.
+
+    If the archive does not have it at that path, the file of the same name closest to the
+    root is used.
+    """
+    parts = command_parts(cmd)
+    if (path := root.joinpath(*parts)).is_file():
+        return path
+    same_name = [path for path in root.rglob("*") if path.name == parts[-1] and path.is_file()]
+    return min(same_name, key=lambda path: (len(path.parts), str(path)), default=None)
+
+
+def _extract_zip(archive_path: Path, dest: Path) -> None:
+    """Extract a ZIP archive with its executable bits and symlinks, inside *dest* only."""
+    links: list[tuple[Path, str]] = []
+    with zipfile.ZipFile(archive_path) as archive:
+        for member in archive.infolist():
+            mode = member.external_attr >> 16  # 0 if the archive has no Unix attributes
+            path = Path(archive.extract(member, dest))  # Keeps the path inside dest
+            if stat.S_ISLNK(mode):
+                links.append((path, os.fsdecode(path.read_bytes())))
+                path.unlink()
+            elif mode and not member.is_dir():
+                path.chmod(mode & 0o755 | 0o600)
+    # After all files, so that none is written through a link
+    for path, target in links:
+        path.symlink_to(target)
+    root = dest.resolve()
+    for path, target in links:  # With all links in place: one can go through another
+        if not path.resolve().is_relative_to(root):
+            logger.warning("Skipped link %s: %r is outside of the archive", path.name, target)
+            path.unlink()
+
+
+def _tar_filter(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    """The ``data`` filter, but one refused member does not fail the installation.
+
+    Some agents ship a virtual environment, whose ``python`` links to an absolute path.
+    """
+    try:
+        return tarfile.data_filter(member, dest)
+    except tarfile.FilterError as exc:
+        logger.warning("Skipped a member of the archive: %s", exc)
+        return None
+
+
+def extract_release(archive_path: Path, cmd: str, dest_dir: Path) -> Path:
+    """Extract a downloaded release into *dest_dir* and return the path of its command.
+
+    Supports ZIP and TAR (gz/bz2/xz) archives. If *archive_path* is not a recognised
+    archive format, it is the binary itself and copied to *cmd* inside *dest_dir*.
+    Links that lead out of the archive are left out.
+
+    The release is extracted next to *dest_dir* and moved into place, so interrupted
+    extractions never leave a partial installation.
+
+    Raises:
+        FileNotFoundError: The archive does not contain *cmd*.
+    """
+    parts = command_parts(cmd)
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(dir=dest_dir.parent, prefix=f".{dest_dir.name}."))
     try:
         if zipfile.is_zipfile(archive_path):
-            _extract_from_zip(archive_path, binary_name, tmp_path)
+            _extract_zip(archive_path, tmp_dir)
         elif tarfile.is_tarfile(archive_path):
-            _extract_from_tar(archive_path, binary_name, tmp_path)
+            with tarfile.open(archive_path, "r:*") as archive:
+                archive.extractall(tmp_dir, filter=_tar_filter)
         else:
             # Not an archive — copy directly
-            shutil.copyfile(archive_path, tmp_path)
-        tmp_path.chmod(0o755)
-        tmp_path.replace(dest_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
-    return dest_path
+            binary = tmp_dir.joinpath(*parts)
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive_path, binary)
+        if (found := find_command(tmp_dir, cmd)) is None:
+            raise FileNotFoundError(f"Binary {cmd!r} not found in archive {archive_path!r}")
+        found.chmod(0o755)
+        # Another process may have installed the release meanwhile: then its files stay.
+        if (installed := find_command(dest_dir, cmd)) is not None:
+            return installed
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        tmp_dir.replace(dest_dir)
+        return dest_dir / found.relative_to(tmp_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
