@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 
 V1_MODEL_CONFIG_ID = "__v1_model__"
 V1_MODE_CONFIG_ID = "__v1_mode__"
+CLOSE_TIMEOUT_SECONDS = 10.0
+"""How long ``session/close`` waits for a v1 agent without it to end the cancelled prompt."""
 V1_COMPAT_META_KEY = "aclientp/v1Compat"
 """``_meta`` key of a translated ``initialize`` response with the v1 agent's real support.
 
@@ -83,7 +85,8 @@ class V1CompatInfo:
       neither the bridge answers ``-32601`` (method not found).
     - ``session/list`` without v1 ``list`` is answered ``-32601``.
     - ``session/close`` without v1 ``close`` is answered with an empty result (nothing to
-      close on the agent).
+      close on the agent). A running prompt is cancelled first (v1 ``session/cancel``), and
+      later updates of the session are dropped until it is resumed or prompted again.
     """
 
     protocol_version: int
@@ -188,6 +191,11 @@ class _InFlightPrompt:
     turn_seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class _InFlightAbandoned:
+    """A prompt whose session was closed without waiting any longer for its end."""
+
+
 type _InFlightRequest = (
     _InFlightInitialize
     | _InFlightSessionNew
@@ -195,6 +203,7 @@ type _InFlightRequest = (
     | _InFlightSessionFork
     | _InFlightSetConfigOption
     | _InFlightPrompt
+    | _InFlightAbandoned
 )
 
 
@@ -207,6 +216,11 @@ class _SessionState:
     open_message_kind: str | None = None
     """The kind of chunk that continues that message (``None``: any chunk starts a new one)."""
     suppress_updates_count: int = 0
+    close_requests: list[Any] = field(default_factory=list)
+    """IDs of ``session/close`` requests that wait for the end of the cancelled prompt."""
+    close_timer: asyncio.TimerHandle | None = None
+    closed: bool = False
+    """Closed by the bridge: the agent, which cannot close it, may still send updates."""
     token_usage_seen: bool = False
     """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
     reported, so the prompt response's ``usage`` (the same tokens) is not passed on."""
@@ -976,9 +990,48 @@ class _V1CompatBridge:
             case "session/prompt":
                 result = self._handle_outgoing_prompt(msg, key, params)
             case "session/close" if not self.supports_close:
-                self.enqueue_message({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
-                result = None
+                result = self._handle_outgoing_close(msg, params)
         return result
+
+    def _handle_outgoing_close(self, msg: _JsonRecord, params: _JsonRecord) -> _JsonRecord | None:
+        """Close a session of an agent without ``session/close``; may return a cancellation."""
+        raw_sid = params.get("sessionId")
+        session_id = raw_sid if isinstance(raw_sid, str) else ""
+        session = self._get_session(session_id)
+        session.close_requests.append(msg["id"])
+        if session.active_prompt_key is None:
+            self._finish_close(session)
+            return None
+        if session.close_timer is not None:  # Already closing
+            return None
+        session.close_timer = asyncio.get_running_loop().call_later(
+            CLOSE_TIMEOUT_SECONDS, self._abandon_prompt, session_id, session
+        )
+        return {
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id},
+        }
+
+    def _abandon_prompt(self, session_id: str, session: _SessionState) -> None:
+        """The agent does not react to the cancellation: close the session regardless."""
+        if session.active_prompt_key is not None:
+            self.in_flight[session.active_prompt_key] = _InFlightAbandoned()
+            session.active_prompt_key = None
+        self._enqueue_update(
+            session_id,
+            {"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"},
+        )
+        self._finish_close(session)
+
+    def _finish_close(self, session: _SessionState) -> None:
+        if session.close_timer is not None:
+            session.close_timer.cancel()
+            session.close_timer = None
+        session.closed = True
+        for request_id in session.close_requests:
+            self.enqueue_message({"jsonrpc": "2.0", "id": request_id, "result": {}})
+        session.close_requests.clear()
 
     def _handle_outgoing_resume(
         self,
@@ -1029,7 +1082,9 @@ class _V1CompatBridge:
             replay=has_replay_from,
         )
         if session_id:
-            self._get_session(session_id).open_message_kind = None
+            session = self._get_session(session_id)
+            session.open_message_kind = None
+            session.closed = False
         if suppress_updates and session_id:
             self._get_session(session_id).suppress_updates_count += 1
 
@@ -1121,6 +1176,7 @@ class _V1CompatBridge:
         self.prompt_seq += 1
         turn_seq = self.prompt_seq
         session.open_message_kind = None
+        session.closed = False
         session.active_prompt_key = key
         self.in_flight[key] = _InFlightPrompt(session_id=session_id, turn_seq=turn_seq)
         # Enqueue ack + running before forwarding so a fast v1 response can never
@@ -1179,6 +1235,11 @@ class _V1CompatBridge:
                 self._handle_initialize_response(msg, raw_frame, key, req)
             case _InFlightPrompt():
                 self._handle_prompt_response(msg, key, req)
+                session = self._get_session(req.session_id)
+                if session.close_requests:
+                    self._finish_close(session)
+            case _InFlightAbandoned():
+                pass
             case _ if "error" in msg and msg["error"] is not None:
                 self.enqueue_bytes(raw_frame)
             case _InFlightSessionNew() | _InFlightSessionResume() | _InFlightSessionFork():
@@ -1402,7 +1463,7 @@ class _V1CompatBridge:
         update: _JsonRecord,
     ) -> bool:
         session = self._get_session(session_id)
-        if session.suppress_updates_count > 0:
+        if session.suppress_updates_count > 0 or session.closed:
             return True
         kind = update.get("sessionUpdate")
         v2_update: _JsonRecord | None = None

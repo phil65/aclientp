@@ -208,7 +208,8 @@ if (v1 := v1_compat_info(init)) is not None:  # a v1 agent behind the bridge
 
 Behind the bridge, what the v1 agent lacks is answered locally: `session/resume` and
 `session/list` (and `auth/logout` without v1 `auth.logout`) with `-32601` (method not
-found), `session/close` with an empty result.
+found), `session/close` with an empty result. If a prompt is running, the bridge cancels it
+first, and answers when it has ended (or after 10 seconds).
 `session/resume` without `replayFrom` prefers v1 `session/resume` (else `session/load` with
 the replay dropped); with `replayFrom` it prefers `session/load` (else `session/resume`,
 which replays nothing).

@@ -2408,11 +2408,11 @@ async def test_the_repeated_initialize_waits_for_a_write_in_progress() -> None:
 
 
 async def _initialized_v1(
-    result: dict[str, Any],
+    result: dict[str, Any], client: V2Client | None = None
 ) -> tuple[V2ClientSideConnection, Peer, InitializeResponse]:
     """A v2 client connected to a v1 agent (``Peer``) that answered with ``result``."""
     writer, reader, peer = make_streams()
-    conn = V2ClientSideConnection(RecordingV2Client(), *wrap_v1_compat(writer, reader))
+    conn = V2ClientSideConnection(client or V2Client(), *wrap_v1_compat(writer, reader))
     request = InitializeRequest(protocol_version=2, info=INFO)
     call = asyncio.create_task(conn.initialize(request))
     message = await asyncio.wait_for(peer.receive(), TIMEOUT)
@@ -2515,6 +2515,77 @@ async def test_login_and_logout_use_the_v1_methods(logout: bool) -> None:
         assert message["method"] == "logout"
         await peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
         await asyncio.wait_for(call, TIMEOUT)
+    finally:
+        await conn.close()
+
+
+def _text_chunk(text: str) -> dict[str, Any]:
+    update = {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    }
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "s", "update": update},
+    }
+
+
+@pytest.mark.parametrize("agent_reacts", [True, False])
+async def test_close_ends_the_running_prompt(
+    agent_reacts: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not agent_reacts:
+        monkeypatch.setattr("aclientp.v1_compat.CLOSE_TIMEOUT_SECONDS", 0.0)
+    client = RecordingV2Client()
+    capabilities = {"loadSession": True}
+    conn, peer, _ = await _initialized_v1({"agentCapabilities": capabilities}, client)
+    try:
+        request = PromptRequest(session_id="s", prompt=[TextContent(text="hi")])
+        await asyncio.wait_for(conn.prompt(request), TIMEOUT)
+        prompt = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        closing = [
+            asyncio.create_task(conn.close_session(CloseSessionRequest(session_id="s")))
+            for _ in range(2)
+        ]
+        cancel = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert cancel == {
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": "s"},
+        }
+        end = {"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}}
+        if agent_reacts:
+            await peer.send(_text_chunk("last words"))
+            await peer.send(end)
+        await asyncio.wait_for(asyncio.gather(*closing), TIMEOUT)
+        updates = [notification.update for notification in client.updates]
+        assert isinstance(updates[-1], IdleStateSessionUpdate)
+        assert updates[-1].stop_reason == "cancelled"
+        assert len(updates) == (3 if agent_reacts else 2)
+
+        # Nothing more is sent for the session, until it is resumed.
+        if not agent_reacts:
+            await peer.send(end)
+        await peer.send(_text_chunk("too late"))
+        # Answered once the bridge has seen all of the above
+        await peer.send({"jsonrpc": "2.0", "id": "ping", "method": "_ping", "params": {}})
+        assert (await asyncio.wait_for(peer.receive(), TIMEOUT))["id"] == "ping"
+        resume = ResumeSessionRequest(session_id="s", cwd="/", replay_from=ReplayFromStart())
+        resuming = asyncio.create_task(conn.resume_session(resume))
+        load = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        assert load["method"] == "session/load"
+        await peer.send(_text_chunk("replay"))
+        await peer.send({"jsonrpc": "2.0", "id": load["id"], "result": {}})
+        await asyncio.wait_for(resuming, TIMEOUT)
+        after_close = [notification.update for notification in client.updates[len(updates) :]]
+        texts = [
+            update.content.text
+            for update in after_close
+            if isinstance(update, AgentMessageChunk) and isinstance(update.content, TextContent)
+        ]
+        assert texts == ["replay"]
+        assert len(after_close) == 3  # with `replay_complete` and `idle`
     finally:
         await conn.close()
 
