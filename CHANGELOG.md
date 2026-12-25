@@ -10,6 +10,13 @@
   (it hung).
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
+- `spawn_stdio_transport`: messages of the agent may have 64 MiB (`max_message_bytes`), before
+  16 MiB. A larger one ends the connection with a warning in the log, so waiting requests fail;
+  before, it was dropped silently, and the request it answered hung.
+- `WebSocketTransport`, `HttpTransport` and the bridges accept WebSocket messages of 64 MiB, as
+  the client does. Before, 1 MiB (16 MiB with `HttpTransport`) closed the connection.
+- `HttpTransport` and `aclientp-bridge` shut down while clients are attached: the shutdown ends
+  their streams instead of waiting until they leave.
 - Streamable HTTP client: when a server rejects `initialize` but keeps the connection
   (`Acp-Connection-Id` on the error, as the TypeScript SDK 2.16 server does), a repeated
   `initialize` is sent on that connection, and closing ends it. Before, the retry opened a

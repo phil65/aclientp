@@ -7,8 +7,12 @@ import sys
 import anyio
 import pytest
 
+from aclientp.client.connection import ClientSideConnection
+from aclientp.client.implementations import NoOpClient
 from aclientp.transports import _shutdown_process, spawn_stdio_transport
 
+
+TIMEOUT = 20
 
 SCRIPT = """
 import sys
@@ -179,3 +183,55 @@ async def test_spawn_missing_command_raises_file_not_found_with_errno() -> None:
             pass
     if sys.platform != "win32":
         assert exc_info.value.errno == errno.ENOENT
+
+
+SIZED_ANSWERS = """
+import json, sys
+
+for line in sys.stdin:
+    message = json.loads(line)
+    result = {"protocolVersion": 1}
+    if message["method"] != "initialize":
+        result = {"data": "x" * message["params"]["size"]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
+
+
+async def test_large_response_arrives() -> None:
+    size = 17 << 20  # More than the 16 MiB that stdiorpc accepts by default
+    spawned = spawn_stdio_transport(sys.executable, "-c", SIZED_ANSWERS)
+    with anyio.fail_after(TIMEOUT):
+        async with (
+            spawned as (reader, writer, _process),
+            ClientSideConnection(NoOpClient(), writer, reader) as conn,
+        ):
+            result = await conn.ext_method("_read", {"size": size})
+    assert len(result["data"]) == size
+
+
+async def test_too_large_response_fails_its_request(caplog: pytest.LogCaptureFixture) -> None:
+    spawned = spawn_stdio_transport(sys.executable, "-c", SIZED_ANSWERS, max_message_bytes=1000)
+    with anyio.fail_after(TIMEOUT):
+        async with (
+            spawned as (reader, writer, process),
+            ClientSideConnection(NoOpClient(), writer, reader) as conn,
+        ):
+            assert await conn.ext_method("_read", {"size": 10}) == {"data": "x" * 10}
+            with pytest.raises(ConnectionError):
+                await conn.ext_method("_read", {"size": 1000})
+    assert process.returncode == 0
+    assert "(oversized)" in caplog.text
+
+
+async def test_output_that_is_not_utf8_does_not_end_the_connection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    script = "import sys; sys.stdout.buffer.write(b'\\xff\\n'); sys.stdout.flush()" + SIZED_ANSWERS
+    spawned = spawn_stdio_transport(sys.executable, "-c", script)
+    with anyio.fail_after(TIMEOUT):
+        async with (
+            spawned as (reader, writer, _process),
+            ClientSideConnection(NoOpClient(), writer, reader) as conn,
+        ):
+            assert await conn.ext_method("_read", {"size": 1}) == {"data": "x"}
+    assert "(invalid_utf8)" in caplog.text

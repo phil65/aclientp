@@ -14,10 +14,9 @@ from typing import TYPE_CHECKING
 import anyio
 from starlette.responses import JSONResponse
 from starlette.routing import Route
-import uvicorn
 
 from aclientp.bridge.settings import BridgeSettings
-from aclientp.http_server import AcpHttpServer, _origin_allowed
+from aclientp.http_server import AcpHttpServer, _origin_allowed, uvicorn_server
 from aclientp.server_auth import bearer_token_auth, check_exposure
 from aclientp.transports import spawn_stdio_transport
 
@@ -107,7 +106,8 @@ class ACPBridge:
         )
         app = self._server.app()
         app.router.routes.append(Route("/status", self._handle_status, methods=["GET"]))
-        config = uvicorn.Config(
+        server = uvicorn_server(
+            self._server,
             app,
             host=self.settings.host,
             port=self.settings.port,
@@ -115,4 +115,4 @@ class ACPBridge:
         )
         url = f"http://{self.settings.host}:{self.settings.port}"
         logger.info("ACP Bridge serving %s %s at %s/acp", self.command, self.args, url)
-        await uvicorn.Server(config).serve()
+        await server.serve()
