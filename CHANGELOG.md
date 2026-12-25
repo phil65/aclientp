@@ -8,6 +8,14 @@
 - `v1_adapter`: a prompt that waits behind another turn is no longer answered with the end of
   that turn, and one steered into a turn that ends before the prompt's response is answered
   (it hung).
+- `v1_adapter`: the subagents of a subagent are folded into the session that the v1 client
+  knows, like those of the session itself: their output goes into the tool call of the outer
+  subagent (or is sent as messages without one), and their permission requests arrive under
+  the client's session. Before, all of it had the ID of a session that the client never saw.
+- `v1_adapter`: a session that a v1 client loads again on the same connection is replayed like
+  the first time. Before, tool calls were not announced (`tool_call`), the text of subagents
+  was there twice, and finished compactions were missing. If the agent refuses the load, a
+  running turn goes on with everything it has sent, also between the load and the refusal.
 - Schema sync to `schema-v1.39.1` and `schema-v2.0.0-beta.9`: only descriptions changed, no
   model changes.
 - `spawn_stdio_transport`: messages of the agent may have 64 MiB (`max_message_bytes`), before

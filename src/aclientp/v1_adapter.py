@@ -48,7 +48,9 @@ Dropped v2 ``session/update`` variants (no baseline v1 equivalent):
       ``agent_message_chunk`` / ``agent_message``, ``agent_thought_chunk`` /
       ``agent_thought``, and ``tool_call_update`` start/end lines (folded into
       the parent tool call, or into the parent session as
-      ``agent_message_chunk`` text when no parent tool call references the child)
+      ``agent_message_chunk`` text when no parent tool call references the child).
+      Child sessions of a child session are folded in the same way: into the tool call
+      that has the text of the outer one, or into the session that the client knows
     - ``session_message`` and ``session_message_chunk``
     - ``cursor_update`` and ``session_rewound`` (a v1 client gets no cursors here, so
       its ``session.cursors`` capability is not passed on; rewind is v2-only)
@@ -165,6 +167,8 @@ class _InFlightInitialize:
 class _InFlightSessionSetup:
     method: str  # "session/new", "session/load", "session/resume", "session/fork"
     session_id: str | None = None
+    history: _History | None = None
+    """What a ``session/load`` made the adapter forget, for the case that it is refused."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,13 +300,25 @@ class _ChildSessionState:
     tool_calls: dict[str, _ChildToolCallState] = field(default_factory=dict)
     in_thought: bool = False
     thought_line_open: bool = False
+    writer: str | None = None
+    """The session the last text is from: this one, or a child of it."""
+
+    def turn_to(self, writer: str) -> None:
+        """The next text is from session ``writer``: on a new line if it is another one."""
+        if self.writer not in (None, writer):
+            self.in_thought = False
+            self.thought_line_open = False
+            if not self._ends_with_newline():
+                self.text_parts.append("\n")
+        self.writer = writer
 
     def _ends_with_newline(self) -> bool:
         return not self.text_parts or self.text_parts[-1].endswith("\n")
 
-    def append_message(self, text: str) -> str:
+    def append_message(self, text: str, writer: str) -> str:
         if not text:
             return ""
+        self.turn_to(writer)
         parts: list[str] = []
         if self.in_thought:
             self.in_thought = False
@@ -314,9 +330,10 @@ class _ChildSessionState:
         self.text_parts.append(delta)
         return delta
 
-    def append_thought(self, text: str) -> str:
+    def append_thought(self, text: str, writer: str) -> str:
         if not text:
             return ""
+        self.turn_to(writer)
         parts: list[str] = []
         ends_nl = self._ends_with_newline()
         for segment in text.splitlines(keepends=True):
@@ -340,9 +357,10 @@ class _ChildSessionState:
         self.text_parts.append(delta)
         return delta
 
-    def append_line(self, line: str) -> str:
+    def append_line(self, line: str, writer: str) -> str:
         if not line:
             return ""
+        self.turn_to(writer)
         self.in_thought = False
         self.thought_line_open = False
         prefix = "" if self._ends_with_newline() else "\n"
@@ -382,6 +400,32 @@ class _SessionState:
     def unanswered(self) -> list[_HeldPrompt]:
         """The client's prompts whose ``messageId`` is not known yet."""
         return [held for held in self.pending_prompts if not held.accepted]
+
+
+@dataclass(slots=True)
+class _History:
+    """What was sent of a session and its child sessions, see ``_forget_history``."""
+
+    session_id: str
+    streamed_message_ids: set[str]
+    tool_calls: dict[str, _ToolCallState]
+    terminals: dict[str, _TerminalState]
+    terminal_tool_calls: dict[str, set[str]]
+    compactions: dict[str, str]
+    children: dict[str, _ChildSessionState]
+    live: list[tuple[str, JsonRecord]] | None = field(default_factory=list)
+    """Updates (with their session) since then: a running turn's, as long as there was no user
+    message. That is how a replay begins (``None``)."""
+
+
+_CONTENT_UPDATES = (
+    "tool_call_update",
+    "tool_call_content_chunk",
+    "terminal_update",
+    "terminal_output_chunk",
+    "subagent_update",
+)
+"""Updates of a session whose content is collected and sent as a whole each time."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -1556,6 +1600,113 @@ class _V1AdapterBridge:
             self.child_sessions[child_session_id] = child
         return child
 
+    def _visible_session(self, session_id: str) -> str | None:
+        """The session the client knows that ``session_id`` is (or is somewhere below).
+
+        ``None`` if the parents go round in a circle.
+        """
+        seen: set[str] = set()
+        while (child := self.child_sessions.get(session_id)) is not None:
+            if session_id in seen:
+                return None
+            seen.add(session_id)
+            session_id = child.parent_session_id
+        return session_id
+
+    def _children_below(self, session_id: str) -> list[_ChildSessionState]:
+        """All child sessions of a session the client knows, nested ones included."""
+        children = self.child_sessions.items()
+        return [child for key, child in children if self._visible_session(key) == session_id]
+
+    def _forget_history(self, session_id: str) -> _History:
+        """What was sent of a session does not count anymore: a replay has it all again.
+
+        Returns what was forgotten, for ``_restore_history``.
+        """
+        session = self._get_session(session_id)
+        children = self._children_below(session_id)
+        history = _History(
+            session_id=session_id,
+            streamed_message_ids=session.streamed_message_ids,
+            tool_calls=session.tool_calls,
+            terminals=session.terminals,
+            terminal_tool_calls=session.terminal_tool_calls,
+            compactions=session.compactions,
+            children={child.child_session_id: child for child in children},
+        )
+        session.streamed_message_ids = set()
+        session.tool_calls = {}
+        session.terminals = {}
+        session.terminal_tool_calls = {}
+        session.compactions = {}
+        for child in children:
+            # Still a child: it may send something before the replay announces it again
+            self.child_sessions[child.child_session_id] = _ChildSessionState(
+                child_session_id=child.child_session_id,
+                parent_session_id=child.parent_session_id,
+                parent_tool_call_id=child.parent_tool_call_id,
+                title=child.title,
+            )
+        return history
+
+    def _note_during_load(self, session_id: str, update: JsonRecord) -> None:
+        """Keep an update that comes before the agent has answered a ``session/load``."""
+        visible = self._visible_session(session_id)
+        kind = update.get("sessionUpdate")
+        for req in self.in_flight.values():
+            if not isinstance(req, _InFlightSessionSetup) or (history := req.history) is None:
+                continue
+            if history.session_id != visible or history.live is None:
+                continue
+            if kind in _CONTENT_UPDATES or (session_id != visible and kind != "token_usage"):
+                history.live.append((session_id, update))
+            elif kind in ("user_message", "user_message_chunk"):
+                history.live = None
+
+    def _restore_history(self, history: _History) -> list[bytes]:
+        """The agent refused the load: no replay comes, and a running turn goes on.
+
+        Returns what the turn sent in the meantime, as it is with the content before the load.
+        """
+        session = self._get_session(history.session_id)
+        session.streamed_message_ids |= history.streamed_message_ids
+        if history.live:
+            for child in self._children_below(history.session_id):
+                del self.child_sessions[child.child_session_id]
+            self.child_sessions |= history.children
+            session.tool_calls = history.tool_calls
+            session.terminals = history.terminals
+            session.terminal_tool_calls = history.terminal_tool_calls
+            session.compactions |= history.compactions
+            frames: list[bytes] = []
+            for session_id, update in history.live:
+                translated = self._translate_session_update(session_id, update)
+                child = self.child_sessions.get(session_id)
+                # Text without a tool call was sent as a message already
+                if child is None or self._text_owner(child).parent_tool_call_id is not None:
+                    frames += translated
+            return frames
+        session.tool_calls |= history.tool_calls
+        session.terminals |= history.terminals
+        session.terminal_tool_calls |= history.terminal_tool_calls
+        session.compactions |= history.compactions
+        self.child_sessions |= history.children
+        return []
+
+    def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
+        """The session that collects the text of ``child``.
+
+        Itself, unless only a session above it has a tool call that the client sees.
+        """
+        owner: _ChildSessionState | None = child
+        seen: set[str] = set()
+        while owner is not None and owner.child_session_id not in seen:
+            if owner.parent_tool_call_id is not None:
+                return owner
+            seen.add(owner.child_session_id)
+            owner = self.child_sessions.get(owner.parent_session_id)
+        return child
+
     def _unlink_tool_call_refs(self, session: _SessionState, tc: _ToolCallState) -> None:
         for item in tc.items:
             if isinstance(item, _TerminalRefItem):
@@ -1700,11 +1851,10 @@ class _V1AdapterBridge:
                 to_agent = [encode_frame({**msg, "params": v2_params})]
             case "session/load":
                 sid = params.get("sessionId")
-                if isinstance(sid, str):  # The replay has them all again
-                    self._get_session(sid).streamed_message_ids.clear()
                 self.in_flight[key] = _InFlightSessionSetup(
                     method="session/load",
                     session_id=sid if isinstance(sid, str) else None,
+                    history=self._forget_history(sid) if isinstance(sid, str) else None,
                 )
                 if isinstance(sid, str):
                     self._get_session(sid).loads += 1
@@ -1848,6 +1998,8 @@ class _V1AdapterBridge:
             session.loads = max(0, session.loads - 1)
             if not has_error:
                 session.undecided.clear()  # The replay had them
+            elif req.history is not None:
+                out = [*self._restore_history(req.history), raw_frame]
 
         match req:
             case _InFlightInitialize(is_v1=is_v1):
@@ -1981,9 +2133,8 @@ class _V1AdapterBridge:
                 if not pending.answered:
                     pending.answered = True
                     frames.append(_cancelled_prompt_answer(pending.client_id))
-        for cid, child in list(self.child_sessions.items()):
-            if child.parent_session_id == session_id:
-                del self.child_sessions[cid]
+        for child in self._children_below(session_id):
+            del self.child_sessions[child.child_session_id]
         frames.append(raw_frame)
         return frames
 
@@ -2051,6 +2202,7 @@ class _V1AdapterBridge:
                 and isinstance(session_id := params.get("sessionId"), str)
                 and isinstance(update := params.get("update"), dict)
             ):
+                self._note_during_load(session_id, update)
                 frames = self._translate_session_update(session_id, update)
                 if frames and update.get("sessionUpdate") not in _NO_OUTPUT:
                     frames = [*self._release_user_messages(session_id), *frames]
@@ -2061,11 +2213,13 @@ class _V1AdapterBridge:
 
     def _translate_session_update(self, session_id: str, update: JsonRecord) -> list[bytes]:
         # Child-session updates are folded into the parent tool call or dropped.
+        kind = update.get("sessionUpdate")
         if (child := self.child_sessions.get(session_id)) is not None:
+            if kind == "subagent_update":
+                return self._translate_subagent_update(session_id, update)
             return self._translate_child_session_update(child, update)
 
         session = self._get_session(session_id)
-        kind = update.get("sessionUpdate")
         frames: list[bytes] = []
 
         match kind:
@@ -2144,10 +2298,9 @@ class _V1AdapterBridge:
 
     def _release_user_messages(self, session_id: str) -> list[bytes]:
         """Send the user messages held back, except what looks like the client's own prompt."""
-        while (child := self.child_sessions.get(session_id)) is not None:
-            if child.parent_session_id == session_id:
-                break
-            session_id = child.parent_session_id
+        if (visible := self._visible_session(session_id)) is None:
+            return []
+        session_id = visible
         session = self.sessions.get(session_id)
         if session is None or not session.undecided or session.loads:
             return []
@@ -2524,7 +2677,9 @@ class _V1AdapterBridge:
             elif raw_title is None:
                 child.title = None
         if title_changed and child.parent_tool_call_id is not None and child.title is not None:
-            parent = self._get_session(child.parent_session_id)
+            if (visible := self._visible_session(child_id)) is None:
+                return []
+            parent = self._get_session(visible)
             tc = parent.tool_calls.get(child.parent_tool_call_id)
             if tc is not None and tc.started:
                 tc.title = child.title
@@ -2535,12 +2690,12 @@ class _V1AdapterBridge:
                 }
                 if child.text_parts:
                     v1_upd["content"] = self._render_tool_call_items(parent, tc.items)
-                return [self._encode_session_update(child.parent_session_id, v1_upd)]
+                return [self._encode_session_update(visible, v1_upd)]
         return []
 
     def _translate_child_token_usage(
         self,
-        child: _ChildSessionState,
+        visible_session_id: str,
         update: JsonRecord,
     ) -> list[bytes]:
         """Report a child session's ``token_usage`` on the session the v1 client sees.
@@ -2550,15 +2705,8 @@ class _V1AdapterBridge:
         """
         if not self.client_supports_token_usage:
             return []
-        parent_id = child.parent_session_id
-        seen = {child.child_session_id}
-        while parent_id not in seen and (parent := self.child_sessions.get(parent_id)):
-            seen.add(parent_id)
-            parent_id = parent.parent_session_id
-        if parent_id in seen:  # a cycle: no session to report on
-            return []
-        self._get_session(parent_id).token_usage_sent = True
-        return [self._encode_session_update(parent_id, update)]
+        self._get_session(visible_session_id).token_usage_sent = True
+        return [self._encode_session_update(visible_session_id, update)]
 
     def _translate_child_session_update(
         self,
@@ -2566,8 +2714,12 @@ class _V1AdapterBridge:
         update: JsonRecord,
     ) -> list[bytes]:
         kind = update.get("sessionUpdate")
+        writer = child.child_session_id
+        if (visible := self._visible_session(writer)) is None:
+            return []
         if kind == "token_usage":
-            return self._translate_child_token_usage(child, update)
+            return self._translate_child_token_usage(visible, update)
+        owner = self._text_owner(child)
         delta = ""
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -2579,14 +2731,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = child.append_message(text)
+                delta = owner.append_message(text, writer)
         elif kind == "agent_message":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        child.append_message(text)
+                        owner.append_message(text, writer)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2605,14 +2757,14 @@ class _V1AdapterBridge:
             ):
                 if isinstance(mid := update.get("messageId"), str):
                     child.streamed_message_ids.add(mid)
-                delta = child.append_thought(text)
+                delta = owner.append_thought(text, writer)
         elif kind == "agent_thought":
             mid = update.get("messageId")
             if not (isinstance(mid, str) and mid in child.streamed_message_ids):
                 raw_content = update.get("content")
                 if isinstance(raw_content, list):
                     delta = "".join(
-                        child.append_thought(text)
+                        owner.append_thought(text, writer)
                         for block in raw_content
                         if isinstance(block, dict)
                         and block.get("type") == "text"
@@ -2641,35 +2793,35 @@ class _V1AdapterBridge:
                     child.tool_calls[tc_id] = tc_state
                     if end_icon is not None:
                         tc_state.ended = True
-                        delta = child.append_line(f"{end_icon} {tc_state.title}")
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
                     else:
-                        delta = child.append_line(f"🔧 {tc_state.title}")
+                        delta = owner.append_line(f"🔧 {tc_state.title}", writer)
                 else:
                     if isinstance(raw_title, str) and raw_title:
                         tc_state.title = raw_title
                     if end_icon is not None and not tc_state.ended:
                         tc_state.ended = True
-                        delta = child.append_line(f"{end_icon} {tc_state.title}")
+                        delta = owner.append_line(f"{end_icon} {tc_state.title}", writer)
 
         if not delta:
             return []
-        if child.parent_tool_call_id is None:
+        if owner.parent_tool_call_id is None:
             return [
                 self._encode_session_update(
-                    child.parent_session_id,
+                    visible,
                     {
                         "sessionUpdate": "agent_message_chunk",
                         "content": {"type": "text", "text": delta},
                     },
                 )
             ]
-        parent = self._get_session(child.parent_session_id)
-        tc = parent.tool_calls.get(child.parent_tool_call_id)
+        parent = self._get_session(visible)
+        tc = parent.tool_calls.get(owner.parent_tool_call_id)
         if tc is None or not tc.started:
             return []
         return [
             self._encode_session_update(
-                child.parent_session_id,
+                visible,
                 {
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": tc.tool_call_id,
@@ -2766,8 +2918,7 @@ class _V1AdapterBridge:
     def _translate_permission_request(self, msg: JsonRecord, params: JsonRecord) -> bytes:
         raw_sid = params.get("sessionId")
         session_id = raw_sid if isinstance(raw_sid, str) else ""
-        if (child := self.child_sessions.get(session_id)) is not None:
-            session_id = child.parent_session_id
+        session_id = self._visible_session(session_id) or session_id
         session = self._get_session(session_id)
 
         raw_title = params.get("title")
