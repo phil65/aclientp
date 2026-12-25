@@ -1,44 +1,44 @@
 """JSON helpers for peer-controlled input."""
 
-import json
-from typing import Any, NoReturn
+import re
+from typing import Any
 
 import anyenv
 
 
-def _reject_constant(token: str) -> NoReturn:
-    raise ValueError(f"Unexpected JSON constant: {token}")
+_ESCAPE = re.compile(
+    r"""\\(?:
+        u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}  # a complete pair
+        |(?P<lone>u[dD][89a-fA-F][0-9a-fA-F]{2})
+        |.  # any other escape, also of a backslash
+    )""",
+    re.VERBOSE | re.DOTALL,
+)
 
 
-def _sanitize_surrogates(value: Any) -> Any:
-    if isinstance(value, str):
-        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
-    if isinstance(value, list):
-        return [_sanitize_surrogates(item) for item in value]
-    if isinstance(value, dict):
-        return {_sanitize_surrogates(k): _sanitize_surrogates(v) for k, v in value.items()}
-    return value
+def _replace_lone_surrogates(text: str) -> str:
+    return _ESCAPE.sub(lambda m: "\\ufffd" if m["lone"] else m[0], text)
 
 
 def decode_json(data: str | bytes) -> Any:
     """Decode JSON, replacing lone UTF-16 surrogates with U+FFFD.
 
+    JavaScript peers send them as escapes when they cut a text inside an emoji. Everything
+    else that the parser refuses (nesting without end, ``NaN``) stays refused.
+
     Raises ``anyenv.JsonLoadError`` when ``data`` is not valid JSON.
     """
     try:
         return anyenv.load_json(data)
-    except anyenv.JsonLoadError, TypeError, UnicodeError:
+    except (anyenv.JsonLoadError, TypeError, UnicodeError) as exc:
         try:
-            parsed = json.loads(data, parse_constant=_reject_constant)
-        except (
-            json.JSONDecodeError,
-            TypeError,
-            UnicodeError,
-            ValueError,
-            RecursionError,
-        ) as exc:
+            text = data if isinstance(data, str) else data.decode()
+        except UnicodeDecodeError:
+            text = ""
+        replaced = _replace_lone_surrogates(text)
+        if replaced == text:
             raise anyenv.JsonLoadError("Invalid JSON") from exc
-        return _sanitize_surrogates(parsed)
+        return anyenv.load_json(replaced)
 
 
 def decode_object(data: str | bytes) -> dict[str, Any] | None:

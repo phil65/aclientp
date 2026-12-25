@@ -124,6 +124,17 @@ def test_decode_object_replaces_lone_surrogates_and_preserves_emoji() -> None:
     assert decode_object('{"x": Infinity}') is None
 
 
+@pytest.mark.parametrize("text", ["1", r'"\ud83d"'])
+@pytest.mark.parametrize("depth", [300, 5000])
+def test_decode_object_refuses_deep_nesting(depth: int, text: str) -> None:
+    """It can't be written again, and must not end the connection with a RecursionError."""
+    assert decode_object('{"a":' * depth + text + "}" * depth) is None
+
+
+def test_decode_object_leaves_escaped_backslashes() -> None:
+    assert decode_object(r'{"a": "\\ud83d", "b": "\ud83d"}') == {"a": "\\ud83d", "b": "\ufffd"}
+
+
 async def test_connection_delivers_response_with_lone_surrogate() -> None:
     """Connection does not drop a JSON-RPC response containing a lone surrogate (#32)."""
     from aclientp.connection import Connection
