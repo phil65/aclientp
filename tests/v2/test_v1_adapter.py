@@ -3497,6 +3497,61 @@ def test_a_refused_load_changes_nothing_for_the_running_turn() -> None:
         assert content["content"]["text"] == text
 
 
+def test_what_arrives_before_a_load_is_refused_is_not_lost() -> None:
+    def chunk(text: str) -> dict[str, Any]:
+        data = base64.b64encode(text.encode()).decode()
+        return _update("terminal_output_chunk", terminalId="term", data=data)
+
+    def texts(frames: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+        updates = [frame["params"]["update"] for frame in frames if "params" in frame]
+        return [
+            (update["sessionUpdate"], update["toolCallId"], update["content"][0]["content"]["text"])
+            for update in updates
+        ]
+
+    def bridge_with_a_load() -> _V1AdapterBridge:
+        bridge = _v1_bridge()
+        terminal = [{"type": "terminal", "terminalId": "term"}]
+        for msg in (
+            _update("tool_call_update", toolCallId="t0", title="Run tests", content=terminal),
+            chunk("one "),
+            _update("subagent_update", sessionId="child", title="Helper"),
+            _delegate("t1", "child"),
+            _say("child", "I look. "),
+            _update("subagent_update", sessionId="silent", title="Without a tool call"),
+        ):
+            _out(bridge, msg)
+        params = {"sessionId": "s1", "cwd": "/w", "mcpServers": []}
+        load = {"jsonrpc": "2.0", "id": 50, "method": "session/load", "params": params}
+        bridge.handle_incoming(load, _encode(load))
+        return bridge
+
+    refused = {"jsonrpc": "2.0", "id": 50, "error": {"code": -32602, "message": "busy"}}
+    bridge = bridge_with_a_load()
+    for msg in (chunk("two "), _say("child", "Still looking. "), _update("replay_complete")):
+        _out(bridge, msg)
+    assert len(_out(bridge, _say("silent", "Hello."))) == 1  # A message, sent as it comes
+    frames = _out(bridge, refused)
+    assert texts(frames) == [
+        ("tool_call_update", "t0", "one two "),
+        ("tool_call_update", "t1", "I look. Still looking. "),
+    ]
+    assert frames[-1] == refused
+    after = [*_out(bridge, chunk("three")), *_out(bridge, _say("child", "Found it."))]
+    assert texts(after) == [
+        ("tool_call_update", "t0", "one two three"),
+        ("tool_call_update", "t1", "I look. Still looking. Found it."),
+    ]
+
+    # Refused in the middle of a replay, which has the same text again
+    bridge = bridge_with_a_load()
+    content = {"type": "text", "text": "Run the tests"}
+    _out(bridge, _update("user_message_chunk", messageId="u1", content=content))
+    _out(bridge, chunk("one "))
+    assert _out(bridge, refused) == [refused]
+    assert texts(_out(bridge, chunk("two"))) == [("tool_call_update", "t0", "one two")]
+
+
 def test_a_subagent_that_asks_before_the_replay_announces_it_is_known() -> None:
     bridge = _nested_bridge()
     load = {

@@ -402,16 +402,30 @@ class _SessionState:
         return [held for held in self.pending_prompts if not held.accepted]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _History:
     """What was sent of a session and its child sessions, see ``_forget_history``."""
 
+    session_id: str
     streamed_message_ids: set[str]
     tool_calls: dict[str, _ToolCallState]
     terminals: dict[str, _TerminalState]
     terminal_tool_calls: dict[str, set[str]]
     compactions: dict[str, str]
     children: dict[str, _ChildSessionState]
+    live: list[tuple[str, JsonRecord]] | None = field(default_factory=list)
+    """Updates (with their session) since then: a running turn's, as long as there was no user
+    message. That is how a replay begins (``None``)."""
+
+
+_CONTENT_UPDATES = (
+    "tool_call_update",
+    "tool_call_content_chunk",
+    "terminal_update",
+    "terminal_output_chunk",
+    "subagent_update",
+)
+"""Updates of a session whose content is collected and sent as a whole each time."""
 
 
 # --- Pure translation helpers --------------------------------------------------------
@@ -1612,6 +1626,7 @@ class _V1AdapterBridge:
         session = self._get_session(session_id)
         children = self._children_below(session_id)
         history = _History(
+            session_id=session_id,
             streamed_message_ids=session.streamed_message_ids,
             tool_calls=session.tool_calls,
             terminals=session.terminals,
@@ -1634,15 +1649,49 @@ class _V1AdapterBridge:
             )
         return history
 
-    def _restore_history(self, session_id: str, history: _History) -> None:
-        """The agent refused the load: no replay comes, and a running turn goes on."""
-        session = self._get_session(session_id)
+    def _note_during_load(self, session_id: str, update: JsonRecord) -> None:
+        """Keep an update that comes before the agent has answered a ``session/load``."""
+        visible = self._visible_session(session_id)
+        kind = update.get("sessionUpdate")
+        for req in self.in_flight.values():
+            if not isinstance(req, _InFlightSessionSetup) or (history := req.history) is None:
+                continue
+            if history.session_id != visible or history.live is None:
+                continue
+            if kind in _CONTENT_UPDATES or (session_id != visible and kind != "token_usage"):
+                history.live.append((session_id, update))
+            elif kind in ("user_message", "user_message_chunk"):
+                history.live = None
+
+    def _restore_history(self, history: _History) -> list[bytes]:
+        """The agent refused the load: no replay comes, and a running turn goes on.
+
+        Returns what the turn sent in the meantime, as it is with the content before the load.
+        """
+        session = self._get_session(history.session_id)
         session.streamed_message_ids |= history.streamed_message_ids
+        if history.live:
+            for child in self._children_below(history.session_id):
+                del self.child_sessions[child.child_session_id]
+            self.child_sessions |= history.children
+            session.tool_calls = history.tool_calls
+            session.terminals = history.terminals
+            session.terminal_tool_calls = history.terminal_tool_calls
+            session.compactions |= history.compactions
+            frames: list[bytes] = []
+            for session_id, update in history.live:
+                translated = self._translate_session_update(session_id, update)
+                child = self.child_sessions.get(session_id)
+                # Text without a tool call was sent as a message already
+                if child is None or self._text_owner(child).parent_tool_call_id is not None:
+                    frames += translated
+            return frames
         session.tool_calls |= history.tool_calls
         session.terminals |= history.terminals
         session.terminal_tool_calls |= history.terminal_tool_calls
         session.compactions |= history.compactions
         self.child_sessions |= history.children
+        return []
 
     def _text_owner(self, child: _ChildSessionState) -> _ChildSessionState:
         """The session that collects the text of ``child``.
@@ -1950,7 +1999,7 @@ class _V1AdapterBridge:
             if not has_error:
                 session.undecided.clear()  # The replay had them
             elif req.history is not None:
-                self._restore_history(req.session_id, req.history)
+                out = [*self._restore_history(req.history), raw_frame]
 
         match req:
             case _InFlightInitialize(is_v1=is_v1):
@@ -2153,6 +2202,7 @@ class _V1AdapterBridge:
                 and isinstance(session_id := params.get("sessionId"), str)
                 and isinstance(update := params.get("update"), dict)
             ):
+                self._note_during_load(session_id, update)
                 frames = self._translate_session_update(session_id, update)
                 if frames and update.get("sessionUpdate") not in _NO_OUTPUT:
                     frames = [*self._release_user_messages(session_id), *frames]
