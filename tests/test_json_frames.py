@@ -8,7 +8,7 @@ import anyio
 import pytest
 
 from aclientp._json import decode_object, single_line
-from aclientp.bridge.ws_server import ACPWebSocketServer
+from aclientp.bridge.ws_server import _forward_ws_to_agent, _iter_agent_messages
 from aclientp.http_server import _AgentOutput, _Backlog
 from aclientp.ws_transport import _FrameReader
 
@@ -75,11 +75,10 @@ class _FakeAgentStdout:
 
 
 async def test_ws_bridge_skips_non_object_agent_output() -> None:
-    bridge = ACPWebSocketServer(command="true")
-    bridge._reader = _FakeAgentStdout(b"\n".join([*JUNK, b'{"id": 1}', b""]))  # type: ignore[assignment]
+    reader = _FakeAgentStdout(b"\n".join([*JUNK, b'{"id": 1}', b""]))
     async with asyncio.timeout(TIMEOUT):
-        assert await bridge._read_jsonrpc_message() == {"id": 1}
-        assert await bridge._read_jsonrpc_message() is None
+        messages = [msg async for msg in _iter_agent_messages(reader)]  # type: ignore[arg-type]
+    assert messages == [{"id": 1}]
 
 
 class _FakeServerSocket:
@@ -100,16 +99,15 @@ class _FakeServerSocket:
 
 
 async def test_ws_bridge_answers_non_object_client_frames() -> None:
-    bridge = ACPWebSocketServer(command="true")
     forwarded: list[dict[str, Any]] = []
 
-    async def to_agent(message: dict[str, Any]) -> None:
-        forwarded.append(message)
+    class _FakeAgentStdin:
+        async def send(self, data: bytes) -> None:
+            forwarded.append(anyenv.load_json(data, return_type=dict))
 
-    bridge._send_to_agent = to_agent  # type: ignore[method-assign]
     socket = _FakeServerSocket(["1", "[1]", "{", '{"jsonrpc": "2.0", "method": "x"}'])
     async with asyncio.timeout(TIMEOUT):
-        await bridge._handle_client(socket)  # type: ignore[arg-type]
+        await _forward_ws_to_agent(socket, _FakeAgentStdin())  # type: ignore[arg-type]
     assert forwarded == [{"jsonrpc": "2.0", "method": "x"}]
     error = {"code": -32700, "message": "Parse error"}
     assert socket.sent == [{"jsonrpc": "2.0", "id": None, "error": error}] * 3
