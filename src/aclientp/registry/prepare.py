@@ -98,6 +98,16 @@ def _find_program(*candidates: str) -> tuple[str, str] | None:
     return None
 
 
+def has_npx_runner() -> bool:
+    """Return whether ``bunx`` or ``npx`` is available on PATH."""
+    return _find_program("bunx", "npx") is not None
+
+
+def has_uvx_runner() -> bool:
+    """Return whether ``uvx`` is available on PATH."""
+    return _which("uvx") is not None
+
+
 def prepare_npx(dist: NpxDistribution, extra_args: list[str]) -> list[str]:
     """Build command list for an npx/bunx distribution (the runner by its full path)."""
     found = _find_program("bunx", "npx")

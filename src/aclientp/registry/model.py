@@ -3,22 +3,28 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import cached_property
+import logging
 from pathlib import Path
 import platform
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from aclientp.registry.prepare import (
     DEFAULT_BIN_DIR,
+    has_npx_runner,
+    has_uvx_runner,
     prepare_npx,
     prepare_registry_binary,
     prepare_uvx,
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 def get_platform_key() -> str:
-    """Return a ``{system}-{arch}`` key for the current platform."""
+    """Return a ``{system}-{arch}`` (or ``linux-{arch}-musl``) key for the current platform."""
     system = platform.system().lower()
     machine = platform.machine().lower()
 
@@ -30,6 +36,8 @@ def get_platform_key() -> str:
         case _:
             arch = machine
 
+    if system == "linux" and platform.libc_ver()[0] == "musl":
+        return f"{system}-{arch}-musl"
     return f"{system}-{arch}"
 
 
@@ -103,7 +111,7 @@ class RegistryAgent(BaseModel):
     description: str
     repository: str | None = None
     authors: list[str] = Field(default_factory=list)
-    license: str
+    license: str | None = None
     icon: str | None = None
     distribution: DistributionUnion
 
@@ -113,19 +121,23 @@ class RegistryAgent(BaseModel):
     @cached_property
     def dist(self) -> Distribution:
         """Resolve the best distribution for the current platform."""
-        match self.distribution:
-            case DistributionUnion(npx=NpxDistribution() as npx):
-                return npx
-            case DistributionUnion(uvx=UvxDistribution() as uvx):
-                return uvx
-            case DistributionUnion(binary=dict() as binaries):
-                platform_key = get_platform_key()
-                binary_distro: BinaryDistribution | None = binaries.get(platform_key)
-                if binary_distro is not None:
-                    return binary_distro
-                raise ValueError(f"No binary distribution found for platform {platform_key!r}")
-            case _:
-                raise ValueError("Unsupported distribution type.")
+        dist = self.distribution
+        platform_key = get_platform_key()
+        binary_distro = dist.binary.get(platform_key) if dist.binary else None
+
+        if dist.npx is not None and has_npx_runner():
+            return dist.npx
+        if dist.uvx is not None and has_uvx_runner():
+            return dist.uvx
+        if binary_distro is not None:
+            return binary_distro
+        if dist.npx is not None:
+            return dist.npx
+        if dist.uvx is not None:
+            return dist.uvx
+        if dist.binary is not None:
+            raise ValueError(f"No binary distribution found for platform {platform_key!r}")
+        raise ValueError("Unsupported distribution type.")
 
     async def prepare(
         self,
@@ -187,3 +199,25 @@ class Registry(BaseModel):
     version: str
     agents: list[RegistryAgent]
     extensions: list[Any] = Field(default_factory=list)
+
+    @field_validator("agents", mode="before")
+    @classmethod
+    def _skip_invalid_agents(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        valid: list[RegistryAgent] = []
+        for index, item in enumerate(value):
+            if isinstance(item, RegistryAgent):
+                valid.append(item)
+                continue
+            try:
+                valid.append(RegistryAgent.model_validate(item))
+            except ValidationError as exc:
+                agent_id = item.get("id") if isinstance(item, dict) else None
+                logger.warning(
+                    "Skipping invalid registry agent entry %s (index %d): %s",
+                    agent_id or "<unknown>",
+                    index,
+                    exc,
+                )
+        return valid
