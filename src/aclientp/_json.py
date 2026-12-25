@@ -54,6 +54,31 @@ def decode_object(data: str | bytes) -> dict[str, Any] | None:
     return message if isinstance(message, dict) else None
 
 
+class LineBuffer:
+    """Puts newline-delimited frames together from chunks, in linear time.
+
+    Only new chunks are searched for newlines, and the parts of a frame are joined once: a
+    single growing buffer would be copied and searched again for every chunk.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[bytes] = []
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        """Add a chunk; returns the frames it completes, without their newlines."""
+        if b"\n" not in chunk:
+            self._parts.append(chunk)
+            return []
+        first, *rest = chunk.split(b"\n")
+        frames = [b"".join([*self._parts, first]), *rest]
+        self._parts = [frames.pop()]
+        return frames
+
+    def rest(self) -> bytes:
+        """What came after the last newline."""
+        return b"".join(self._parts)
+
+
 def single_line(frame: str) -> str:
     """A JSON text as one NDJSON line.
 

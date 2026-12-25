@@ -15,6 +15,8 @@
 - `ACPRequests.create_terminal` / `run_command`: cancelled while the client creates the
   terminal, they release it instead of leaving the command running. The cancellation waits up
   to 5 seconds for the client's answer, which has the ID.
+- The bridges, the HTTP server and `aclientp-connect` put large messages together in linear
+  time: one of 40 MiB blocked the event loop for several seconds.
 - Works with the next stdiorpc version, whose `flush()` raises a `TimeoutError` instead of a
   `ChannelClosedError` if the peer reads nothing for 5 seconds: a stdio connection still ends
   with a `ConnectionError` then.

@@ -45,7 +45,7 @@ import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 import httpx2
 
-from aclientp._json import decode_json, decode_object
+from aclientp._json import LineBuffer, decode_json, decode_object
 
 
 if TYPE_CHECKING:
@@ -636,14 +636,12 @@ class _PostWriter(ByteSendStream):
 
     def __init__(self, connection: _HttpConnection) -> None:
         self._connection = connection
-        self._buffer = b""
+        self._buffer = LineBuffer()
 
     async def send(self, item: bytes) -> None:
         if self._connection.closed:
             raise anyio.BrokenResourceError
-        self._buffer += item
-        *lines, self._buffer = self._buffer.split(b"\n")
-        for line in lines:
+        for line in self._buffer.feed(item):
             if not line.strip():
                 continue
             try:

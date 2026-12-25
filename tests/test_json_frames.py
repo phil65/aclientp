@@ -7,10 +7,11 @@ import anyenv
 import anyio
 import pytest
 
-from aclientp._json import decode_object, single_line
+from aclientp._json import LineBuffer, decode_object, single_line
 from aclientp.bridge.ws_server import _forward_ws_to_agent, _iter_agent_messages
 from aclientp.http_server import _AgentOutput, _Backlog
-from aclientp.ws_transport import _FrameReader
+from aclientp.http_transport import _PostWriter
+from aclientp.ws_transport import _FrameReader, _FrameWriter
 
 
 TIMEOUT = 2
@@ -159,3 +160,47 @@ async def test_connection_delivers_response_with_lone_surrogate() -> None:
         await conn.close()
         await send_in.aclose()
         await recv_out.aclose()
+
+
+def test_line_buffer() -> None:
+    buffer = LineBuffer()
+    fed = [buffer.feed(chunk) for chunk in (b"a", b"b\nc", b"", b"\n\nd\ne", b"f")]
+    assert fed == [[], [b"ab"], [], [b"c", b"", b"d"], []]
+    assert buffer.rest() == b"ef"
+
+
+class _Chunk(bytes):
+    """Part of a frame: must be kept as it is until the frame is complete."""
+
+    __slots__ = ()
+
+    def __radd__(self, other: bytes) -> bytes:
+        raise AssertionError("Copied the frame's beginning for one more chunk")
+
+
+async def test_large_messages_are_joined_once() -> None:
+    """Else the time for a message grows with the square of its size."""
+    chunks = [_Chunk(part) for part in (b'{"id": ', b"1, ", b'"result"', b": {}}\n")]
+    received: list[Any] = []
+
+    class Peer:
+        closed = False
+
+        async def send(self, message: Any) -> None:
+            received.append(message if isinstance(message, dict) else anyenv.load_json(message))
+
+    class AgentStdout:
+        async def receive(self, max_bytes: int = 65536) -> bytes:
+            return next(parts, b"")
+
+    writers = [
+        _AgentOutput(received.append, _Backlog(10_000, 1), lambda: None),
+        _FrameWriter(Peer()),  # ty: ignore[invalid-argument-type]
+        _PostWriter(Peer()),  # ty: ignore[invalid-argument-type]
+    ]
+    for writer in writers:
+        for chunk in chunks:
+            await writer.send(chunk)
+    parts = iter(chunks)
+    received += [msg async for msg in _iter_agent_messages(AgentStdout())]  # ty: ignore[invalid-argument-type]
+    assert received == [{"id": 1, "result": {}}] * 4

@@ -17,7 +17,7 @@ import anyenv
 import anyio
 import websockets
 
-from aclientp._json import decode_object
+from aclientp._json import LineBuffer, decode_object
 from aclientp.server_auth import check_exposure
 from aclientp.transports import spawn_stdio_transport, websocket_handshake_guard
 from aclientp.ws_transport import MAX_MESSAGE_BYTES
@@ -37,28 +37,21 @@ logger = logging.getLogger(__name__)
 
 async def _iter_agent_messages(reader: ByteReceiveStream) -> AsyncGenerator[dict[str, Any]]:
     """Yield JSON-RPC objects from an agent's stdout, skipping blank/non-object lines."""
-    buffer = b""
-    while True:
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
+    buffer = LineBuffer()
+    ended = False
+    while not ended:
+        try:
+            chunk = await reader.receive(65536)
+        except Exception:  # noqa: BLE001
+            chunk = b""
+        ended = not chunk
+        for line in [buffer.rest()] if ended else buffer.feed(chunk):
             if not line.strip():
                 continue
             if (message := decode_object(line)) is not None:
                 yield message
             else:
                 logger.warning("Dropping non-JSON-object agent output: %.200r", line)
-        try:
-            chunk = await reader.receive(65536)
-        except Exception:  # noqa: BLE001
-            break
-        if not chunk:
-            break
-        buffer += chunk
-    if buffer.strip():
-        if (message := decode_object(buffer)) is not None:
-            yield message
-        else:
-            logger.warning("Dropping non-JSON-object agent output: %.200r", buffer)
 
 
 async def _forward_agent_to_ws(reader: ByteReceiveStream, websocket: ServerConnection) -> None:
