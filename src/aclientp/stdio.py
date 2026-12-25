@@ -22,6 +22,7 @@ from stdiorpc import (
     RpcRequest,
 )
 
+from aclientp._json import decode_json
 from aclientp.agent.connection import AgentSideConnection
 from aclientp.client.connection import ClientSideConnection
 from aclientp.connection import (
@@ -220,7 +221,7 @@ class StdioRpcConnection:
     @classmethod
     def _wrap_handler(cls, handler: MethodHandler) -> Callable[[IncomingRpcMessage], Any]:
         async def _rpc_handler(msg: IncomingRpcMessage) -> bytes | None:
-            params = anyenv.load_json(msg.params) if msg.params is not None else None
+            params = decode_json(msg.params) if msg.params is not None else None
             if isinstance(msg, RpcRequest):
                 token = current_request_id.set(msg.id)
                 try:
@@ -375,9 +376,7 @@ class StdioRpcConnection:
                 else:
                     msg = {
                         "jsonrpc": "2.0",
-                        "result": anyenv.load_json(result_bytes)
-                        if result_bytes is not None
-                        else None,
+                        "result": decode_json(result_bytes) if result_bytes is not None else None,
                     }
                 on_answered(msg)
 
@@ -388,7 +387,7 @@ class StdioRpcConnection:
             )
         except RpcError as exc:
             raise RequestError(exc.code, exc.message, exc.parsed_data()) from exc
-        return anyenv.load_json(raw_result)
+        return decode_json(raw_result)
 
     async def request_object(self, method: str, params: Any | None = None) -> dict[str, Any]:
         """Send a request whose result is a JSON object (``null`` becomes ``{}``)."""
@@ -420,7 +419,7 @@ class StdioRpcConnection:
             return
 
         def _select(method: str, raw_params: bytes | None) -> bool:
-            params = anyenv.load_json(raw_params) if raw_params is not None else None
+            params = decode_json(raw_params) if raw_params is not None else None
             return select(method, params)
 
         await self._channel.wait_for_notifications(_select)

@@ -12,6 +12,7 @@ import anyio
 from pydantic import BaseModel, ValidationError
 import structlog
 
+from aclientp._json import decode_json
 from aclientp.exceptions import RequestError, validation_error_data
 from aclientp.task import (
     DefaultMessageDispatcher,
@@ -404,7 +405,7 @@ class Connection:
         if not (line := line.strip()):
             return None
         try:
-            message = anyenv.load_json(line)
+            message = decode_json(line)
         except anyenv.JsonLoadError:
             logger.warning("Skipping unparsable JSON-RPC frame", line=line[:_LOG_LINE_LIMIT])
             return None
@@ -616,6 +617,6 @@ def _is_batch(line: str) -> bool:
     if not (stripped := line.strip()).startswith("["):
         return False
     try:
-        return isinstance(anyenv.load_json(stripped), list)
+        return isinstance(decode_json(stripped), list)
     except anyenv.JsonLoadError:
         return False

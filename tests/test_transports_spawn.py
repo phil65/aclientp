@@ -235,3 +235,25 @@ async def test_output_that_is_not_utf8_does_not_end_the_connection(
         ):
             assert await conn.ext_method("_read", {"size": 1}) == {"data": "x"}
     assert "(invalid_utf8)" in caplog.text
+
+
+async def test_signal_methods_after_exit_do_not_call_os_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """terminate/kill/send_signal raise ProcessLookupError after exit without signalling (#39)."""
+    killed: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+
+    async with spawn_stdio_transport(sys.executable, "-c", "pass") as (_r, _w, process):
+        assert await process.wait() == 0
+        assert process.returncode == 0
+        monkeypatch.setattr("aclientp.transports.os.kill", fake_kill)
+        with pytest.raises(ProcessLookupError):
+            process.terminate()
+        with pytest.raises(ProcessLookupError):
+            process.kill()
+        with pytest.raises(ProcessLookupError):
+            process.send_signal(signal.SIGTERM)
+    assert killed == []

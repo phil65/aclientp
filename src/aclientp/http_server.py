@@ -55,7 +55,7 @@ import anyenv
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 
-from aclientp._json import decode_object
+from aclientp._json import decode_json, decode_object
 from aclientp.server_auth import bearer_token_auth, normalize_origin, origin_allowed
 from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
@@ -635,7 +635,7 @@ class AcpHttpServer:
         if content_type != JSON_MIME_TYPE:
             return _text("Unsupported Media Type", 415)
         try:
-            message = anyenv.load_json(await request.body())
+            message = decode_json(await request.body())
         except anyenv.JsonLoadError:
             return _text("Invalid JSON", 400)
         if isinstance(message, list):
@@ -805,7 +805,7 @@ class AcpHttpServer:
                 if text is None:
                     continue  # Binary frames are ignored
                 try:
-                    message = anyenv.load_json(text)
+                    message = decode_json(text)
                 except anyenv.JsonLoadError:
                     continue
                 if isinstance(message, list):

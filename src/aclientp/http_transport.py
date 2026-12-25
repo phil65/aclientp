@@ -44,7 +44,7 @@ import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 import httpx2
 
-from aclientp._json import decode_object
+from aclientp._json import decode_json, decode_object
 
 
 if TYPE_CHECKING:
@@ -617,8 +617,8 @@ class _PostWriter(ByteSendStream):
             if not line.strip():
                 continue
             try:
-                parsed = anyenv.load_json(line)
-            except anyenv.JsonLoadError, TypeError, UnicodeDecodeError:
+                parsed = decode_json(line)
+            except anyenv.JsonLoadError:
                 logger.warning("Dropping non-JSON ACP message: %.200r", line)
                 continue
             if isinstance(parsed, list):
@@ -672,16 +672,29 @@ async def connect_http_transport(
     elif headers:
         client.headers.update(headers)
     send_inbox, receive_inbox = anyio.create_memory_object_stream[bytes](max_buffer_size=1024)
+    caller_exc: BaseException | None = None
+    unwrap_exc: BaseException | None = None
     try:
-        async with anyio.create_task_group() as tg:
-            connection = _HttpConnection(url, client, tg, send_inbox)
-            try:
-                yield _InboxReader(receive_inbox), _PostWriter(connection)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    tg.cancel_scope.cancel()
-                    await connection.close_inbox()
-                    await connection.terminate()
+        try:
+            async with anyio.create_task_group() as tg:
+                connection = _HttpConnection(url, client, tg, send_inbox)
+                try:
+                    yield _InboxReader(receive_inbox), _PostWriter(connection)
+                except BaseException as exc:
+                    caller_exc = exc
+                    raise
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        tg.cancel_scope.cancel()
+                        await connection.close_inbox()
+                        await connection.terminate()
+        except BaseExceptionGroup as eg:
+            if caller_exc is not None and eg.exceptions == (caller_exc,):
+                unwrap_exc = caller_exc
+            else:
+                raise
+        if unwrap_exc is not None:
+            raise unwrap_exc
     finally:
         if owned:
             with anyio.CancelScope(shield=True):
