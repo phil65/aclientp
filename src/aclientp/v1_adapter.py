@@ -2410,7 +2410,9 @@ class _V1AdapterBridge:
                 if (v1_usage := _apply_usage_patch(session.usage, update)) is not None:
                     frames = [self._encode_session_update(session_id, v1_usage)]
             case "session_info_update":
-                v1_info = {k: v for k, v in update.items() if v is not None}
+                # A cleared field (`null`) is a patch in v1 too
+                patches = ("title", "updatedAt")
+                v1_info = {k: v for k, v in update.items() if v is not None or k in patches}
                 frames = [self._encode_session_update(session_id, v1_info)]
             case "notice":
                 frames = self._translate_notice_update(session_id, update)
