@@ -109,7 +109,7 @@ class DefaultACPClient(Client):
         if self.use_real_files:
             try:
                 path = Path(params.path)
-                path.write_text(params.content, encoding="utf-8")
+                path.write_text(params.content, encoding="utf-8", newline="")
                 logger.info("Wrote file", path=params.path)
             except Exception:
                 logger.exception("Failed to write file", path=params.path)
@@ -132,7 +132,7 @@ class DefaultACPClient(Client):
                 if not path.exists():
                     raise FileNotFoundError(f"File not found: {params.path}")  # noqa: TRY301
 
-                content = path.read_text(encoding="utf-8")
+                content = path.read_text(encoding="utf-8", newline="")
                 content = select_lines(content, params.line, params.limit)
                 logger.info("Read file", path=params.path)
                 return ReadTextFileResponse(content=content)

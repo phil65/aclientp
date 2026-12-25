@@ -127,6 +127,50 @@ async def test_in_memory_default_client_applies_line_and_limit() -> None:
     assert (await client.read_text_file(request)).content == "b\n"
 
 
+def test_select_lines_splits_only_on_lf_crlf_cr() -> None:
+    """select_lines ignores Unicode/control line breaks that editors do not count (#36)."""
+    content = "a = 'x\u2028y'\r\nb = '\f\x0b\u0085\u2029'\nc = 3\rd = 4\n"
+    assert select_lines(content, 1, 1) == "a = 'x\u2028y'\r\n"
+    assert select_lines(content, 2, 1) == "b = '\f\x0b\u0085\u2029'\n"
+    assert select_lines(content, 3, 1) == "c = 3\r"
+    assert select_lines(content, 4, 1) == "d = 4\n"
+
+
+@pytest.mark.parametrize("client_kind", ["headless", "default"])
+async def test_bundled_clients_preserve_crlf_and_editor_line_numbers(
+    tmp_path: Path, client_kind: str
+) -> None:
+    """Bundled clients preserve CRLF/CR/LF on read+write and count editor lines (#36)."""
+    from aclientp.schema import WriteTextFileRequest
+
+    client: DefaultACPClient | HeadlessACPClient = (
+        HeadlessACPClient(working_dir=tmp_path, allow_file_operations=True)
+        if client_kind == "headless"
+        else DefaultACPClient(allow_file_operations=True, use_real_files=True)
+    )
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"one\r\ntwo\r\nthree\r\n")
+    read_res = await client.read_text_file(ReadTextFileRequest(session_id="s", path=str(path)))
+    assert read_res.content == "one\r\ntwo\r\nthree\r\n"
+
+    await client.write_text_file(
+        WriteTextFileRequest(
+            session_id="s", path=str(path), content=read_res.content.replace("two", "2")
+        )
+    )
+    assert path.read_bytes() == b"one\r\n2\r\nthree\r\n"
+
+    path.write_bytes("a = 'x\u2028y'\nb = '\f'\nc = 3\n".encode())
+    line2 = await client.read_text_file(
+        ReadTextFileRequest(session_id="s", path=str(path), line=2, limit=1)
+    )
+    line3 = await client.read_text_file(
+        ReadTextFileRequest(session_id="s", path=str(path), line=3, limit=1)
+    )
+    assert line2.content == "b = '\f'\n"
+    assert line3.content == "c = 3\n"
+
+
 def test_exit_status_maps_negative_codes_to_signals() -> None:
     assert _exit_status(0, None) == (0, None)
     assert _exit_status(3, None) == (3, None)
