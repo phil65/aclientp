@@ -140,9 +140,6 @@ def main() -> None:
             allow_origins=parsed.allow_origin,
         )
 
-        print(f"🔗 ACP WebSocket bridge starting on ws://{parsed.host}:{port}")
-        print(f"   Agent command: {parsed.command} {' '.join(parsed.args)}")
-
         with contextlib.suppress(KeyboardInterrupt):
             anyio.run(server.serve)
     else:

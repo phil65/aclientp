@@ -306,7 +306,8 @@ bridges) checks the handshake before any ACP message (`aclientp.server_auth`):
   cannot set headers on a WebSocket: browser clients use Streamable HTTP.
 
 `aclientp-bridge -- my-agent --flag` serves a stdio agent this way, one subprocess per
-connection (`--token` or `ACP_BRIDGE_TOKEN`, `--allow-origin`).
+connection (`--token` or `ACP_BRIDGE_TOKEN`, `--allow-origin`). The agent gets the
+environment of the bridge, API keys included, but not `ACP_BRIDGE_TOKEN`.
 
 For clients that only launch local agents, `aclientp-connect` relays stdio to a remote
 agent (either transport, by URL scheme). Header values may reference environment

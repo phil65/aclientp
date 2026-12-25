@@ -187,7 +187,8 @@ class ACPWebSocketServer:
                 process_request=guard,
                 max_size=MAX_MESSAGE_BYTES,
             ):
-                logger.info("WebSocket server running on ws://%s:%d", self.host, self.port)
+                url = f"ws://{self.host}:{self.port}"
+                logger.info("ACP Bridge serving %s %s at %s", self.command, self.args, url)
                 await self._shutdown.wait()
         finally:
             self._shutdown.set()

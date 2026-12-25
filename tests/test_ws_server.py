@@ -216,6 +216,7 @@ for line in sys.stdin:
         "XDG_CONFIG_HOME": "/tmp/xdg-test",
         "ACP_BRIDGE_TOKEN": "bridge-secret",
         "NO_PROXY": "127.0.0.1",
+        "PYTHONIOENCODING": "cp1252",  # as on Windows when the output isn't a console
     }
     proc = subprocess.Popen(
         [
@@ -241,6 +242,7 @@ for line in sys.stdin:
         async with asyncio.timeout(15):
             # Wait until server starts listening.
             while True:
+                assert proc.poll() is None, "the bridge has ended"
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                         break
