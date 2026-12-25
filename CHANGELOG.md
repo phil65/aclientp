@@ -4,7 +4,8 @@
 
 - Fixed (`wrap_v1_compat`): the old and new text of a v1 agent's diffs reach the client, as a
   `git_patch` in `Diff.patch`. Before, a tool call or permission request showed only the path
-  of the file that changed.
+  of the file that changed. The work for a patch is limited: after that, the rest of a very
+  large file counts as changed.
 - Fixed (`wrap_v1_compat`): login to a v1 agent. `auth/login` and `auth/logout` are sent as
   v1's `authenticate` and `logout` (an agent without `auth.logout` never sees the latter: it
   is answered `-32601`), and terminal auth methods keep their `args` and `env`.

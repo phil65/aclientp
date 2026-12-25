@@ -24,11 +24,12 @@ extra fields (``-32602`` / ``-32600``) is asked again with the request as writte
 """
 
 import asyncio
-from collections import deque
-from collections.abc import Mapping
+from collections import Counter, deque
+from collections.abc import Iterator, Mapping
 import contextlib
 from dataclasses import dataclass, field
 import difflib
+import itertools
 import re
 from typing import TYPE_CHECKING, Any, Literal, TypeIs
 import uuid
@@ -708,6 +709,80 @@ def _git_path(path: str) -> str:
     return path if quoted == path else f'"{quoted}"'
 
 
+_MAX_DIFF_STEPS = 3_000_000
+"""How many pairs of lines a diff may compare: a few tenths of a second."""
+_MAX_SEARCH_STEPS = 1_000
+"""How many of them one search for the longest equal part may take."""
+
+
+class _BoundedMatcher(difflib.SequenceMatcher[str]):
+    """`difflib.SequenceMatcher` in bounded time, for the event loop.
+
+    With changes all over a file, its work grows with the square of the lines: more than ten
+    seconds for 20,000. So a long part is split at a line that both sides have once, and after
+    ``_MAX_DIFF_STEPS`` whatever is left counts as changed.
+    """
+
+    def __init__(self, old: list[str], new: list[str]) -> None:
+        super().__init__(None, old, new)
+        self.old, self.new = old, new
+        places = {line: at for at, line in enumerate(new)}
+        in_old, in_new = Counter(old), Counter(new)
+        self.once = [places[x] if in_old[x] == in_new[x] == 1 else -1 for x in old]
+        self.steps_left = _MAX_DIFF_STEPS
+        # Each line is compared with every equal one, unless it is very common (`autojunk`)
+        common = len(new) // 100 + 1 if len(new) >= 200 else len(new)  # noqa: PLR2004
+        steps = (1 + (in_new[line] if in_new[line] <= common else 0) for line in old)
+        self.steps_before = list(itertools.accumulate(steps, initial=0))
+
+    def find_longest_match(
+        self, alo: int = 0, ahi: int | None = None, blo: int = 0, bhi: int | None = None
+    ) -> difflib.Match:
+        old, new = self.old, self.new
+        ahi = len(old) if ahi is None else ahi
+        bhi = len(new) if bhi is None else bhi
+        # What both begin or end with costs next to nothing, and most edits change one place
+        size, most = 0, min(ahi - alo, bhi - blo)
+        while size < most and old[alo + size] == new[blo + size]:
+            size += 1
+        if size:
+            return difflib.Match(alo, blo, size)
+        while size < most and old[ahi - size - 1] == new[bhi - size - 1]:
+            size += 1
+        if size:
+            return difflib.Match(ahi - size, bhi - size, size)
+        steps = self.steps_before[ahi] - self.steps_before[alo]
+        if steps > _MAX_SEARCH_STEPS:
+            middle = (alo + ahi) // 2
+            for at in itertools.chain(range(middle, ahi), range(alo, middle)):
+                if blo <= self.once[at] < bhi:
+                    return difflib.Match(at, self.once[at], 1)
+        self.steps_left -= steps
+        if self.steps_left < 0:
+            return difflib.Match(alo, blo, 0)
+        return super().find_longest_match(alo, ahi, blo, bhi)
+
+
+def _hunk_range(start: int, stop: int) -> str:
+    length = stop - start
+    if length == 1:
+        return str(start + 1)
+    return f"{start + 1 if length else start},{length}"
+
+
+def _diff_hunks(old: list[str], new: list[str]) -> Iterator[str]:
+    """The lines of `difflib.unified_diff` without the names of the files, in bounded time."""
+    for group in _BoundedMatcher(old, new).get_grouped_opcodes():
+        (_, i1, _, j1, _), (_, _, i2, _, j2) = group[0], group[-1]
+        yield f"@@ -{_hunk_range(i1, i2)} +{_hunk_range(j1, j2)} @@\n"
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                yield from (f" {line}" for line in old[i1:i2])
+            else:
+                yield from (f"-{line}" for line in old[i1:i2])
+                yield from (f"+{line}" for line in new[j1:j2])
+
+
 def _git_patch(path: str, old_text: str | None, new_text: str) -> str | None:
     """The change of one file in v2's ``git_patch`` format (``None``: nothing changed).
 
@@ -720,14 +795,15 @@ def _git_patch(path: str, old_text: str | None, new_text: str) -> str | None:
     header = f"diff --git {name} {name}\n"
     if old_text is None:
         header += "new file mode 100644\n"
+    if not (old_text or new_text):  # An empty file has no hunks
+        return header
     if " " in path:
         name += "\t"  # As git does: it ends the path
-    hunks = difflib.unified_diff(
+    header += f"--- {'/dev/null' if old_text is None else name}\n+++ {name}\n"
+    hunks = _diff_hunks(
         # Not splitlines(): it also splits at characters that git keeps in the line
         re.findall(r"[^\n]*\n|[^\n]+", old_text or ""),
         re.findall(r"[^\n]*\n|[^\n]+", new_text),
-        fromfile="/dev/null" if old_text is None else name,
-        tofile=name,
     )
     return header + "".join(
         line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in hunks
@@ -1397,7 +1473,9 @@ class _V1CompatBridge:
         config_options = _normalize_session_config_options(result)
         available_commands = _normalize_available_commands(result.get("availableCommands"))
         if session_id:
-            self._get_session(session_id).config_options = config_options
+            session = self._get_session(session_id)
+            session.config_options = config_options
+            session.closed = False  # The agent may give the ID of a closed session again
         v2_result: _JsonRecord = {"configOptions": config_options}
         if not isinstance(req, _InFlightSessionResume):
             v2_result["sessionId"] = session_id

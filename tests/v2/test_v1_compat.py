@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import difflib
 from typing import TYPE_CHECKING, Any
 
 import anyenv
@@ -2253,6 +2254,45 @@ def test_diff_texts_become_a_git_patch() -> None:
     ]
 
 
+@pytest.mark.parametrize("limit", [None, 0])
+def test_a_large_diff_does_not_block_for_long(
+    limit: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if limit is not None:
+        monkeypatch.setattr("aclientp.v1_compat._MAX_DIFF_STEPS", limit)
+    searched = 0
+    search = difflib.SequenceMatcher[str].find_longest_match
+
+    def count(
+        self: difflib.SequenceMatcher[str], alo: int, ahi: int, blo: int, bhi: int
+    ) -> difflib.Match:
+        nonlocal searched
+        searched += ahi - alo
+        return search(self, alo, ahi, blo, bhi)
+
+    monkeypatch.setattr(difflib.SequenceMatcher, "find_longest_match", count)
+    old = [f"line {n}\n" for n in range(3000)]
+    new = [f"changed {n}\n" if n % 3 == 1 else line for n, line in enumerate(old)]
+    # Without lines to split it at, the limit is what ends the search
+    repeated = [f"{n % 7}\n" for n in range(190)]
+    repeated_new = ["new\n" if n % 3 == 1 else line for n, line in enumerate(repeated)]
+    for before, after in ((old, new), (repeated, repeated_new)):
+        item = {
+            "type": "diff",
+            "path": "/a",
+            "oldText": "".join(before),
+            "newText": "".join(after),
+        }
+        [diff] = _normalize_tool_call_content([item])
+        _, _, _, hunk, *lines = diff["patch"]["text"].splitlines(keepends=True)
+        assert hunk == f"@@ -1,{len(before)} +1,{len(after)} @@\n"
+        assert [line[1:] for line in lines if line[0] in " -"] == before
+        assert [line[1:] for line in lines if line[0] in " +"] == after
+        if before is old and limit is None:
+            assert sum(line[0] == "-" for line in lines) == 1000
+    assert searched < (200_000 if limit is None else 1)
+
+
 def test_v1_adapter_reads_the_git_patch_back() -> None:
     items = [
         {"type": "diff", "path": "/a b.py", "oldText": "x\n\ny", "newText": "x\n\nz\n"},
@@ -2624,6 +2664,23 @@ async def test_close_ends_the_running_prompt(
         ]
         assert texts == ["replay"]
         assert len(after_close) == 3  # with `replay_complete` and `idle`
+    finally:
+        await conn.close()
+
+
+async def test_a_new_session_with_the_id_of_a_closed_one_is_open() -> None:
+    client = RecordingV2Client()
+    conn, peer, _ = await _initialized_v1({}, client)
+    try:
+        await asyncio.wait_for(conn.close_session(CloseSessionRequest(session_id="s")), TIMEOUT)
+        creating = asyncio.create_task(conn.new_session(NewSessionRequest(cwd="/")))
+        request = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "s"}})
+        await asyncio.wait_for(creating, TIMEOUT)
+        await peer.send(_text_chunk("welcome"))
+        await peer.send({"jsonrpc": "2.0", "id": "ping", "method": "_ping", "params": {}})
+        assert (await asyncio.wait_for(peer.receive(), TIMEOUT))["id"] == "ping"
+        assert [type(notification.update) for notification in client.updates] == [AgentMessageChunk]
     finally:
         await conn.close()
 
