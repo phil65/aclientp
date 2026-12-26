@@ -225,6 +225,56 @@ async def test_run_command_timeout_checks_truncation() -> None:
         await requests.run_command("sleep", timeout_seconds=0, fail_on_truncation=True)
 
 
+class _SlowTerminalClient(_TerminalClient):
+    """Answers `terminal/create` only when the test says so."""
+
+    def __init__(self) -> None:
+        super().__init__(truncated=False)
+        self.asked = asyncio.Event()
+        self.answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.released: list[str] = []
+
+    async def create_terminal(self, params: Any) -> Any:
+        self.asked.set()
+        return type("R", (), {"terminal_id": await self.answer})()
+
+    async def release_terminal(self, params: Any) -> None:
+        self.released.append(params.terminal_id)
+
+
+@pytest.mark.parametrize("created", [True, False])
+async def test_cancelled_while_the_terminal_is_created_releases_it(created: bool) -> None:
+    client = _SlowTerminalClient()
+    requests = ACPRequests(client, "s")  # ty: ignore[invalid-argument-type]
+    async with asyncio.timeout(4):  # less than ABANDONED_TERMINAL_TIMEOUT
+        task = asyncio.create_task(requests.run_command("sleep"))
+        await client.asked.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        if created:
+            client.answer.set_result("term")
+        else:
+            client.answer.set_exception(RuntimeError("not allowed"))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert client.released == (["term"] if created else [])
+
+
+async def test_cancelled_create_terminal_does_not_wait_forever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("aclientp.agent.acp_requests.ABANDONED_TERMINAL_TIMEOUT", 0.01)
+    client = _SlowTerminalClient()
+    requests = ACPRequests(client, "s")  # ty: ignore[invalid-argument-type]
+    async with asyncio.timeout(4):
+        task = asyncio.create_task(requests.create_terminal("sleep"))
+        await client.asked.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert client.answer.cancelled()  # the request is cancelled after all
+
+
 def test_debug_store_logs_the_method_of_answered_requests(tmp_path: Any) -> None:
     from aclientp.task import DebuggingMessageStateStore
 

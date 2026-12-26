@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 
-from aclientp._json import single_line
+from aclientp._json import LineBuffer, single_line
 
 
 if TYPE_CHECKING:
@@ -64,14 +64,12 @@ class _FrameWriter(ByteSendStream):
 
     def __init__(self, websocket: ClientConnection) -> None:
         self._websocket = websocket
-        self._buffer = b""
+        self._buffer = LineBuffer()
 
     async def send(self, item: bytes) -> None:
         from websockets.exceptions import ConnectionClosed
 
-        self._buffer += item
-        *lines, self._buffer = self._buffer.split(b"\n")
-        for line in lines:
+        for line in self._buffer.feed(item):
             if not line.strip():
                 continue
             try:

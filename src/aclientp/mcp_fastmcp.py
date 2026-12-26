@@ -126,7 +126,8 @@ class FastMCPHandler:
         self.server = server
         self._runner: asyncio.Task[None] | None = None
         self._write: WriteStream[SessionMessage] | None = None
-        self._start_lock = asyncio.Lock()
+        self._ready: asyncio.Future[None] | None = None
+        """Done once the server runs, or failed to start."""
         self._pending: dict[str | int, _Pending] = {}
         self._fallback_ids = itertools.count(1)
         self._background: set[asyncio.Task[None]] = set()
@@ -138,21 +139,22 @@ class FastMCPHandler:
             RuntimeError: The handler was closed, or the server stopped.
             Exception: The server's lifespan failed to start.
         """
-        async with self._start_lock:
-            if self._runner is not None:
-                if self._runner.done():
-                    msg = "FastMCP handler is closed"
-                    raise RuntimeError(msg)
-                return
-            ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        if self._runner is None:
+            self._ready = asyncio.get_running_loop().create_future()
             # A fresh context: a lazy start must not carry the first request's contextvars
             # (log bindings, spans, the current operation) into the long-lived server task
             self._runner = asyncio.create_task(
-                self._serve(ready), name="aclientp-fastmcp", context=Context()
+                self._serve(self._ready), name="aclientp-fastmcp", context=Context()
             )
-            # A failed start is reported through `ready`; mark the task's error retrieved
+            # A failed start is reported through `ready`; mark the errors retrieved
             self._runner.add_done_callback(lambda task: task.cancelled() or task.exception())
-            await ready
+            self._ready.add_done_callback(lambda ready: ready.exception())
+        elif self._runner.done():
+            msg = "FastMCP handler is closed"
+            raise RuntimeError(msg)
+        assert self._ready is not None
+        # Shielded: a cancelled request must not stop the start others wait for too
+        await asyncio.shield(self._ready)
 
     async def aclose(self) -> None:
         """Stop the server; requests still waiting fail with ``-32603``."""
@@ -163,7 +165,11 @@ class FastMCPHandler:
         await asyncio.gather(runner, return_exceptions=True)
 
     async def __aenter__(self) -> Self:
-        await self.start()
+        try:
+            await self.start()
+        except asyncio.CancelledError:  # Python does not call __aexit__ then
+            await self.aclose()
+            raise
         return self
 
     async def __aexit__(self, *args: object) -> None:

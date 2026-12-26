@@ -9,7 +9,8 @@ like the TypeScript SDK's ``createHttpStream`` (``@agentclientprotocol/sdk/exper
   arrives on an SSE stream.
 - ``GET /acp`` opens the SSE streams: one for the connection (responses to ``session/new``
   and ``session/load``, connection-level messages), and one per session
-  (``Acp-Session-Id``), opened as soon as a response names the session.
+  (``Acp-Session-Id``), opened as soon as a response names the session and ended some time
+  after ``session/close`` or ``session/delete``. Over HTTP/1.1, each one takes a connection.
 - ``DELETE /acp`` ends the connection on close. Cookies are kept for the connection.
 
 POSTs are sent one at a time, each after the previous one was answered (``_PostWriter``
@@ -44,7 +45,7 @@ import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 import httpx2
 
-from aclientp._json import decode_json, decode_object
+from aclientp._json import LineBuffer, decode_json, decode_object
 
 
 if TYPE_CHECKING:
@@ -68,6 +69,11 @@ SESSION_CONFLICT_STATUS = 409
 SESSION_REATTACH_METHODS = frozenset({"session/load", "session/resume"})
 CONNECTION_ROUTED_METHODS = frozenset({"session/load"})
 """Session-scoped requests the server answers on the connection stream (as the TS SDK)."""
+SESSION_END_METHODS = frozenset({"session/close", "session/delete"})
+SESSION_END_GRACE_SECONDS = 5.0
+"""How long the stream of a closed session stays open: for what the agent still sends, and for
+a client that uses the session again (e.g. deletes it), as the server refuses a second stream
+until it has noticed the end of the first."""
 MAX_ERROR_BODY_CHARS = 8 * 1024
 
 INTERNAL_ERROR = -32603
@@ -126,6 +132,10 @@ class _Session:
     """Set when the stream could not be opened or the server dropped the session (409)."""
     pending: set[str] = field(default_factory=set)
     """Keys of requests whose responses are expected on this stream."""
+    ending: set[str] = field(default_factory=set)
+    """Subset of ``pending`` that ends the session if it succeeds."""
+    ended: bool = False
+    """Closed or deleted, and not used since."""
     cancel: anyio.CancelScope = field(default_factory=anyio.CancelScope)
 
 
@@ -160,8 +170,13 @@ class _HttpConnection:
         if _is_response(message) and key is not None:
             if key in self._posting_requests:
                 self._answered_during_post.add(key)
-            for session in self.sessions.values():
+            for session_id, session in self.sessions.items():
                 session.pending.discard(key)
+                if key in session.ending:
+                    session.ending.discard(key)
+                    if "error" not in message:
+                        session.ended = True
+                        self.task_group.start_soon(self._end_session, session_id, session)
         if (session_id := _result_session_id(message)) is not None:
             existing = self.sessions.get(session_id)
             if existing is not None and existing.error is not None:
@@ -260,6 +275,17 @@ class _HttpConnection:
             self.sessions[session_id] = session
             self.task_group.start_soon(self._session_stream, session_id, session)
         await session.ready.wait()
+
+    async def _end_session(self, session_id: str, session: _Session) -> None:
+        """End the stream of a closed session once nothing uses it anymore."""
+        while session.ended and self.sessions.get(session_id) is session:
+            await anyio.sleep(SESSION_END_GRACE_SECONDS)
+            if session.ended and not session.pending:
+                # Forgotten first: the next message opens a new stream, not this one
+                if self.sessions.get(session_id) is session:
+                    del self.sessions[session_id]
+                session.cancel.cancel()
+                return
 
     async def _session_stream(self, session_id: str, session: _Session) -> None:
         with session.cancel:
@@ -387,6 +413,10 @@ class _HttpConnection:
             and message.get("method") not in CONNECTION_ROUTED_METHODS
         ):
             session.pending.add(key)
+            if message.get("method") in SESSION_END_METHODS:
+                session.ending.add(key)
+        if _is_request(message):
+            session.ended = False
         return True
 
     async def _post(self, message: JsonMessage, connection_id: str, session_id: str | None) -> bool:
@@ -409,7 +439,7 @@ class _HttpConnection:
             if key is not None and key in self._answered_during_post:
                 logger.warning("ACP POST acknowledgement failed after reply arrived: %s", exc)
                 return True
-            logger.warning("ACP POST failed: %s", exc)
+            logger.warning("ACP POST failed: %r", exc)
             await self.close_inbox()
             return False
         finally:
@@ -606,14 +636,12 @@ class _PostWriter(ByteSendStream):
 
     def __init__(self, connection: _HttpConnection) -> None:
         self._connection = connection
-        self._buffer = b""
+        self._buffer = LineBuffer()
 
     async def send(self, item: bytes) -> None:
         if self._connection.closed:
             raise anyio.BrokenResourceError
-        self._buffer += item
-        *lines, self._buffer = self._buffer.split(b"\n")
-        for line in lines:
+        for line in self._buffer.feed(item):
             if not line.strip():
                 continue
             try:
@@ -653,8 +681,9 @@ async def connect_http_transport(
     Args:
         url: The ``/acp`` endpoint.
         headers: Extra headers for every request (e.g. authentication).
-        client: HTTP client to use (its cookies and settings apply). By default a client
-            is created, using HTTP/2 when the ``h2`` package is installed.
+        client: HTTP client to use (its cookies and settings apply; over HTTP/1.1, its
+            connection limit has to leave room for one per open session). By default a
+            client is created, using HTTP/2 when the ``h2`` package is installed.
         timeout: Timeout for connecting and for POSTs (SSE streams have no read timeout).
 
     Yields:
@@ -668,6 +697,9 @@ async def connect_http_transport(
             # Finite for POSTs: one the server never answers would otherwise block
             # every later message (they are sent one at a time).
             timeout=httpx2.Timeout(timeout),
+            # Without HTTP/2, every session keeps a connection busy: a limit would block
+            # the POSTs and with them the whole transport.
+            limits=httpx2.Limits(max_connections=None, max_keepalive_connections=20),
         )
     elif headers:
         client.headers.update(headers)

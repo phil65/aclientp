@@ -880,6 +880,9 @@ def _rewrite_session_setup_params_for_v1(
                 rest["args"] = rest["args"] if isinstance(rest.get("args"), list) else []
                 rest["env"] = rest["env"] if isinstance(rest.get("env"), list) else []
                 rewritten.append(rest)
+            elif isinstance(entry, dict) and entry.get("type") in ("http", "sse"):
+                headers = entry["headers"] if isinstance(entry.get("headers"), list) else []
+                rewritten.append({**entry, "headers": headers})
             else:
                 rewritten.append(entry)
         out["mcpServers"] = rewritten

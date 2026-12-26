@@ -3179,6 +3179,70 @@ def test_a_cancelled_prompt_releases_the_message_held_back_for_it() -> None:
     assert answer["result"] == {"stopReason": "cancelled"}
 
 
+def _cancel_request(bridge: _V1AdapterBridge, req_id: int) -> list[dict[str, Any]]:
+    params = {"requestId": req_id}
+    msg = {"jsonrpc": "2.0", "method": "$/cancel_request", "params": params}
+    to_agent, to_client = bridge.handle_incoming(msg, _encode(msg))
+    assert to_client == []
+    return _decode(to_agent)
+
+
+SESSION_CANCEL = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}}
+
+
+def test_cancelling_the_request_of_an_accepted_prompt_cancels_the_turn() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "first")
+    _ack(bridge, 60, "m1")
+    _send_prompt(bridge, 61, "steered")
+    _ack(bridge, 61, "m2")
+    assert _cancel_request(bridge, 60) == []  # The other prompt is part of the turn
+    assert _cancel_request(bridge, 61) == [SESSION_CANCEL]
+    answers = _out(bridge, _state("idle", stopReason="cancelled"))
+    assert [answer["result"]["stopReason"] for answer in answers] == ["cancelled"] * 2
+
+
+def test_cancelling_the_request_of_a_prompt_not_accepted_yet_is_passed_on() -> None:
+    bridge = _v1_bridge()
+    _send_prompt(bridge, 60, "running")
+    _ack(bridge, 60, "m1")
+    _send_prompt(bridge, 61, "queued")
+    [passed_on] = _cancel_request(bridge, 61)
+    assert passed_on["method"] == "$/cancel_request"
+    assert _cancel_request(bridge, 60) == [SESSION_CANCEL]
+
+    alone = _v1_bridge()  # What runs can be the turn of another client
+    _send_prompt(alone, 60, "queued")
+    assert [frame["method"] for frame in _cancel_request(alone, 60)] == ["$/cancel_request"]
+
+
+async def test_cancelling_the_prompt_call_of_a_v1_client_stops_the_turn() -> None:
+    agents: list[FullV2Agent] = []
+
+    def create_agent(conn: V2AgentSideConnection) -> FullV2Agent:
+        agents.append(FullV2Agent(conn))
+        return agents[0]
+
+    to_agent_writer, to_agent_reader = _pipe()
+    to_client_writer, to_client_reader = _pipe()
+    routed = RoutedAgentConnection(to_client_writer, to_agent_reader, v2=create_agent)
+    client = RecordingV1Client()
+    conn = V1ClientSideConnection(client, to_agent_writer, to_client_reader)
+    try:
+        async with asyncio.timeout(TIMEOUT):
+            await conn.initialize(V1InitializeRequest(protocol_version=1))
+            session_id = (await conn.new_session(V1NewSessionRequest(cwd="/work"))).session_id
+            block = V1TextContentBlock(text="WAIT_CANCEL")
+            prompt = V1PromptRequest(session_id=session_id, prompt=[block])
+            call = asyncio.create_task(conn.prompt(prompt))
+            await client.chunk_event.wait()
+            call.cancel()
+            await agents[0].cancel_events[session_id].wait()
+    finally:
+        await conn.close()
+        await routed.close()
+
+
 def test_the_same_text_from_two_clients_shows_once() -> None:
     bridge = _v1_bridge()
     _send_prompt(bridge, 60, "go")

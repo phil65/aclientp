@@ -55,7 +55,7 @@ import anyenv
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream
 
-from aclientp._json import decode_json, decode_object
+from aclientp._json import LineBuffer, decode_json, decode_object
 from aclientp.server_auth import bearer_token_auth, normalize_origin, origin_allowed
 from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
@@ -271,12 +271,10 @@ class _AgentOutput(ByteSendStream):
         self._deliver = deliver
         self._backlog = backlog
         self._on_stall = on_stall
-        self._buffer = b""
+        self._buffer = LineBuffer()
 
     async def send(self, item: bytes) -> None:
-        self._buffer += item
-        *lines, self._buffer = self._buffer.split(b"\n")
-        for line in lines:
+        for line in self._buffer.feed(item):
             if not line.strip():
                 continue
             if (message := decode_object(line)) is None:
