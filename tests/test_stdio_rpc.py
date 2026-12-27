@@ -176,7 +176,7 @@ async def test_jsonrpc_request_response_null_and_foreign_ids() -> None:
         assert req["params"] == {"k": "v"}
         req_id = req["id"]
 
-        for foreign in (True, False, str(req_id), None, 1.0):
+        for foreign in (True, False, str(req_id), None, req_id + 0.5):
             peer.send({"jsonrpc": "2.0", "id": foreign, "result": {"wrong": True}})
         peer.send({"jsonrpc": "2.0", "id": req_id, "result": None})
         assert await asyncio.wait_for(task, TIMEOUT) is None
@@ -255,7 +255,7 @@ async def test_jsonrpc_skips_malformed_and_invalid_utf8_and_reassembles_split_ut
             b"null\n",
             b"{}\n",
             b"\xff\xfe garbage\n",
-            b'{"jsonrpc":"2.0","id":1,"result":{"text":"caf\xe9"}}\n',
+            b'{"jsonrpc":"2.0","id":999,"result":{"text":"caf\xe9"}}\n',
             b"   \r\n",
         ):
             peer.send_raw(junk)
