@@ -345,14 +345,50 @@ async def prompt(self, params: PromptRequest) -> PromptResponse:
     async with store.claim(params.session_id, params.idempotency_key) as claim:
         if claim.message_id is not None:  # a retry: already inserted
             return PromptResponse(message_id=claim.message_id)
-        message_id = insert_user_message(params)  # raising records nothing
+        message_id = insert_user_message(params)  # may raise: retries fail with it
         await claim.record(message_id)
     start_turn(params.session_id, message_id)
     return PromptResponse(message_id=message_id)
 ```
 
-Attempts with the same key wait for each other, so a retry that arrives while the first
-attempt is still inserting gets its `messageId` instead of inserting again.
+A retry that arrives while the first attempt is still inserting waits for it and gets the
+same answer: its `messageId`, or its error (`-32800` if the client cancelled it). After an
+error the key is unused, so the next attempt is a new submission. If the connection of the
+first attempt closes, the waiting retry takes over.
+
+`$/cancel_request` cancels the handler at whatever it awaits, but an inserted message must be
+answered with its `messageId`. If inserting, `claim.record()` (with your storage) or the start
+of the turn awaits something, protect the three together, or a cancellation in between leaves
+an inserted message without a record, and a retry inserts it again:
+
+```python
+async def insert_and_start(claim: PromptClaim, params: PromptRequest) -> str:
+    message_id = await insert_user_message(params)
+    await claim.record(message_id)
+    await start_turn(params.session_id, message_id)
+    return message_id
+
+
+async def prompt(self, params: PromptRequest) -> PromptResponse:
+    async with store.claim(params.session_id, params.idempotency_key) as claim:
+        if claim.message_id is not None:
+            return PromptResponse(message_id=claim.message_id)
+        inserting = asyncio.create_task(insert_and_start(claim, params))
+        while not inserting.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(inserting)
+        return PromptResponse(message_id=inserting.result())
+```
+
+Limits: `$/cancel_request` for a retry that waits, or for an attempt that still looks up its
+key, ends only that request, not the prompt. A retry whose handler has not started when the
+first attempt fails is a new submission.
+
+Give each inserted message a new `messageId`, not one derived from the key alone: an agent
+that has forgotten a key (e.g. of a command it does not store) inserts the prompt again. For
+clients this means that a retry can run the work twice if the agent forgot the key, and
+`session/resume` does not tell which keys survived: ask the user before you resend a prompt
+where that matters.
 
 ## MCP over ACP (unstable)
 

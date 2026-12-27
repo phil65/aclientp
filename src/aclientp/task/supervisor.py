@@ -15,6 +15,8 @@ __all__ = ["TaskSupervisor"]
 
 logger = structlog.get_logger(__name__)
 ErrorHandler = Callable[[asyncio.Task[Any], BaseException], None]
+SHUTDOWN_MESSAGE = "aclientp: connection closed"
+"""Message of the ``CancelledError`` in tasks that :meth:`TaskSupervisor.shutdown` cancels."""
 
 
 class TaskSupervisor:
@@ -90,7 +92,7 @@ class TaskSupervisor:
         if not tasks:
             return
         for task in tasks:
-            task.cancel()
+            task.cancel(SHUTDOWN_MESSAGE)
         # Failures were already routed to the error handlers by `_on_done`.
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.difference_update(tasks)

@@ -12,7 +12,7 @@ of :class:`~aclientp.schema.v2.PromptRequest`, which the connection answers with
 ``-32602``.
 
 :class:`IdempotencyStore` maps ``(session_id, idempotency_key)`` to the ``messageId``
-and serializes concurrent attempts with the same key. Records live in an
+and makes concurrent attempts with the same key share one outcome. Records live in an
 :class:`IdempotencyBackend`: :class:`InMemoryIdempotencyBackend` by default, or one
 backed by the agent's session storage::
 
@@ -23,18 +23,38 @@ backed by the agent's session storage::
         async with store.claim(params.session_id, params.idempotency_key) as claim:
             if claim.message_id is not None:  # a retry: already inserted
                 return PromptResponse(message_id=claim.message_id)
-            message_id = insert_user_message(params)  # may raise: nothing is recorded
+            message_id = insert_user_message(params)  # may raise: retries fail with it
             await claim.record(message_id)
         start_turn(params.session_id, message_id)
         return PromptResponse(message_id=message_id)
+
+Give each inserted message a new ``messageId``. One derived from the key alone comes back
+when the agent has forgotten the key (e.g. that of a command it does not store) and the
+prompt is inserted again. Never send keys to the client, e.g. in updates or a replay.
+
+``$/cancel_request`` cancels the handler at whatever it awaits. Once the message is
+inserted, the request must succeed, so let nothing interrupt the insertion,
+:meth:`PromptClaim.record` and the start of the turn if one of them awaits: run them in a
+task of their own and wait for it with :func:`asyncio.shield` (example: "Prompt retries" in
+the README). Otherwise a cancellation in between answers ``-32800`` for an inserted message
+without a record, and a retry inserts it again.
+
+Limits: ``$/cancel_request`` for an attempt that waits for another one, or still looks up
+its key, ends only that request, not the prompt. A retry whose handler has not started when
+the first attempt fails is a new submission. A cancelled attempt that is still cleaning up
+when its connection closes counts as closed, so a waiting retry takes over.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import anyio
 from pydantic import MISSING
+
+from aclientp.exceptions import RequestError
+from aclientp.task.supervisor import SHUTDOWN_MESSAGE
 
 
 if TYPE_CHECKING:
@@ -50,7 +70,11 @@ class IdempotencyBackend(Protocol):
     """
 
     async def get(self, session_id: str, key: str) -> str | None:
-        """The ``messageId`` recorded for ``key`` in the session, or ``None``."""
+        """The ``messageId`` recorded for ``key`` in the session, or ``None``.
+
+        Raise if the records can't be read: the prompt then fails, and the client can
+        retry it. ``None`` would insert it again if it was recorded.
+        """
         ...
 
     async def put(self, session_id: str, key: str, message_id: str) -> None:
@@ -107,6 +131,15 @@ class PromptClaim:
         self.message_id = message_id
 
 
+@dataclass
+class _Attempt:
+    """The attempt that holds a key; others with the key wait for its end."""
+
+    ended: anyio.Event = field(default_factory=anyio.Event)
+    error: Exception | None = None
+    """Why it inserted nothing: the outcome of the attempts that waited, too."""
+
+
 class IdempotencyStore:
     """Maps ``(session_id, idempotency_key)`` to the ``messageId`` inserted for it."""
 
@@ -115,7 +148,7 @@ class IdempotencyStore:
         self.backend: IdempotencyBackend = (
             InMemoryIdempotencyBackend() if backend is None else backend
         )
-        self._locks: dict[tuple[str, str], tuple[anyio.Lock, int]] = {}
+        self._running: dict[tuple[str, str], _Attempt] = {}
 
     async def lookup(self, session_id: str, key: str) -> str | None:
         """The ``messageId`` recorded for ``key`` in the session, or ``None``."""
@@ -127,25 +160,39 @@ class IdempotencyStore:
     ) -> AsyncGenerator[PromptClaim]:
         """Hold ``key`` for one attempt; ``claim.message_id`` is set for a retry.
 
-        Concurrent attempts with the same key and session wait for each other, so a
-        retry that arrives while the first attempt is still inserting gets its
-        ``messageId`` instead of inserting again. If the body raises before
-        :meth:`PromptClaim.record`, nothing is recorded and the next attempt is a new
-        submission. ``MISSING`` and ``None`` mean no key: the claim never deduplicates.
+        An attempt that arrives while another one with the same key and session is still
+        inserting waits for it and shares its outcome, as v2 requires: the ``messageId``,
+        or the error the body raised before :meth:`PromptClaim.record` (``-32800`` if it
+        was cancelled, e.g. by ``$/cancel_request``). Nothing is recorded then, and a
+        later attempt is a new submission. If the attempt ends without an outcome, the
+        next one takes over: its connection closed, the backend could not look up the key,
+        or the body neither recorded a message nor raised. ``MISSING`` and ``None`` mean
+        no key: the claim never deduplicates.
         """
         if key is MISSING or key is None:
             yield PromptClaim(session_id, None, None, self)
             return
         slot = (session_id, key)
-        lock, users = self._locks.get(slot, (anyio.Lock(), 0))
-        self._locks[slot] = (lock, users + 1)
+        while (running := self._running.get(slot)) is not None:
+            await running.ended.wait()
+            if running.error is not None:
+                raise running.error
+        attempt = self._running[slot] = _Attempt()
         try:
-            async with lock:
-                recorded = await self.backend.get(session_id, key)
-                yield PromptClaim(session_id, key, recorded, self)
+            # Failed or cancelled, this is no outcome of the prompt: it may be recorded.
+            recorded = await self.backend.get(session_id, key)
+            claim = PromptClaim(session_id, key, recorded, self)
+            try:
+                yield claim
+            except asyncio.CancelledError as exc:
+                # The end of the connection is no outcome: a retry on the next one goes on.
+                if claim.message_id is None and exc.args != (SHUTDOWN_MESSAGE,):
+                    attempt.error = RequestError.request_cancelled()
+                raise
+            except Exception as exc:
+                if claim.message_id is None:
+                    attempt.error = exc
+                raise
         finally:
-            lock, users = self._locks[slot]
-            if users == 1:
-                del self._locks[slot]
-            else:
-                self._locks[slot] = (lock, users - 1)
+            del self._running[slot]
+            attempt.ended.set()

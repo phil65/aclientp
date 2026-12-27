@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed (`aclientp.v2.idempotency`): a `session/prompt` retry that waits for the first attempt
+  with its `idempotencyKey` gets the same answer if that one fails, as v2 requires: e.g.
+  `-32800` for a held prompt that the client cancelled. Before, the retry took over and
+  inserted the prompt. It still takes over if the connection of the first attempt closes.
 - Streamable HTTP client: a connection no longer ends with the 99th session. The stream of a
   session is ended 5 seconds after its `session/close` or `session/delete` was answered, and
   the transport's own HTTP client has no limit of 100 connections anymore (over HTTP/1.1 every
