@@ -198,6 +198,14 @@ class _InFlightAbandoned:
     """A prompt whose session was closed without waiting any longer for its end."""
 
 
+@dataclass(frozen=True, slots=True)
+class _InFlightSessionEnd:
+    """A ``session/close`` or ``session/delete`` that the agent answers."""
+
+    session_id: str
+    deleted: bool
+
+
 type _InFlightRequest = (
     _InFlightInitialize
     | _InFlightSessionNew
@@ -206,6 +214,7 @@ type _InFlightRequest = (
     | _InFlightSetConfigOption
     | _InFlightPrompt
     | _InFlightAbandoned
+    | _InFlightSessionEnd
 )
 
 
@@ -226,6 +235,8 @@ class _SessionState:
     token_usage_seen: bool = False
     """The agent sent ``token_usage`` since the last turn ended: the turn's tokens are
     reported, so the prompt response's ``usage`` (the same tokens) is not passed on."""
+    prompt_keys: dict[str, str] = field(default_factory=dict)
+    """``messageId`` of each prompt by its ``idempotencyKey``, which v1 does not have."""
     setup_available_commands: list[_JsonRecord] | None = None
     setup_config_options: list[_JsonRecord] | None = None
     suppressed_session_info: _JsonRecord | None = None
@@ -1083,7 +1094,16 @@ class _V1CompatBridge:
                 result = self._handle_outgoing_prompt(msg, key, params)
             case "session/close" if not self.supports_close:
                 result = self._handle_outgoing_close(msg, params)
+            case "session/close" | "session/delete":
+                if isinstance(session_id := params.get("sessionId"), str):
+                    deleted = method == "session/delete"
+                    self.in_flight[key] = _InFlightSessionEnd(session_id, deleted=deleted)
         return result
+
+    def _forget_prompt_keys(self, session: _SessionState, *, deleted: bool) -> None:
+        """The session ended. One that can be resumed keeps its messages, so also its keys."""
+        if deleted or not (self.supports_load or self.supports_resume):
+            session.prompt_keys.clear()
 
     def _handle_outgoing_close(self, msg: _JsonRecord, params: _JsonRecord) -> _JsonRecord | None:
         """Close a session of an agent without ``session/close``; may return a cancellation."""
@@ -1121,6 +1141,7 @@ class _V1CompatBridge:
             session.close_timer.cancel()
             session.close_timer = None
         session.closed = True
+        self._forget_prompt_keys(session, deleted=False)
         for request_id in session.close_requests:
             self.enqueue_message({"jsonrpc": "2.0", "id": request_id, "result": {}})
         session.close_requests.clear()
@@ -1255,6 +1276,16 @@ class _V1CompatBridge:
         raw_sid = params.get("sessionId")
         session_id = raw_sid if isinstance(raw_sid, str) else ""
         session = self._get_session(session_id)
+        idempotency_key = params.get("idempotencyKey")
+        if isinstance(idempotency_key, str) and (
+            inserted := session.prompt_keys.get(idempotency_key)
+        ):  # A retry: answered like the first attempt, and the agent never sees it
+            self.enqueue_message({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {"messageId": inserted},
+            })
+            return None
         if session.active_prompt_key is not None:
             self.enqueue_message({
                 "jsonrpc": "2.0",
@@ -1272,12 +1303,15 @@ class _V1CompatBridge:
         session.closed = False
         session.active_prompt_key = key
         self.in_flight[key] = _InFlightPrompt(session_id=session_id, turn_seq=turn_seq)
+        message_id = f"{self.message_id_prefix}-prompt-{turn_seq}"
+        if isinstance(idempotency_key, str):
+            session.prompt_keys[idempotency_key] = message_id
         # Enqueue ack + running before forwarding so a fast v1 response can never
         # emit `idle` ahead of `running`.
         self.enqueue_message({
             "jsonrpc": "2.0",
             "id": msg["id"],
-            "result": {"messageId": f"{self.message_id_prefix}-prompt-{turn_seq}"},
+            "result": {"messageId": message_id},
         })
         self.enqueue_message({
             "jsonrpc": "2.0",
@@ -1341,6 +1375,10 @@ class _V1CompatBridge:
                 self._handle_session_setup_response(msg, req)
             case _InFlightSetConfigOption():
                 self._handle_set_config_option_response(msg, req)
+            case _InFlightSessionEnd(session_id=session_id, deleted=deleted):
+                if (ended := self.sessions.get(session_id)) is not None:
+                    self._forget_prompt_keys(ended, deleted=deleted)
+                self.enqueue_bytes(raw_frame)
 
     def _handle_initialize_response(
         self,
@@ -1501,6 +1539,8 @@ class _V1CompatBridge:
             session.clear_setup_state()
             session.config_options = config_options
             session.closed = False  # The agent may give the ID of a closed session again
+            if not isinstance(req, _InFlightSessionResume):
+                session.prompt_keys.clear()  # Those of the closed one
         v2_result: _JsonRecord = {"configOptions": config_options}
         if not isinstance(req, _InFlightSessionResume):
             v2_result["sessionId"] = session_id

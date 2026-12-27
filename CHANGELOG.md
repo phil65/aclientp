@@ -6,6 +6,9 @@
   with its `idempotencyKey` gets the same answer if that one fails, as v2 requires: e.g.
   `-32800` for a held prompt that the client cancelled. Before, the retry took over and
   inserted the prompt. It still takes over if the connection of the first attempt closes.
+- Fixed (`wrap_v1_compat`): a prompt retry with the same `idempotencyKey` on the same
+  connection is answered with the first `messageId`. Before, a v1 agent ran the prompt again,
+  or the retry was refused as steering while the turn was running.
 - Streamable HTTP client: a connection no longer ends with the 99th session. The stream of a
   session is ended 5 seconds after its `session/close` or `session/delete` was answered, and
   the transport's own HTTP client has no limit of 100 connections anymore (over HTTP/1.1 every

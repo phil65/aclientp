@@ -390,6 +390,10 @@ clients this means that a retry can run the work twice if the agent forgot the k
 `session/resume` does not tell which keys survived: ask the user before you resend a prompt
 where that matters.
 
+Behind `wrap_v1_compat`, a retry on the same connection is answered by the bridge; a v1
+agent never sees it. The bridge forgets the keys of a session that is deleted, or closed by an
+agent that can neither load nor resume it.
+
 ## MCP over ACP (unstable)
 
 `aclientp.mcp_over_acp` implements the [MCP-over-ACP RFD](https://github.com/agentclientprotocol/agent-client-protocol/blob/main/docs/rfds/mcp-over-acp.mdx)

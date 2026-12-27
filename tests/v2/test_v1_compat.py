@@ -55,6 +55,7 @@ from aclientp.schema.v2 import (
     CloseSessionRequest,
     Command,
     ConfigOptionUpdate,
+    DeleteSessionRequest,
     Diff,
     DiffPatch,
     EnvVariable,
@@ -1028,6 +1029,48 @@ async def test_rejects_concurrent_steering_prompt_with_method_not_found() -> Non
             n.update for n in client.updates if isinstance(n.update, IdleStateSessionUpdate)
         )
         assert idle.stop_reason == "end_turn"
+    finally:
+        await conn.close()
+        await mock.close()
+
+
+async def test_a_prompt_retry_does_not_reach_a_v1_agent_again() -> None:
+    writer, reader, peer = make_streams()
+    prompts: list[Any] = []
+    release = asyncio.Event()
+
+    async def on_prompt(
+        params: dict[str, Any], notify: NotifyFn, request_client: RequestClientFn
+    ) -> dict[str, Any]:
+        prompts.append(params["prompt"])
+        await release.wait()
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(peer, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+
+    async def prompt(key: str) -> str:
+        request = PromptRequest(
+            session_id="s", prompt=[TextContent(text="hi")], idempotency_key=key
+        )
+        return (await asyncio.wait_for(conn.prompt(request), TIMEOUT)).message_id
+
+    try:
+        request = InitializeRequest(protocol_version=2, info=INFO)
+        await asyncio.wait_for(conn.initialize(request), TIMEOUT)
+        first = await prompt("k1")
+        assert await prompt("k1") == first  # While the turn runs
+        with pytest.raises(RequestError):
+            await prompt("k2")  # No steering: refused, so the key stays unused
+        release.set()
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        assert await prompt("k1") == first
+        assert len(prompts) == 1
+        client.idle_event.clear()
+        assert await prompt("k2") != first
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        assert len(prompts) == 2
     finally:
         await conn.close()
         await mock.close()
@@ -2674,7 +2717,14 @@ async def test_close_ends_the_running_prompt(
 async def test_a_new_session_with_the_id_of_a_closed_one_is_open() -> None:
     client = RecordingV2Client()
     conn, peer, _ = await _initialized_v1({}, client)
+    prompt = PromptRequest(session_id="s", prompt=[TextContent(text="hi")], idempotency_key="k")
     try:
+        old = await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)
+        request = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        result = {"stopReason": "end_turn"}
+        await peer.send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        client.updates.clear()
         await asyncio.wait_for(conn.close_session(CloseSessionRequest(session_id="s")), TIMEOUT)
         creating = asyncio.create_task(conn.new_session(NewSessionRequest(cwd="/")))
         request = await asyncio.wait_for(peer.receive(), TIMEOUT)
@@ -2684,8 +2734,59 @@ async def test_a_new_session_with_the_id_of_a_closed_one_is_open() -> None:
         await peer.send({"jsonrpc": "2.0", "id": "ping", "method": "_ping", "params": {}})
         assert (await asyncio.wait_for(peer.receive(), TIMEOUT))["id"] == "ping"
         assert [type(notification.update) for notification in client.updates] == [AgentMessageChunk]
+        new = await asyncio.wait_for(conn.prompt(prompt), TIMEOUT)
+        assert new.message_id != old.message_id  # Its keys are its own
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "capabilities", "kept"),
+    [
+        ("session/delete", {"resume": {}, "delete": {}}, False),
+        ("session/close", {"resume": {}, "close": {}}, True),  # A resume brings it back
+        ("session/close", {"close": {}}, False),
+        ("session/close", {}, False),  # Closed by the bridge
+    ],
+)
+async def test_prompt_keys_end_with_their_session(
+    method: str, capabilities: dict[str, Any], kept: bool
+) -> None:
+    client = RecordingV2Client()
+    agent = {"agentCapabilities": {"sessionCapabilities": capabilities}}
+    conn, peer, _ = await _initialized_v1(agent, client)
+
+    async def answer(request: asyncio.Task[Any], result: dict[str, Any]) -> Any:
+        received = await asyncio.wait_for(peer.receive(), TIMEOUT)
+        await peer.send({"jsonrpc": "2.0", "id": received["id"], "result": result})
+        return await asyncio.wait_for(request, TIMEOUT)
+
+    def prompt() -> asyncio.Task[Any]:
+        content = [TextContent(text="hi")]
+        request = PromptRequest(session_id="s", prompt=content, idempotency_key="k")
+        return asyncio.create_task(conn.prompt(request))
+
+    try:
+        first = await answer(prompt(), {"stopReason": "end_turn"})
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+        if method == "session/delete":
+            await answer(
+                asyncio.create_task(conn.delete_session(DeleteSessionRequest(session_id="s"))), {}
+            )
+        elif "close" in capabilities:
+            await answer(
+                asyncio.create_task(conn.close_session(CloseSessionRequest(session_id="s"))), {}
+            )
+        else:
+            await asyncio.wait_for(conn.close_session(CloseSessionRequest(session_id="s")), TIMEOUT)
+        if kept:
+            resume = ResumeSessionRequest(session_id="s", cwd="/")
+            await answer(asyncio.create_task(conn.resume_session(resume)), {})
+        retry = await asyncio.wait_for(prompt(), TIMEOUT)
+    finally:
+        await conn.close()
+
+    assert (retry.message_id == first.message_id) is kept
 
 
 async def test_terminal_auth_methods_keep_args_and_env() -> None:
