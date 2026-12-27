@@ -1,6 +1,7 @@
-"""Optional tracing: spans via logfire when it is installed, no-ops otherwise."""
+"""Optional tracing: spans via logfire if the program uses it, no-ops otherwise."""
 
-import importlib.util
+import functools
+import sys
 from typing import TYPE_CHECKING, LiteralString
 
 
@@ -9,16 +10,26 @@ if TYPE_CHECKING:
 
 
 def instrument[**P, R](message: LiteralString) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Trace calls of the decorated function with ``logfire.instrument`` if available.
+    """Trace calls of the decorated function with ``logfire.instrument`` if logfire is in use.
 
-    Install the ``tracing`` extra (``aclientp[tracing]``) to get spans.
+    Checked on each call: a program that never imported logfire can't have configured it, so
+    aclientp doesn't import it either (that takes about as long as aclientp itself).
     """
-    if importlib.util.find_spec("logfire") is None:
 
-        def passthrough(func: Callable[P, R]) -> Callable[P, R]:
-            return func
+    def decorate(func: Callable[P, R]) -> Callable[P, R]:
+        traced: Callable[P, R] | None = None
 
-        return passthrough
-    import logfire
+        @functools.wraps(func)
+        def call(*args: P.args, **kwargs: P.kwargs) -> R:
+            nonlocal traced
+            if traced is None:
+                # No attribute yet: another thread is still importing it
+                logfire_instrument = getattr(sys.modules.get("logfire"), "instrument", None)
+                if logfire_instrument is None:
+                    return func(*args, **kwargs)
+                traced = logfire_instrument(message)(func)
+            return traced(*args, **kwargs)
 
-    return logfire.instrument(message)
+        return call
+
+    return decorate

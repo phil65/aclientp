@@ -141,7 +141,12 @@ def test_v2_schema_import_skips_v1() -> None:
         "print(sorted(m for m in sys.modules if m.startswith(('aclientp', 'anyenv'))"
         " and not m.startswith('aclientp.schema.v2')))"
     )
-    assert set(ast.literal_eval(out)) == {"aclientp", "aclientp._lazy", *V2_SHARED}
+    assert set(ast.literal_eval(out)) == {
+        "aclientp",
+        "aclientp._lazy",
+        "aclientp._pydantic_plugin",
+        *V2_SHARED,
+    }
 
 
 def test_v1_and_v2_round_trips_from_a_cold_start() -> None:

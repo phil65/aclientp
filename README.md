@@ -58,7 +58,7 @@ uv add aclientp
 | `http2` | HTTP/2 for the Streamable HTTP client |
 | `bridge` | HTTP server transport, `aclientp-bridge`: expose a stdio agent over HTTP / WebSocket |
 | `debug` | `aclientp-debug-server`: a mock agent with a web UI |
-| `tracing` | logfire spans for handled requests |
+| `tracing` | logfire spans for handled requests, if your program imports logfire |
 
 ## Quick start
 

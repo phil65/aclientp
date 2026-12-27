@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeIs
 from pydantic import MISSING, BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel, to_snake
 
+import aclientp._pydantic_plugin  # noqa: F401
 from aclientp.schema.lenient import DefaultOnError
 
 

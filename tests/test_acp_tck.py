@@ -63,9 +63,7 @@ def _run_tck(
         "--",
         *agent_cmd,
     ]
-    # Hundreds of agent starts: without logfire's pydantic plugin each is faster
-    env = {**os.environ, "PYDANTIC_DISABLE_PLUGINS": "1"}
-    completed = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
     output = completed.stdout + "\n" + completed.stderr
     if not report_path.exists():
         pytest.fail(f"acp-tck wrote no report (exit {completed.returncode}):\n{output[-4000:]}")
