@@ -34,6 +34,7 @@ class Schema(BaseModel):
         populate_by_name=True,
         alias_generator=_alias,
         use_attribute_docstrings=True,
+        defer_build=True,  # An agent uses few of the models: build each on first use
     )
 
 

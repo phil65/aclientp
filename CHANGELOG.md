@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Faster start: each model is built on its first use, which saves about a fifth of the CPU time
+  until an agent answers `initialize`. With logfire installed, pydantic also loads logfire's
+  plugin; `PYDANTIC_DISABLE_PLUGINS=1` skips that.
 - Fixed (`aclientp.v2.idempotency`): a `session/prompt` retry that waits for the first attempt
   with its `idempotencyKey` gets the same answer if that one fails, as v2 requires: e.g.
   `-32800` for a held prompt that the client cancelled. Before, the retry took over and

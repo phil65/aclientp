@@ -31,7 +31,7 @@ AGENT_SCRIPT = Path(__file__).with_name("tck_agent.py")
 
 pytestmark = [
     pytest.mark.skipif(not RUN_TCK, reason="Set ACP_TCK=1 to run acp-tck conformance suite"),
-    pytest.mark.timeout(1200),  # The v2 suite alone takes ~10 minutes
+    pytest.mark.timeout(3600),  # The v2 suite takes ~10 minutes, on a busy machine over 25
 ]
 
 
@@ -63,7 +63,9 @@ def _run_tck(
         "--",
         *agent_cmd,
     ]
-    completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # Hundreds of agent starts: without logfire's pydantic plugin each is faster
+    env = {**os.environ, "PYDANTIC_DISABLE_PLUGINS": "1"}
+    completed = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     output = completed.stdout + "\n" + completed.stderr
     if not report_path.exists():
         pytest.fail(f"acp-tck wrote no report (exit {completed.returncode}):\n{output[-4000:]}")
