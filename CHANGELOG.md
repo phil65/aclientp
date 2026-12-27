@@ -5,9 +5,11 @@
 - Faster start: each model is built on its first use, which saves about a fifth of the CPU time
   until an agent answers `initialize`.
 - Changed: logfire is opt-in. If it is only installed, aclientp no longer imports it, which saves
-  another fifth. Spans for handled requests are there once the program itself imports logfire.
-  logfire's pydantic plugin (`logfire.instrument_pydantic()`) is off in a program that imports
-  aclientp first: import logfire before aclientp, or set `LOGFIRE_PYDANTIC_PLUGIN_RECORD`.
+  about a third of the time to import aclientp. Spans for handled v1 requests are there once the
+  program itself imports logfire. A program that imports aclientp before logfire has no logfire
+  plugin for pydantic, which also counts for its own models (`logfire.instrument_pydantic()`,
+  `plugin_settings`, `[tool.logfire]`): import logfire first, or set
+  `LOGFIRE_PYDANTIC_PLUGIN_RECORD`, e.g. to `all`.
 - Fixed (`aclientp.v2.idempotency`): a `session/prompt` retry that waits for the first attempt
   with its `idempotencyKey` gets the same answer if that one fails, as v2 requires: e.g.
   `-32800` for a held prompt that the client cancelled. Before, the retry took over and

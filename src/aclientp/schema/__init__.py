@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 from aclientp._lazy import lazy_exports
+import aclientp._pydantic_plugin  # noqa: F401  # before any submodule builds a model
 
 
 # The v1 models load on first access (``aclientp.schema.Foo``, ``from aclientp.schema

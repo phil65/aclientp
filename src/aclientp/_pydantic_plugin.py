@@ -2,9 +2,11 @@
 
 Pydantic loads every installed plugin with the first model it builds, so an installed logfire
 costs each agent its import, although the plugin records nothing by default. Imported by the
-modules with the base classes of the models, before the first one is built.
+packages with models, before the first one is built.
 
-The plugin stays if logfire is already imported or one of the variables below is set.
+Pydantic picks its plugins once per process, so this counts for the program's own models too.
+The plugin stays if the program imported logfire before, if `LOGFIRE_PYDANTIC_PLUGIN_RECORD`
+asks for it, or if `PYDANTIC_DISABLE_PLUGINS` is set: then that alone decides.
 """
 
 import os
@@ -14,12 +16,12 @@ from pydantic import TypeAdapter
 
 
 _DISABLE = "PYDANTIC_DISABLE_PLUGINS"
-_OPT_IN = "LOGFIRE_PYDANTIC_PLUGIN_RECORD"
+_asked_for = os.environ.get("LOGFIRE_PYDANTIC_PLUGIN_RECORD", "off") not in ("", "off")
 
 
-if "logfire" not in sys.modules and _DISABLE not in os.environ and _OPT_IN not in os.environ:
+if "logfire" not in sys.modules and _DISABLE not in os.environ and not _asked_for:
     os.environ[_DISABLE] = "logfire-plugin"
     try:
         TypeAdapter(int)  # pydantic now picks its plugins, once for the whole process
     finally:
-        del os.environ[_DISABLE]  # processes we start decide for themselves
+        os.environ.pop(_DISABLE, None)  # processes we start decide for themselves

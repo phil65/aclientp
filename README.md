@@ -58,7 +58,12 @@ uv add aclientp
 | `http2` | HTTP/2 for the Streamable HTTP client |
 | `bridge` | HTTP server transport, `aclientp-bridge`: expose a stdio agent over HTTP / WebSocket |
 | `debug` | `aclientp-debug-server`: a mock agent with a web UI |
-| `tracing` | logfire spans for handled requests, if your program imports logfire |
+| `tracing` | logfire spans for handled v1 requests, if your program imports logfire |
+
+logfire is opt-in: if it is only installed, aclientp doesn't load it. That includes logfire's
+plugin for pydantic, which pydantic picks once per process. To record the validation of your own
+models (`logfire.instrument_pydantic()`, `plugin_settings` or `[tool.logfire]`), import logfire
+before aclientp or set `LOGFIRE_PYDANTIC_PLUGIN_RECORD`, e.g. to `all`.
 
 ## Quick start
 

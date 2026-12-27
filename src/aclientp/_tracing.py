@@ -1,6 +1,7 @@
 """Optional tracing: spans via logfire if the program uses it, no-ops otherwise."""
 
 import functools
+import inspect
 import sys
 from typing import TYPE_CHECKING, LiteralString
 
@@ -30,6 +31,6 @@ def instrument[**P, R](message: LiteralString) -> Callable[[Callable[P, R]], Cal
                 traced = logfire_instrument(message)(func)
             return traced(*args, **kwargs)
 
-        return call
+        return inspect.markcoroutinefunction(call) if inspect.iscoroutinefunction(func) else call
 
     return decorate
