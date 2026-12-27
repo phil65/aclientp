@@ -38,6 +38,7 @@ from aclientp.transports import (
     _StdioChannelProcess,
     spawn_stdio_transport,
 )
+from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
 
 if TYPE_CHECKING:
@@ -217,6 +218,12 @@ class StdioRpcConnection:
     def __init__(self, handler: MethodHandler, channel: JsonRpcChannel) -> None:
         self._handler = handler
         self._channel = channel
+        self._closing: asyncio.Task[object] | None = None
+
+    def _on_skipped(self, reason: str, preview: bytes) -> None:
+        _log_skipped_frame(reason, preview)
+        if reason == "oversized" and self._closing is None and not self._channel.closed:
+            self._closing = asyncio.create_task(self.close())
 
     @classmethod
     def _wrap_handler(cls, handler: MethodHandler) -> Callable[[IncomingRpcMessage], Any]:
@@ -271,7 +278,7 @@ class StdioRpcConnection:
         on_stderr: Callable[[str], object] | None = None,
         reject_batches: bool = False,
         strict_request_ids: bool = False,
-        max_frame_bytes: int = 16 * 1024 * 1024,
+        max_frame_bytes: int = MAX_MESSAGE_BYTES,
         inherit_defaults: bool = True,
     ) -> StdioRpcConnection:
         """Spawn a subprocess and speak JSON-RPC 2.0 directly over ``stdiorpc.JsonRpcChannel``.
@@ -283,6 +290,14 @@ class StdioRpcConnection:
         stderr_cb = _make_stderr_callback(
             command, log=log_stderr, log_level=stderr_log_level, on_stderr=on_stderr
         )
+        conn: StdioRpcConnection | None = None
+
+        def on_skipped(reason: str, preview: bytes) -> None:
+            if conn is not None:
+                conn._on_skipped(reason, preview)
+            else:
+                _log_skipped_frame(reason, preview)
+
         channel = JsonRpcChannel.spawn(
             [command, *args],
             handler=cls._wrap_handler(handler),
@@ -294,10 +309,11 @@ class StdioRpcConnection:
             reject_batches=reject_batches,
             strict_request_ids=strict_request_ids,
             on_stderr=stderr_cb,
-            on_skipped=_log_skipped_frame,
+            on_skipped=on_skipped,
             reject_windows_batch=False,
         )
-        return cls(handler, channel)
+        conn = cls(handler, channel)
+        return conn
 
     @classmethod
     def from_fds(
@@ -308,9 +324,17 @@ class StdioRpcConnection:
         *,
         reject_batches: bool = False,
         strict_request_ids: bool = False,
-        max_frame_bytes: int = 16 * 1024 * 1024,
+        max_frame_bytes: int = MAX_MESSAGE_BYTES,
     ) -> StdioRpcConnection:
         """Attach to existing Unix file descriptors (duplicates them)."""
+        conn: StdioRpcConnection | None = None
+
+        def on_skipped(reason: str, preview: bytes) -> None:
+            if conn is not None:
+                conn._on_skipped(reason, preview)
+            else:
+                _log_skipped_frame(reason, preview)
+
         channel = JsonRpcChannel.from_fds(
             read_fd,
             write_fd,
@@ -319,9 +343,10 @@ class StdioRpcConnection:
             max_frame_bytes=max_frame_bytes,
             reject_batches=reject_batches,
             strict_request_ids=strict_request_ids,
-            on_skipped=_log_skipped_frame,
+            on_skipped=on_skipped,
         )
-        return cls(handler, channel)
+        conn = cls(handler, channel)
+        return conn
 
     @property
     def channel(self) -> JsonRpcChannel:
@@ -438,6 +463,9 @@ class StdioRpcConnection:
     async def close(self, *, shutdown_timeout: float = 2.0) -> None:
         """Flush queued frames, cancel active handlers, and cleanly terminate the child."""
         with anyio.CancelScope(shield=True):
+            if self._closing is not None and self._closing is not asyncio.current_task():
+                await self._closing
+                return
             await self._channel.close(
                 flush_timeout=shutdown_timeout,
                 graceful_timeout=shutdown_timeout,
@@ -462,6 +490,7 @@ async def spawn_stdio_connection(
     log_stderr: bool = False,
     on_stderr: Callable[[str], object] | None = None,
     shutdown_timeout: float = 2.0,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
 ) -> AsyncGenerator[tuple[Connection | StdioRpcConnection, Process]]:
     """Spawn a subprocess and bind its stdio to a low-level JSON-RPC connection.
 
@@ -479,6 +508,8 @@ async def spawn_stdio_connection(
         log_stderr: If True, log stderr output from the subprocess.
         on_stderr: Called with each stderr line (read in background).
         shutdown_timeout: Timeout for graceful shutdown.
+        max_message_bytes: Largest message accepted from the subprocess. A larger one
+            ends the connection: it may be a response, and its request would wait forever.
     """
     if observers is None:
         conn = StdioRpcConnection.spawn(
@@ -489,6 +520,7 @@ async def spawn_stdio_connection(
             cwd=cwd,
             log_stderr=log_stderr,
             on_stderr=on_stderr,
+            max_frame_bytes=max_message_bytes,
         )
         process = _StdioChannelProcess(conn.channel)
         try:
@@ -505,6 +537,7 @@ async def spawn_stdio_connection(
         shutdown_timeout=shutdown_timeout,
         log_stderr=log_stderr,
         on_stderr=on_stderr,
+        max_message_bytes=max_message_bytes,
     ) as (reader, writer, process):
         stream_conn = Connection(handler, writer, reader, observers=observers)
         try:

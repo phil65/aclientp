@@ -1,5 +1,6 @@
 """Binary archive extraction utilities."""
 
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -105,10 +106,22 @@ def extract_release(archive_path: Path, cmd: str, dest_dir: Path) -> Path:
             raise FileNotFoundError(f"Binary {cmd!r} not found in archive {archive_path!r}")
         found.chmod(0o755)
         # Another process may have installed the release meanwhile: then its files stay.
-        if (installed := find_command(dest_dir, cmd)) is not None:
-            return installed
-        shutil.rmtree(dest_dir, ignore_errors=True)
-        tmp_dir.replace(dest_dir)
+        try:
+            tmp_dir.rename(dest_dir)
+        except OSError:
+            if (installed := find_command(dest_dir, cmd)) is not None:
+                return installed
+            if dest_dir.is_dir() and not dest_dir.is_symlink():
+                shutil.rmtree(dest_dir, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    dest_dir.unlink(missing_ok=True)
+            try:
+                tmp_dir.rename(dest_dir)
+            except OSError:
+                if (installed := find_command(dest_dir, cmd)) is not None:
+                    return installed
+                raise
         return dest_dir / found.relative_to(tmp_dir)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
