@@ -15,6 +15,7 @@ from aclientp.connection import Connection, StreamEvent, current_request_id
 from aclientp.exceptions import RequestError
 from aclientp.stdio import StdioRpcConnection, spawn_stdio_connection
 from aclientp.transports import _StdioChannelWriteStream, spawn_stdio_transport
+from aclientp.ws_transport import MAX_MESSAGE_BYTES
 
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ async def _pipe_pair(
     *,
     reject_batches: bool = False,
     strict_request_ids: bool = False,
-    max_frame_bytes: int = 16 * 1024 * 1024,
+    max_frame_bytes: int = MAX_MESSAGE_BYTES,
 ) -> AsyncIterator[tuple[StdioRpcConnection, _PipePeer]]:
     if sys.platform == "win32":
         pytest.skip("Unix pipe-pair helper")
@@ -491,3 +492,83 @@ async def test_stream_to_a_peer_that_does_not_read(
             await writer.send(line + b"\n")
         await writer.send(line)  # kept until the line ends or the stream is closed
         await writer.aclose()
+
+
+SIZED_ANSWERS = """
+import json, sys
+
+result_first = sys.argv[1] == "result_first"
+for line in sys.stdin:
+    m = json.loads(line)
+    res = {"data": "x" * m["params"]["size"]}
+    if result_first:
+        payload = {"jsonrpc": "2.0", "result": res, "id": m["id"]}
+    else:
+        payload = {"jsonrpc": "2.0", "id": m["id"], "result": res}
+    print(json.dumps(payload), flush=True)
+"""
+
+
+async def test_spawn_stdio_connection_accepts_large_response_over_16_mib() -> None:
+    """Default frame limit is MAX_MESSAGE_BYTES (64 MiB), not 16 MiB (#49)."""
+    size = 17 << 20
+    async with (
+        asyncio.timeout(SPAWN_TIMEOUT),
+        spawn_stdio_connection(_noop, sys.executable, "-c", SIZED_ANSWERS, "id_first") as (
+            conn,
+            _process,
+        ),
+    ):
+        assert isinstance(conn, StdioRpcConnection)
+        result = await conn.send_request("_read", {"size": size})
+    assert len(result["data"]) == size
+
+
+@pytest.mark.parametrize("order", ["result_first", "id_first"])
+@pytest.mark.parametrize("with_observers", [False, True])
+async def test_spawn_stdio_connection_oversized_frame_fails_request_and_closes(
+    caplog: pytest.LogCaptureFixture,
+    order: str,
+    *,
+    with_observers: bool,
+) -> None:
+    """Oversized frames close the connection so send_request fails instead of hanging (#49)."""
+    observers = [lambda _ev: None] if with_observers else None
+    expected: tuple[type[Exception], ...] = (
+        (ConnectionError, RequestError)
+        if order == "id_first" and not with_observers
+        else (ConnectionError,)
+    )
+    async with (
+        asyncio.timeout(SPAWN_TIMEOUT),
+        spawn_stdio_connection(
+            _noop,
+            sys.executable,
+            "-c",
+            SIZED_ANSWERS,
+            order,
+            observers=observers,
+            max_message_bytes=1000,
+        ) as (conn, _process),
+    ):
+        assert await conn.send_request("_read", {"size": 10}) == {"data": "x" * 10}
+        with pytest.raises(expected):
+            await asyncio.wait_for(conn.send_request("_read", {"size": 1000}), TIMEOUT)
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+    assert "(oversized)" in caplog.text
+
+
+async def test_stdio_rpc_from_fds_oversized_frame_closes_and_fails_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """from_fds also aborts on oversized frames when id is not in the truncated preview (#49)."""
+    async with _pipe_pair(_noop, max_frame_bytes=1000) as (conn, peer):
+        task = asyncio.create_task(conn.send_request("_read", {"size": 1000}))
+        req = await peer.receive()
+        # Put "result" before "id" so the id is beyond the truncated preview.
+        peer.send({"jsonrpc": "2.0", "result": {"data": "x" * 1000}, "id": req["id"]})
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(task, TIMEOUT)
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+        assert conn.closed
+    assert "(oversized)" in caplog.text

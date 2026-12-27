@@ -180,6 +180,86 @@ def test_extract_release_keeps_what_another_process_installed(tmp_path: Path) ->
     assert installed.read_text() == "theirs"
 
 
+def test_extract_release_preserves_concurrent_install_before_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent install finishing right before rename is never deleted (#50)."""
+    archive = _zip(tmp_path / "release", {"agent": "mine", "runtime": "mine-rt"})
+    dest = tmp_path / "out"
+    orig_chmod = Path.chmod
+
+    def racing_chmod(self: Path, mode: int, **kwargs: Any) -> None:
+        orig_chmod(self, mode, **kwargs)
+        if self.name == "agent" and not dest.exists():
+            dest.mkdir(parents=True)
+            (dest / "agent").write_text("theirs")
+            (dest / "runtime").write_text("theirs-rt")
+
+    monkeypatch.setattr(Path, "chmod", racing_chmod)
+    installed = archives.extract_release(archive, "agent", dest)
+    assert installed == dest / "agent"
+    assert (dest / "agent").read_text() == "theirs"
+    assert (dest / "runtime").read_text() == "theirs-rt"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "release"]
+
+
+def test_extract_release_handles_race_during_broken_dir_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent install racing with broken-dir cleanup does not raise ENOTEMPTY (#50)."""
+    import shutil
+
+    archive = _zip(tmp_path / "release", {"agent": "mine"})
+    dest = tmp_path / "out"
+    dest.mkdir()
+    (dest / "stale").write_text("broken-leftover")
+    orig_rmtree = shutil.rmtree
+
+    def racing_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        orig_rmtree(path, *args, **kwargs)
+        if Path(path) == dest:
+            dest.mkdir(parents=True)
+            (dest / "agent").write_text("process-A-installed")
+
+    monkeypatch.setattr(shutil, "rmtree", racing_rmtree)
+    installed = archives.extract_release(archive, "agent", dest)
+    assert installed == dest / "agent"
+    assert installed.read_text() == "process-A-installed"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "release"]
+
+
+@pytest.mark.parametrize("kind", ["empty_dir", "broken_dir", "stray_file"])
+def test_extract_release_replaces_invalid_dest(tmp_path: Path, kind: str) -> None:
+    archive = _zip(tmp_path / "release", {"agent": "fresh"})
+    dest = tmp_path / "out"
+    if kind == "empty_dir":
+        dest.mkdir()
+    elif kind == "broken_dir":
+        dest.mkdir()
+        (dest / "unrelated").write_text("leftover")
+    else:
+        dest.write_text("not-a-dir")
+    installed = archives.extract_release(archive, "agent", dest)
+    assert installed == dest / "agent"
+    assert installed.read_text() == "fresh"
+
+
+def test_extract_release_concurrent_threads_succeed(tmp_path: Path) -> None:
+    """Multiple concurrent extract_release() calls to the same dest_dir all succeed (#50)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    archive = _zip(tmp_path / "release", {"agent": "binary", "runtime": "rt"})
+    dest = tmp_path / "out"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(
+            pool.map(lambda _: archives.extract_release(archive, "agent", dest), range(8))
+        )
+    assert results == [dest / "agent"] * 8
+    assert (dest / "agent").read_text() == "binary"
+    assert (dest / "runtime").read_text() == "rt"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "release"]
+
+
 def _serve_archives(monkeypatch: pytest.MonkeyPatch, archives: dict[str, bytes]) -> list[str]:
     """Serve *archives* by URL through a mocked httpx2 client; return the fetched URLs."""
     fetched: list[str] = []
