@@ -70,7 +70,7 @@ name = "ACP TCK"
 type = "github-tag"
 repo = "agentclientprotocol/acp-tck"
 prefix = "v"
-pin = "v0.6.0"
+pin_regex = { file = "tests/test_acp_tck.py", pattern = '"ACP_TCK_REF", "([^"]+)"' }
 code = ["tests/test_acp_tck.py", "tests/tck_agent.py"]
 
 [[tasks]]
