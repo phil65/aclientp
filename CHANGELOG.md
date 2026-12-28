@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `wrap_v1_compat`: a v1 agent is told that the client takes context compactions
+  (`session.compaction`), as v2 has them without a capability. The agent's `compaction_update`
+  and `compaction_summary_chunk` reach the v2 client as they are. Before, an agent fell back to
+  its own form (the Claude adapter: a tool call).
 - Faster start: each model is built on its first use, which saves about a fifth of the CPU time
   until an agent answers `initialize`.
 - Changed: logfire is opt-in. If it is only installed, aclientp no longer imports it, which saves

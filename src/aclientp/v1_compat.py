@@ -349,12 +349,14 @@ def _to_v1_client_capabilities(capabilities: object) -> _JsonRecord:
       shape in v1; v2's ``auth.terminal`` marker is v1's ``auth.terminal: true``.
     - What v2 has without a capability, and what reaches a v2 client in v2's shape, is
       always advertised: ``session.tokenUsage`` (``token_usage``), ``session.notices``
-      (``notice``), ``session.configOptions.boolean`` and ``plan`` (``plan_update`` /
+      (``notice``), ``session.compaction`` (``compaction_update`` and
+      ``compaction_summary_chunk``, passed on as they are: v1's are valid in v2),
+      ``session.configOptions.boolean`` and ``plan`` (``plan_update`` /
       ``plan_removed``).
     - ``fs`` and ``terminal`` (the client's file system and terminal methods) do not
       exist in v2: always ``false``.
     - Left out: ``session.commands`` (no v1 counterpart), and v1's ``session.cursors``,
-      ``session.rewind``, ``session.compaction`` and ``subagents`` (not translated).
+      ``session.rewind`` and ``subagents`` (not translated).
     """
     caps = capabilities if isinstance(capabilities, dict) else {}
     out: _JsonRecord = {
@@ -372,6 +374,7 @@ def _to_v1_client_capabilities(capabilities: object) -> _JsonRecord:
     session: _JsonRecord = {
         "tokenUsage": {},
         "notices": {},
+        "compaction": {},
         "configOptions": {"boolean": {}},
     }
     if isinstance(raw_session := caps.get("session"), dict):

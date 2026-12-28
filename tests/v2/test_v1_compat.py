@@ -982,6 +982,56 @@ async def test_prompt_error_surfaces_rpc_error_details_on_idle_state_update() ->
         await mock.close()
 
 
+async def test_a_v1_agents_notices_and_compactions_reach_the_client() -> None:
+    writer, reader, peer = make_streams()
+    summary = {"type": "text", "text": "Kept: the plan."}
+
+    async def on_prompt(
+        params: dict[str, Any],
+        notify: NotifyFn,
+        request_client: RequestClientFn,
+    ) -> dict[str, Any]:
+        for update in (
+            {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress"},
+            {"sessionUpdate": "compaction_summary_chunk", "compactionId": "c1", "content": summary},
+            {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed"},
+            {"sessionUpdate": "notice", "severity": "warning", "title": "Stop says: logged"},
+        ):
+            await notify("session/update", {"sessionId": params["sessionId"], "update": update})
+        return {"stopReason": "end_turn"}
+
+    mock = MockV1Agent(peer, protocol_version=1, on_prompt=on_prompt)
+    client = RecordingV2Client()
+    conn = V2ClientSideConnection(client, *wrap_v1_compat(writer, reader))
+    try:
+        await asyncio.wait_for(
+            conn.initialize(InitializeRequest(protocol_version=2, info=INFO)), TIMEOUT
+        )
+        session = await asyncio.wait_for(conn.new_session(NewSessionRequest(cwd="/work")), TIMEOUT)
+        await asyncio.wait_for(
+            conn.prompt(
+                PromptRequest(session_id=session.session_id, prompt=[TextContent(text="Hi")])
+            ),
+            TIMEOUT,
+        )
+        await asyncio.wait_for(client.idle_event.wait(), TIMEOUT)
+
+        seen = [
+            n.update.model_dump(by_alias=True, exclude_unset=True)
+            for n in client.updates
+            if n.update.session_update.startswith(("compaction", "notice"))
+        ]
+        assert seen == [
+            {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress"},
+            {"sessionUpdate": "compaction_summary_chunk", "compactionId": "c1", "content": summary},
+            {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed"},
+            {"sessionUpdate": "notice", "severity": "warning", "title": "Stop says: logged"},
+        ]
+    finally:
+        await conn.close()
+        await mock.close()
+
+
 async def test_rejects_concurrent_steering_prompt_with_method_not_found() -> None:
     writer, reader, peer = make_streams()
     prompt_started = asyncio.Event()
@@ -2268,7 +2318,12 @@ V1_BASE_CLIENT_CAPS: dict[str, Any] = {
     "fs": {"readTextFile": False, "writeTextFile": False},
     "terminal": False,
     "plan": {},
-    "session": {"tokenUsage": {}, "notices": {}, "configOptions": {"boolean": {}}},
+    "session": {
+        "tokenUsage": {},
+        "notices": {},
+        "compaction": {},
+        "configOptions": {"boolean": {}},
+    },
 }
 V1_RESULT = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "v1"}}
 V2_RESULT = {"protocolVersion": 2, "info": {"name": "v2", "version": "2"}, "capabilities": {}}
