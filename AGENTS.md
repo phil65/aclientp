@@ -6,6 +6,9 @@ workflow: `README.md` ("Staying in sync with upstream") and the docs in `docs/`.
 
 ## Specs
 
+`.repodeck.toml` has the upstreams with their pins (`[[watch]]`) and the recurring jobs with their steps
+(`[[tasks]]`, e.g. `sync-acp-v1`): look there before a sync.
+
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | ACP v1 | https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.39.1 | `schema-v1.39.1` (`schema/v1/VERSION`, vendored `schema/v1/*.json`) | `src/aclientp/schema/`, `src/aclientp/agent/`, `src/aclientp/client/` | `uv run python -m aclientp.schema_reference latest` |
