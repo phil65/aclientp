@@ -73,6 +73,22 @@ prefix = "v"
 pin_regex = { file = "tests/test_acp_tck.py", pattern = '"ACP_TCK_REF", "([^"]+)"' }
 code = ["tests/test_acp_tck.py", "tests/tck_agent.py"]
 
+[[watch]]
+name = "ACP Streamable HTTP & WebSocket transport (RFD)"
+type = "github-commits"
+repo = "agentclientprotocol/agent-client-protocol"
+branch = "main"
+paths = ["docs/rfds/streamable-http-websocket-transport.mdx"]
+code = ["src/aclientp/http_transport.py", "src/aclientp/http_server.py", "src/aclientp/ws_transport.py"]
+
+[[watch]]
+name = "ACP registry"
+type = "manual"
+url = "https://github.com/agentclientprotocol/registry"
+pin = "v1"
+cadence = "90d"
+code = ["src/aclientp/registry/"]
+
 [[tasks]]
 id = "check-schemas"
 name = "Check ACP schema & reference pins"
